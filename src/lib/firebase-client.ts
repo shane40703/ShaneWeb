@@ -87,8 +87,9 @@ const FIRESTORE_DEBUG_KEY = 'shaneweb:fsdebug';
 /**
  * ?fsdebug=1 logs every Firestore listen target, resume token and received document to the
  * console for the rest of this tab's session, to measure reads; ?fsdebug=0 turns it off.
+ * cloud-api.ts logs each /api/cloud call and its counted cost under the same switch.
  */
-function firestoreDebugRequested() {
+export function firestoreDebugRequested() {
   if (typeof window === 'undefined') return false;
   const choice = new URLSearchParams(window.location.search).get('fsdebug');
   try {

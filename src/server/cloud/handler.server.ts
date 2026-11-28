@@ -1,0 +1,281 @@
+import type { NextApiHandler, NextApiRequest, NextApiResponse } from 'next';
+import type { Firestore } from 'firebase-admin/firestore';
+import { getCloudAdmin, type CloudAdmin } from './admin.server';
+import { rejectCacheBypass, setNoStore, setPublicCache } from './cdn.server';
+import { readCloudConfig } from './config.server';
+import { CloudError, describeErrorForLog, toCloudError } from './errors.server';
+import { AccountMeter, clientIp, IpRateLimiter, type RateBudget } from './limits.server';
+import { Metered } from './metered.server';
+import { getUsageLedger, type Usage, type UsageLedger } from './usage-ledger.server';
+
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+export type AuthMode = 'required' | 'none';
+
+export interface CloudContext<A extends AuthMode = AuthMode> {
+  /** Only ever from the verified ID token, never from the request body or address. */
+  uid: A extends 'required' ? string : null;
+  ip: string;
+  now: Date;
+  fs: Metered;
+  /** For building references and queries only; reads and writes go through `fs`. */
+  db: Firestore;
+  ledger: UsageLedger;
+  /** Path parameters from the router, still unvalidated. */
+  params: Readonly<Record<string, string>>;
+}
+
+export interface CloudRouteCache {
+  cdnMaxAge: number;
+  staleWhileRevalidate: number;
+  tags(ctx: CloudContext<'none'>): string[];
+}
+
+export interface CloudRouteOptions<A extends AuthMode = AuthMode> {
+  methods: readonly HttpMethod[];
+  auth: A;
+  /** Which per-IP budget the route spends. */
+  rate: RateBudget;
+  /** Also raise the route file's bodyParser sizeLimit when this is over 1 MB. */
+  maxBodyBytes?: number;
+  /**
+   * A public GET cached by the CDN: query strings are refused before Firestore, and the cache
+   * headers go only on a successful answer, so errors are never cached.
+   */
+  cache?: A extends 'none' ? CloudRouteCache : never;
+  /** The return value is sent as JSON 200 (204 when undefined) unless the handler already responded. */
+  handle(ctx: CloudContext<A>, req: NextApiRequest, res: NextApiResponse): unknown;
+}
+
+export type AnyCloudRoute = CloudRouteOptions<'required'> | CloudRouteOptions<'none'>;
+
+export interface CloudDeps {
+  admin(): CloudAdmin | null;
+  ledger(admin: CloudAdmin): UsageLedger;
+  accounts: AccountMeter;
+  ips: IpRateLimiter;
+  now(): Date;
+}
+
+let sharedDeps: CloudDeps | null = null;
+
+/** The instance-wide limiters and ledger, built from the environment on first use. */
+export function defaultCloudDeps(): CloudDeps {
+  if (!sharedDeps) {
+    const config = readCloudConfig();
+    sharedDeps = {
+      admin: () => getCloudAdmin(),
+      ledger: (admin) => getUsageLedger(admin, config),
+      accounts: new AccountMeter(config.accountDailyLimit),
+      ips: new IpRateLimiter(config.ipPerMinute),
+      now: () => new Date(),
+    };
+  }
+  return sharedDeps;
+}
+
+const METHODS: readonly HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
+
+/** Fails at start-up rather than on a request: a cached route must be a public GET. */
+export function checkCloudRoute(route: AnyCloudRoute) {
+  // Widened on purpose: the checks are for routes that slipped past the types too.
+  const { methods, auth, rate, cache, maxBodyBytes } = route as CloudRouteOptions;
+  if (!methods.length || methods.some((method) => !METHODS.includes(method))) {
+    throw new Error(`Cloud route methods must be some of ${METHODS.join(', ')}`);
+  }
+  if (auth !== 'required' && auth !== 'none') {
+    throw new Error("Cloud route auth must be 'required' or 'none'");
+  }
+  if (rate !== 'anonymous' && rate !== 'authenticated') {
+    throw new Error("Cloud route rate must be 'anonymous' or 'authenticated'");
+  }
+  if (cache && (auth !== 'none' || methods.some((method) => method !== 'GET'))) {
+    throw new Error('Only unauthenticated GET routes may be cached by the CDN');
+  }
+  if (
+    maxBodyBytes !== undefined &&
+    (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 0)
+  ) {
+    throw new Error('maxBodyBytes must be a non-negative integer');
+  }
+}
+
+export function formatCloudCost({ reads, writes }: Usage) {
+  return `reads=${reads};writes=${writes}`;
+}
+
+function responded(res: NextApiResponse) {
+  return Boolean(res.headersSent || res.writableEnded);
+}
+
+/**
+ * Runs `listener` right before the headers go out, however the response is sent (also by a
+ * handler that answers itself), like the on-headers package.
+ */
+function beforeHeaders(res: NextApiResponse, listener: () => void) {
+  const writeHead = res.writeHead;
+  if (typeof writeHead !== 'function') return;
+  let done = false;
+  res.writeHead = function (this: NextApiResponse, ...args: unknown[]) {
+    if (!done) {
+      done = true;
+      listener();
+    }
+    return (writeHead as (...values: unknown[]) => NextApiResponse).apply(this, args);
+  } as NextApiResponse['writeHead'];
+}
+
+/** Sends `error` as `{ error: { code, message, reason?, retryAt? } }`, never cached. */
+export function sendCloudError(
+  res: NextApiResponse,
+  error: unknown,
+  now: Date,
+  cost: Usage,
+) {
+  const cloudError = toCloudError(error);
+  if (cloudError.code === 'internal') {
+    console.error('[cloud] internal error', describeErrorForLog(error));
+  } else if (!(error instanceof CloudError)) {
+    // A Firestore failure the client sees only as a code (a missing index, a malformed
+    // query, a quota): the owner still needs to see it happen.
+    console.warn(
+      `[cloud] Firestore error answered as ${cloudError.code}`,
+      describeErrorForLog(error),
+    );
+  }
+  if (responded(res)) return;
+  setNoStore(res);
+  res.setHeader('X-Cloud-Cost', formatCloudCost(cost));
+  if (cloudError.retryAt !== undefined) {
+    res.setHeader(
+      'Retry-After',
+      String(Math.max(0, Math.ceil((cloudError.retryAt - now.getTime()) / 1000))),
+    );
+  }
+  res.status(cloudError.httpStatus).json(cloudError.toBody());
+}
+
+const BEARER = /^Bearer\s+([A-Za-z0-9._-]{1,4096})$/;
+/** Firebase uids are at most 128 characters; they become document ids, so no slashes. */
+const UID = /^[^/]{1,128}$/;
+
+async function authenticate(req: NextApiRequest, admin: CloudAdmin) {
+  const header = req.headers.authorization;
+  const token = typeof header === 'string' ? BEARER.exec(header.trim())?.[1] : undefined;
+  if (!token) throw new CloudError('unauthenticated', 'Sign in first');
+  const { uid } = await admin.verifyIdToken(token);
+  if (
+    typeof uid !== 'string' ||
+    !UID.test(uid) ||
+    uid === '.' ||
+    uid === '..' ||
+    /^__.*__$/.test(uid)
+  ) {
+    throw new CloudError('unauthenticated', 'This account cannot use the cloud');
+  }
+  return uid;
+}
+
+function checkBodySize(req: NextApiRequest, maxBodyBytes: number) {
+  const declared = Number(req.headers['content-length']);
+  const size =
+    Number.isFinite(declared) && declared >= 0
+      ? declared
+      : req.body === undefined
+        ? 0
+        : Buffer.byteLength(
+            typeof req.body === 'string' ? req.body : JSON.stringify(req.body),
+          );
+  if (size > maxBodyBytes) {
+    throw new CloudError('invalid-argument', 'The request body is too large', {
+      reason: 'body-too-large',
+      httpStatus: 413,
+    });
+  }
+}
+
+/**
+ * The whole request pipeline: method (405 + Allow) → no-store → one-spelling address check for
+ * cached routes → configuration (503 not-configured) → IP rate → auth (401) → body size → handle.
+ * Every response, error or not, carries X-Cloud-Cost with the Firestore cost counted for it.
+ */
+export async function runCloudRoute(
+  route: AnyCloudRoute,
+  req: NextApiRequest,
+  res: NextApiResponse,
+  {
+    deps = defaultCloudDeps(),
+    params = {},
+    path = null,
+  }: {
+    deps?: CloudDeps;
+    params?: Record<string, string>;
+    /** The decoded segments after /api/cloud that the router matched. */
+    path?: readonly string[] | null;
+  } = {},
+) {
+  let fs: Metered | null = null;
+  const cost = () => fs?.cost() ?? { reads: 0, writes: 0 };
+  beforeHeaders(res, () => res.setHeader('X-Cloud-Cost', formatCloudCost(cost())));
+  try {
+    const method = (req.method ?? '').toUpperCase() as HttpMethod;
+    if (!route.methods.includes(method)) {
+      res.setHeader('Allow', route.methods.join(', '));
+      throw new CloudError('invalid-argument', 'Method not allowed', {
+        reason: 'method-not-allowed',
+        httpStatus: 405,
+      });
+    }
+    setNoStore(res);
+    if (route.cache) rejectCacheBypass(req, path);
+    const admin = deps.admin();
+    if (!admin) {
+      throw new CloudError('unavailable', 'Cloud is not configured on this deployment', {
+        reason: 'not-configured',
+      });
+    }
+    const ip = clientIp(req);
+    deps.ips.hit(ip, route.rate);
+    const uid = route.auth === 'required' ? await authenticate(req, admin) : null;
+    if (route.maxBodyBytes !== undefined) checkBodySize(req, route.maxBodyBytes);
+    const ledger = deps.ledger(admin);
+    fs = new Metered({
+      db: admin.db,
+      ledger,
+      account: uid ? { meter: deps.accounts, uid } : null,
+    });
+    const ctx = { uid, ip, now: deps.now(), fs, db: admin.db, ledger, params };
+    const result = await (
+      route.handle as (
+        ctx: CloudContext,
+        req: NextApiRequest,
+        res: NextApiResponse,
+      ) => unknown
+    )(ctx, req, res);
+    if (responded(res)) return;
+    if (route.cache) {
+      const { cdnMaxAge, staleWhileRevalidate, tags } = route.cache;
+      setPublicCache(res, {
+        tags: tags(ctx as CloudContext<'none'>),
+        cdnMaxAge,
+        staleWhileRevalidate,
+      });
+    }
+    res.setHeader('X-Cloud-Cost', formatCloudCost(cost()));
+    if (result === undefined) res.status(204).end();
+    else res.status(200).json(result);
+  } catch (error) {
+    sendCloudError(res, error, deps.now(), cost());
+  }
+}
+
+/** One route as a standalone Next.js API handler; the /api/cloud catch-all uses the router instead. */
+export function cloudRoute<A extends AuthMode>(
+  route: CloudRouteOptions<A>,
+  deps?: () => CloudDeps,
+): NextApiHandler {
+  checkCloudRoute(route as AnyCloudRoute);
+  return (req, res) =>
+    runCloudRoute(route as AnyCloudRoute, req, res, {
+      deps: (deps ?? defaultCloudDeps)(),
+    });
+}
