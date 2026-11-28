@@ -10,10 +10,14 @@ import { CloudError } from './errors.server';
 import { AccountMeter } from './limits.server';
 import {
   countReads,
+  documentBytes,
+  MAX_DOCUMENT_BYTES,
   Metered,
   millisOf,
   plainData,
   queryReads,
+  SIZE_UNIT_BYTES,
+  sizeUnits,
   timestampFromMillis,
   toRawDoc,
   type MeteredTransaction,
@@ -28,7 +32,9 @@ function fakeLedger() {
     reservations.push(entry);
     return {
       reserved: cost,
-      settle: (actual: Usage) => entry.settled.push({ ...actual }),
+      settle: async (actual: Usage) => {
+        entry.settled.push({ ...actual });
+      },
     };
   });
   return { ledger: { reserve }, reservations, reserve };
@@ -153,6 +159,183 @@ describe('billing rules', () => {
     expect([0, 1, 7].map(queryReads)).toEqual([1, 1, 7]);
     expect([0, 1, 1000, 1001, 25_000].map(countReads)).toEqual([1, 1, 1, 2, 25]);
   });
+
+  it('sizes documents as Firestore does, in units of 4 KiB, at least one', () => {
+    // 'a' (2) + '1' (2) + 16 for the name, then 'n' (2) + 8 for the number, and 32.
+    expect(documentBytes('a/1', { n: 1 })).toBe(20 + 10 + 32);
+    // Strings in UTF-8 plus one; maps and arrays their keys and items; times 8.
+    expect(
+      documentBytes('a/1', {
+        text: '漢字',
+        list: ['ab', true, null],
+        map: { k: Timestamp.fromMillis(0) },
+      }),
+    ).toBe(20 + (5 + 7) + (5 + 3 + 1 + 1) + (4 + 2 + 8) + 32);
+    expect(
+      [0, 1, SIZE_UNIT_BYTES, SIZE_UNIT_BYTES + 1, MAX_DOCUMENT_BYTES].map(sizeUnits),
+    ).toEqual([1, 1, 1, 2, 256]);
+  });
+});
+
+/** A snapshot of `bytes` of text in one field, as the SDK hands it over. */
+function sized(path: string, bytes: number) {
+  const data = {
+    text: 'x'.repeat(Math.max(0, bytes - documentBytes(path, { text: '' }))),
+  };
+  return { id: path.split('/').at(-1), ref: { path }, exists: true, data: () => data };
+}
+
+describe('metered Firestore access by size', () => {
+  it('reserves a query at its limit of its largest documents and settles their real units', async () => {
+    const { fs, reservations, meter } = setup();
+    const docs = [sized('a/1', 100), sized('a/2', 10_000), sized('a/3', 4_096)];
+    const query = {
+      limit: vi.fn(() => ({ get: async () => ({ size: docs.length, docs }) })),
+    };
+    await fs.query(query as never, { limit: 5, maxDocBytes: 12_000 });
+    expect(reservations[0]).toEqual({
+      reserved: { reads: 5 * 3, writes: 0 },
+      settled: [{ reads: 1 + 3 + 1, writes: 0 }],
+    });
+    expect(meter.usageOf('user-1')).toEqual({ reads: 5, writes: 0 });
+    expect(() =>
+      fs.query(query as never, { limit: 5, maxDocBytes: MAX_DOCUMENT_BYTES + 1 }),
+    ).toThrow('maxDocBytes');
+  });
+
+  it('charges a document bigger than its call allowed after the read', async () => {
+    const { fs, reservations } = setup();
+    const big = sized('users/u/attempts/old', 100_000);
+    const ref = { ...fakeRef('users/u/attempts/old'), get: vi.fn(async () => big) };
+    await fs.getDoc(ref as never);
+    expect(reservations[0]).toEqual({
+      reserved: { reads: 1, writes: 0 },
+      settled: [{ reads: sizeUnits(100_000), writes: 0 }],
+    });
+    expect(fs.cost()).toEqual({ reads: sizeUnits(100_000), writes: 0 });
+  });
+
+  it('bills writes by the size of their data and refuses one past what was reserved', async () => {
+    const { fs, reservations, commits } = setup();
+    const ref = fakeRef('users/u/progress/practice');
+    await fs.set(ref as never, { payload: 'x'.repeat(10_000) });
+    expect(reservations[0].reserved).toEqual({ reads: 0, writes: 3 });
+    const error = await fs
+      .commitBatch((batch) => batch.set(ref as never, { payload: 'x'.repeat(10_000) }), {
+        writes: 2,
+      })
+      .catch((reason) => reason);
+    expect(error).toBeInstanceOf(CloudError);
+    expect(error.code).toBe('internal');
+    expect(commits).toHaveLength(0);
+  });
+
+  it('counts a transaction read at its bound first, then at the size that came back', async () => {
+    const { fs, reservations } = setup();
+    const ref = fakeRef('users/u/settings/difficult');
+    await fs.transaction(
+      async (transaction) => {
+        await transaction.get(ref as never, { maxDocBytes: 40_000 });
+      },
+      { maxAttempts: 1, maxReads: sizeUnits(40_000), maxWrites: 0 },
+    );
+    expect(reservations[0]).toEqual({
+      reserved: { reads: 10, writes: 0 },
+      settled: [{ reads: 1, writes: 0 }],
+    });
+    // A bound past the attempt's reads is refused before anything is read.
+    const error = await fs
+      .transaction(
+        async (transaction) => {
+          await transaction.get(ref as never, { maxDocBytes: 40_000 });
+        },
+        { maxAttempts: 1, maxReads: 1, maxWrites: 0 },
+      )
+      .catch((reason) => reason);
+    expect(error).toBeInstanceOf(CloudError);
+    expect(error.code).toBe('internal');
+  });
+
+  it('counts a rewrite of a document read in the same attempt by what it adds, at least one', async () => {
+    const { fs, raw, reservations } = setup();
+    const path = 'users/u/progress/practice';
+    const stored = sized(path, 120_000);
+    const ref = fakeRef(path);
+    const run = (payload: string) =>
+      fs.transaction(
+        async (transaction) => {
+          await transaction.get(ref as never, { maxDocBytes: MAX_DOCUMENT_BYTES });
+          transaction.set(ref as never, { text: payload });
+        },
+        { maxAttempts: 1, maxReads: sizeUnits(MAX_DOCUMENT_BYTES), maxWrites: 40 },
+      );
+    raw.runTransaction.mockImplementationOnce(async (attempt) =>
+      attempt({ get: async () => stored, set: vi.fn() }),
+    );
+    // The same size again: Firestore bills one write and nothing more is stored.
+    await run(stored.data().text);
+    expect(reservations[0].settled).toEqual([{ reads: sizeUnits(120_000), writes: 1 }]);
+    raw.runTransaction.mockImplementationOnce(async (attempt) =>
+      attempt({ get: async () => stored, set: vi.fn() }),
+    );
+    // 10,000 bytes more: three units of growth.
+    await run(stored.data().text + 'y'.repeat(10_000));
+    expect(reservations[1].settled[0].writes).toBe(3);
+    raw.runTransaction.mockImplementationOnce(async (attempt) =>
+      attempt({
+        get: async () => ({ exists: false, data: () => undefined }),
+        set: vi.fn(),
+      }),
+    );
+    // A document that did not exist is all new.
+    await run(stored.data().text);
+    expect(reservations[2].settled[0].writes).toBe(sizeUnits(120_000));
+  });
+
+  it('counts a merge or a write to a document it did not read by its whole data', async () => {
+    const { fs, raw, reservations } = setup();
+    const read = fakeRef('users/u/progress/practice');
+    const other = fakeRef('users/u/progress/paper-law-114');
+    const stored = sized(read.path, 40_000);
+    raw.runTransaction.mockImplementationOnce(async (attempt) =>
+      attempt({ get: async () => stored, set: vi.fn() }),
+    );
+    await fs.transaction(
+      async (transaction) => {
+        await transaction.get(read as never, { maxDocBytes: MAX_DOCUMENT_BYTES });
+        transaction.set(read as never, { text: stored.data().text }, { merge: true });
+        transaction.set(other as never, { text: stored.data().text });
+      },
+      { maxAttempts: 1, maxReads: sizeUnits(MAX_DOCUMENT_BYTES), maxWrites: 40 },
+    );
+    expect(reservations[0].settled[0].writes).toBe(2 * sizeUnits(40_000));
+  });
+
+  it('answers an operation that cost more than reserved only once the ledger recorded it', async () => {
+    let record!: () => void;
+    const recorded = new Promise<void>((resolve) => {
+      record = resolve;
+    });
+    const settle = vi.fn(() => recorded);
+    const ledger = {
+      reserve: vi.fn(async (cost: Usage) => ({ reserved: cost, settle })),
+    };
+    const db = fakeDb().db;
+    const fs = new Metered({ db, ledger });
+    const big = sized('users/u/settings/interface', 100_000);
+    const ref = { ...fakeRef(big.ref.path), get: vi.fn(async () => big) };
+    let answered = false;
+    const read = fs.getDoc(ref as never).then(() => {
+      answered = true;
+    });
+    await vi.waitFor(() => expect(settle).toHaveBeenCalled());
+    await Promise.resolve();
+    expect(answered).toBe(false);
+    record();
+    await read;
+    expect(answered).toBe(true);
+    expect(settle).toHaveBeenCalledWith({ reads: sizeUnits(100_000), writes: 0 });
+  });
 });
 
 describe('metered Firestore access', () => {
@@ -258,7 +441,10 @@ describe('metered Firestore access', () => {
 
     expect(await fs.commitBatch(() => {}, { writes: 2 })).toEqual([]);
     expect(commits).toHaveLength(1);
-    expect(() => fs.commitBatch(() => {}, { writes: 501 })).toThrow('writes');
+    // Units of up to 500 whole documents at most.
+    expect(() =>
+      fs.commitBatch(() => {}, { writes: 500 * sizeUnits(MAX_DOCUMENT_BYTES) + 1 }),
+    ).toThrow('writes');
   });
 
   it('forwards writes with exactly the arguments given, so the SDK keeps the object form', async () => {

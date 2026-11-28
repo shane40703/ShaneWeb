@@ -21,7 +21,10 @@ import { SYNC_RECORD_LIMITS } from '@/lib/sync-records-limits';
 import { CloudError, describeErrorForLog } from './errors.server';
 import type { CloudContext } from './handler.server';
 import {
+  documentBytes,
+  MAX_DOCUMENT_BYTES,
   millisOf,
+  sizeUnits,
   toRawDoc,
   type MeteredTransaction,
   type RawDoc,
@@ -62,6 +65,27 @@ const MAX_TIME_TEXT = 40;
 const MAX_ATTEMPT_QUESTIONS = 200;
 const MAX_NOTE_CHARACTERS = 20_000;
 const MAX_CURSOR_LENGTH = 4096;
+/**
+ * The most a stored document can be, which reads reserve and writes stay within (see
+ * SIZE_UNIT_BYTES). An attempt is at most 64 KB of JSON, stored a little bigger (numbers take
+ * 8 bytes); a note is 20,000 characters of up to 4 bytes. The deletion log and the 難題標記
+ * list are single documents of id lists, held to a size here: the log drops its oldest ids
+ * past it, and a list past it is refused. Neither comes near it with the app's own ids.
+ */
+export const ATTEMPT_DOC_BYTES = SYNC_RECORD_LIMITS.attemptBytes + 4 * 1024;
+const NOTE_DOC_BYTES = 84 * 1024;
+export const DELETION_LOG_BYTES = 128 * 1024;
+export const DIFFICULT_DOC_BYTES = 160 * 1024;
+const NOTE_UNITS = sizeUnits(NOTE_DOC_BYTES);
+const LOG_UNITS = sizeUnits(DELETION_LOG_BYTES);
+const DIFFICULT_UNITS = sizeUnits(DIFFICULT_DOC_BYTES);
+/**
+ * Single documents the old rules let a tab fill with ids of any length (the deletion log's
+ * 1000 and the 難題標記 list's 5000): their reads reserve Firestore's own limit, so one written
+ * before the deny-all rules never costs more than reserved. Writes stay within the bounds above.
+ */
+const LEGACY_READ = { maxDocBytes: MAX_DOCUMENT_BYTES } as const;
+const LEGACY_UNITS = sizeUnits(MAX_DOCUMENT_BYTES);
 /** Timestamp's range ends with the year 9999. */
 const MAX_MILLIS = 253_402_300_799_999;
 
@@ -353,11 +377,18 @@ async function pull(
   ctx: CloudContext<'required'>,
   collection: CollectionReference,
   request: PullRequest,
-  { pageSize, budget }: { pageSize: number; budget: number },
+  {
+    pageSize,
+    budget,
+    maxDocBytes,
+  }: { pageSize: number; budget: number; maxDocBytes: number },
 ): Promise<PullAnswer> {
   if (request.mode === 'ids') {
     const ids = request.ids.slice(request.start);
-    const snapshots = await ctx.fs.getDocs(ids.map((id) => collection.doc(id)));
+    const snapshots = await ctx.fs.getDocs(
+      ids.map((id) => collection.doc(id)),
+      { maxDocBytes },
+    );
     const docs: RawDoc[] = [];
     let used = 0;
     let next: number | null = null;
@@ -392,7 +423,7 @@ async function pull(
   }
   if (request.mode === 'all' && request.cursor)
     query = query.startAfter(request.cursor.id);
-  const snapshot = await ctx.fs.query(query, { limit: pageSize });
+  const snapshot = await ctx.fs.query(query, { limit: pageSize, maxDocBytes });
   const docs = snapshot.docs.map(toRawDoc);
   const kept = fitting(docs, budget);
   const last = snapshot.docs[kept - 1];
@@ -468,18 +499,21 @@ async function pushAttempts(ctx: CloudContext<'required'>, req: NextApiRequest) 
   if (!accepted.size) return { results };
   // One read of the log: a copy of a deleted record is refused, and the device that sent it
   // drops it instead of sending it again.
-  const log = await ctx.fs.getDoc(deletionLogRef(ctx.db, ctx.uid));
+  const log = await ctx.fs.getDoc(deletionLogRef(ctx.db, ctx.uid), LEGACY_READ);
   const logged = new Set(log.exists ? parseDeletionLog(log.data()) : []);
   const attempts = attemptsOf(ctx.db, ctx.uid);
   const writes = [...accepted].filter(([id]) => !logged.has(id));
   // Each its own commit, so each gets its own syncedAt: one shared time would make every read
-  // from that time on read the whole batch again.
+  // from that time on read the whole batch again. Each field sent replaces the stored one whole
+  // (a field it leaves out, such as a missing year, stays as the old tabs' merge kept it): a
+  // merge would add every answers key to the ones stored, and the same id sent again with new
+  // keys would grow the record past what its reads reserve, up to Firestore's 1 MiB.
   const outcomes = await Promise.allSettled(
     writes.map(([id, attempt]) =>
       ctx.fs.set(
         attempts.doc(id),
         { ...attempt, syncedAt: FieldValue.serverTimestamp() },
-        { merge: true },
+        { mergeFields: [...Object.keys(attempt), 'syncedAt'] },
       ),
     ),
   );
@@ -500,6 +534,20 @@ async function pushAttempts(ctx: CloudContext<'required'>, req: NextApiRequest) 
 }
 
 /**
+ * The log as stored: its latest ids (withDeletions keeps 1000), fewer when long ids would take
+ * it past DELETION_LOG_BYTES.
+ */
+export function storedDeletionLog(path: string, attemptIds: readonly string[]) {
+  let kept = [...attemptIds];
+  const size = (ids: readonly string[]) =>
+    documentBytes(path, { attemptIds: ids, syncedAt: FieldValue.serverTimestamp() });
+  while (kept.length > 1 && size(kept) > DELETION_LOG_BYTES) {
+    kept = kept.slice(Math.max(1, Math.ceil(kept.length / 20)));
+  }
+  return kept;
+}
+
+/**
  * Deletes these attempts and lists them in the deletion log in one transaction, so no page
  * sees one without the other. The log keeps the latest 1000, oldest first, each once.
  */
@@ -510,22 +558,23 @@ async function deleteAttempts(ctx: CloudContext<'required'>, req: NextApiRequest
   await inTransaction(
     ctx,
     async (transaction) => {
-      const snapshot = await transaction.get(log);
+      const snapshot = await transaction.get(log, LEGACY_READ);
       const logged = snapshot.exists ? parseDeletionLog(snapshot.data()) : [];
       ids.forEach((id) => transaction.delete(attempts.doc(id)));
       transaction.set(log, {
-        attemptIds: withDeletions(logged, ids),
+        attemptIds: storedDeletionLog(log.path, withDeletions(logged, ids)),
         syncedAt: FieldValue.serverTimestamp(),
       });
       bumpSyncMarker(transaction, ctx.uid, ['deletions', 'attempts']);
     },
-    { maxReads: 1, maxWrites: ids.length + 2 },
+    // Each delete, the log and the marker.
+    { maxReads: LEGACY_UNITS, maxWrites: ids.length + LOG_UNITS + 1 },
   );
   return { deleted: ids };
 }
 
 async function readDeletionLog(ctx: CloudContext<'required'>) {
-  const snapshot = await ctx.fs.getDoc(deletionLogRef(ctx.db, ctx.uid));
+  const snapshot = await ctx.fs.getDoc(deletionLogRef(ctx.db, ctx.uid), LEGACY_READ);
   const data = snapshot.data();
   return {
     exists: snapshot.exists,
@@ -580,7 +629,7 @@ async function pushNotes(ctx: CloudContext<'required'>, req: NextApiRequest) {
         ctx,
         async (transaction) => {
           const ref = notes.doc(note.questionId);
-          const snapshot = await transaction.get(ref);
+          const snapshot = await transaction.get(ref, { maxDocBytes: NOTE_DOC_BYTES });
           const stored = snapshot.data();
           const storedVersion =
             typeof stored?.updatedAt === 'string' ? stored.updatedAt : '';
@@ -604,7 +653,7 @@ async function pushNotes(ctx: CloudContext<'required'>, req: NextApiRequest) {
           });
           return { kept: null, wrote: true };
         },
-        { maxReads: 1, maxWrites: 1 },
+        { maxReads: NOTE_UNITS, maxWrites: NOTE_UNITS },
       ),
     ),
   );
@@ -626,7 +675,7 @@ async function pushNotes(ctx: CloudContext<'required'>, req: NextApiRequest) {
 }
 
 async function readDifficult(ctx: CloudContext<'required'>) {
-  const snapshot = await ctx.fs.getDoc(difficultRef(ctx.db, ctx.uid));
+  const snapshot = await ctx.fs.getDoc(difficultRef(ctx.db, ctx.uid), LEGACY_READ);
   const data = snapshot.data();
   const questionIds = snapshot.exists ? parseCloudDifficultSettings(data) : [];
   return {
@@ -671,7 +720,7 @@ async function applyDifficult(ctx: CloudContext<'required'>, req: NextApiRequest
   return inTransaction(
     ctx,
     async (transaction) => {
-      const snapshot = await transaction.get(ref);
+      const snapshot = await transaction.get(ref, LEGACY_READ);
       const data = snapshot.data();
       const stored = snapshot.exists ? parseCloudDifficultSettings(data) : [];
       if (!stored) {
@@ -695,16 +744,19 @@ async function applyDifficult(ctx: CloudContext<'required'>, req: NextApiRequest
         };
       }
       const updatedAt = ctx.now.toISOString();
-      transaction.set(ref, {
-        questionIds,
-        updatedAt,
-        syncedAt: FieldValue.serverTimestamp(),
-      });
+      const next = { questionIds, updatedAt, syncedAt: FieldValue.serverTimestamp() };
+      if (documentBytes(ref.path, next) > DIFFICULT_DOC_BYTES) {
+        throw badRequest(
+          'too-many-difficult',
+          `The marked questions' ids are past ${DIFFICULT_DOC_BYTES} bytes`,
+        );
+      }
+      transaction.set(ref, next);
       bumpSyncMarker(transaction, ctx.uid, ['difficult']);
       // The commit's time is not known here.
       return { questionIds, updatedAt, syncedAt: null };
     },
-    { maxReads: 1, maxWrites: 2 },
+    { maxReads: LEGACY_UNITS, maxWrites: DIFFICULT_UNITS + 1 },
   );
 }
 
@@ -735,6 +787,7 @@ export function createSyncRecordRoutes({
           pull(ctx, attemptsOf(ctx.db, ctx.uid), readPull(jsonBody(req), true), {
             pageSize: attemptsPageSize,
             budget,
+            maxDocBytes: ATTEMPT_DOC_BYTES,
           }),
       },
     },
@@ -788,6 +841,7 @@ export function createSyncRecordRoutes({
           pull(ctx, notesOf(ctx.db, ctx.uid), readPull(jsonBody(req), false), {
             pageSize: notesPageSize,
             budget,
+            maxDocBytes: NOTE_DOC_BYTES,
           }),
       },
     },

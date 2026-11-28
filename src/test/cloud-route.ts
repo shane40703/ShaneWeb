@@ -115,6 +115,14 @@ export function fakeResponse() {
       state.body = body;
       return res.end();
     },
+    /** A body sent as text; JSON text reads back as what res.json() would have recorded. */
+    send(body: unknown) {
+      const json = String(headers.get('content-type') ?? '').startsWith(
+        'application/json',
+      );
+      state.body = json && typeof body === 'string' ? JSON.parse(body) : body;
+      return res.end();
+    },
     end() {
       if (!state.headersSent) res.writeHead(state.statusCode);
       state.writableEnded = true;

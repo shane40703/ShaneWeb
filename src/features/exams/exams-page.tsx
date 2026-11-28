@@ -526,7 +526,7 @@ export function ExamsPage({
       setPostContent('');
       notify(
         '投稿完成',
-        shared.enabled ? '其他使用者約 1 分鐘內就會看到這則內容。' : '內容已保存在目前瀏覽器。',
+        shared.enabled ? '其他使用者約 1–2 分鐘內就會看到這則內容。' : '內容已保存在目前瀏覽器。',
       );
     } catch (reason) {
       notify(

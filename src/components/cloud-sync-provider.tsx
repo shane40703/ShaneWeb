@@ -20,6 +20,7 @@ import { CloudApiError, isCloudPaused } from '@/lib/cloud-api';
 import {
   createVisiblePoller,
   defaultPollBackoff,
+  PAUSE_RECHECK_MS,
   POLL_BACKOFF,
   type VisiblePoller,
 } from '@/lib/cloud-poll';
@@ -1490,14 +1491,30 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const ends = [paused.reads, paused.writes].filter((time): time is number => time !== null);
     if (!ends.length) return;
-    const timer = setTimeout(() => {
-      const now = Date.now();
-      setPaused((current) => {
-        const reads = current.reads !== null && current.reads <= now ? null : current.reads;
-        const writes = current.writes !== null && current.writes <= now ? null : current.writes;
-        return reads === current.reads && writes === current.writes ? current : { reads, writes };
-      });
-    }, Math.max(0, Math.min(...ends) - Date.now()) + Math.round(Math.random() * PAUSE_SPREAD_MS));
+    // Held writes try again within half an hour even before their time: the owner may have
+    // lifted the pause or raised the limit; one still refused pauses again until the same time.
+    // A read pause ends at its time or when the marker's own retry goes through.
+    const recheck = paused.writes === null ? Infinity : Date.now() + PAUSE_RECHECK_MS;
+    const due = Math.min(...ends, recheck);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // A timer and Date.now() round differently, and a clock being corrected can fall behind: the
+    // timer can run while the clock still reads a little before `due`. Nothing has ended then and
+    // this effect would not run again, so wait again. The spread comes before the first wait only.
+    const wait = (delay: number) => {
+      timer = setTimeout(() => {
+        const now = Date.now();
+        if (now < due) {
+          wait(due - now);
+          return;
+        }
+        setPaused((current) => {
+          const reads = current.reads !== null && current.reads <= now ? null : current.reads;
+          const writes = current.writes !== null && (current.writes <= now || recheck <= now) ? null : current.writes;
+          return reads === current.reads && writes === current.writes ? current : { reads, writes };
+        });
+      }, Math.min(2 ** 31 - 1, delay));
+    };
+    wait(Math.max(0, due - Date.now()) + Math.round(Math.random() * PAUSE_SPREAD_MS));
     return () => clearTimeout(timer);
   }, [paused]);
 

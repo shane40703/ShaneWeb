@@ -7,6 +7,7 @@ describe('cloud limits from the environment', () => {
     expect(readCloudConfig({})).toEqual({
       dailyLimit: { reads: 500_000, writes: 100_000 },
       accountDailyLimit: { reads: 20_000, writes: 5_000 },
+      ipDailyLimit: { reads: 20_000, writes: 2_000 },
       ipPerMinute: { anonymous: 120, authenticated: 600 },
     });
     expect(readCloudConfig({})).toEqual(CLOUD_CONFIG_DEFAULTS);
@@ -19,12 +20,15 @@ describe('cloud limits from the environment', () => {
         CLOUD_DAILY_WRITE_LIMIT: '200',
         CLOUD_ACCOUNT_DAILY_READ_LIMIT: '30',
         CLOUD_ACCOUNT_DAILY_WRITE_LIMIT: '4',
+        CLOUD_IP_DAILY_READ_LIMIT: '70',
+        CLOUD_IP_DAILY_WRITE_LIMIT: '8',
         CLOUD_IP_ANON_PER_MINUTE: '5',
         CLOUD_IP_AUTH_PER_MINUTE: '6',
       }),
     ).toEqual({
       dailyLimit: { reads: 1000, writes: 200 },
       accountDailyLimit: { reads: 30, writes: 4 },
+      ipDailyLimit: { reads: 70, writes: 8 },
       ipPerMinute: { anonymous: 5, authenticated: 6 },
     });
   });

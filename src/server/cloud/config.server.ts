@@ -7,6 +7,8 @@ export interface CloudConfig {
   dailyLimit: Usage;
   /** Per account per server instance per Pacific day. */
   accountDailyLimit: Usage;
+  /** Requests without an account, per IP (an IPv6 /64) per server instance per Pacific day. */
+  ipDailyLimit: Usage;
   /** Requests per IP per minute per server instance. */
   ipPerMinute: { anonymous: number; authenticated: number };
 }
@@ -14,6 +16,7 @@ export interface CloudConfig {
 export const CLOUD_CONFIG_DEFAULTS: CloudConfig = {
   dailyLimit: { reads: 500_000, writes: 100_000 },
   accountDailyLimit: { reads: 20_000, writes: 5_000 },
+  ipDailyLimit: { reads: 20_000, writes: 2_000 },
   ipPerMinute: { anonymous: 120, authenticated: 600 },
 };
 
@@ -46,6 +49,10 @@ export function readCloudConfig(env: CloudEnv = process.env): CloudConfig {
         'CLOUD_ACCOUNT_DAILY_WRITE_LIMIT',
         defaults.accountDailyLimit.writes,
       ),
+    },
+    ipDailyLimit: {
+      reads: count(env, 'CLOUD_IP_DAILY_READ_LIMIT', defaults.ipDailyLimit.reads),
+      writes: count(env, 'CLOUD_IP_DAILY_WRITE_LIMIT', defaults.ipDailyLimit.writes),
     },
     ipPerMinute: {
       anonymous: count(env, 'CLOUD_IP_ANON_PER_MINUTE', defaults.ipPerMinute.anonymous),

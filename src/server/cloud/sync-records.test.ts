@@ -3,11 +3,14 @@ import { describe, expect, it } from 'vitest';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { fakeRequest, fakeResponse } from '@/test/cloud-route';
 import { createCloudRouter } from './router.server';
+import { documentBytes } from './metered.server';
 import {
   attemptProblem,
   createSyncRecordRoutes,
+  DELETION_LOG_BYTES,
   encodeCursor,
   noteProblem,
+  storedDeletionLog,
   syncRecordRoutes,
   type SyncRecordRouteOptions,
 } from './sync-records.server';
@@ -132,6 +135,29 @@ describe('GET /sync/deletions', () => {
       attemptIds: ['a1', 'a2'],
       syncedAt: 1_764_000_000_123,
     });
+  });
+});
+
+describe('the deletion log as stored', () => {
+  const path = 'users/u1/deletions/attempts';
+  const size = (ids: readonly string[]) =>
+    documentBytes(path, { attemptIds: ids, syncedAt: FieldValue.serverTimestamp() });
+
+  it("keeps every one of the app's own ids", () => {
+    const ids = Array.from({ length: 1000 }, (_, index) => `paper-law-114-${index}`);
+    expect(storedDeletionLog(path, ids)).toEqual(ids);
+  });
+
+  it('drops the oldest ids when long ones would take it past its size', () => {
+    const ids = Array.from(
+      { length: 1000 },
+      (_, index) => `${index}-${'x'.repeat(1400)}`,
+    );
+    const kept = storedDeletionLog(path, ids);
+    expect(size(kept)).toBeLessThanOrEqual(DELETION_LOG_BYTES);
+    expect(kept.length).toBeGreaterThan(50);
+    // The newest stay, in order.
+    expect(kept).toEqual(ids.slice(-kept.length));
   });
 });
 
@@ -290,7 +316,10 @@ describe('POST /sync/attempts/push', () => {
     expect(
       (written[0].data.syncedAt as FieldValue).isEqual(FieldValue.serverTimestamp()),
     ).toBe(true);
-    expect(written[0].options).toEqual({ merge: true });
+    // Each field sent replaces the stored one whole: a merge would add answers keys forever.
+    expect(written[0].options).toEqual({
+      mergeFields: [...Object.keys(attempt('a1')), 'syncedAt'],
+    });
     const markers = store.writes.filter(
       ({ path }) => path === 'users/u1/meta/syncMarker',
     );

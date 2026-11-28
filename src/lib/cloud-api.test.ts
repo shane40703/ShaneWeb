@@ -191,6 +191,39 @@ describe('cloudFetch', () => {
     });
   });
 
+  it('waits 20 s for a read and 40 s for a write, past the function’s own 30 s', async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementation(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('Aborted', 'AbortError')),
+            );
+          }),
+      );
+      const settled = (promise: Promise<unknown>) => {
+        const state = { done: false };
+        promise.then(
+          () => (state.done = true),
+          () => (state.done = true),
+        );
+        return state;
+      };
+      const read = settled(cloudFetch('/announcements'));
+      const write = settled(
+        cloudFetch('/announcements/receipt', { method: 'POST', body: {} }),
+      );
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(read.done).toBe(true);
+      expect(write.done).toBe(false);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(write.done).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('reports a cancel by the caller as cancelled', async () => {
     fetchMock.mockImplementation(
       (_url, init) =>

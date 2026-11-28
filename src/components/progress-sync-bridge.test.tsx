@@ -364,35 +364,34 @@ it('asks the marker at once on 立即同步 while the reads are healthy', async 
   expect(reads()).toBe(1);
 });
 
-it('shows a spent daily budget as paused until it resets, and reads again only then', async () => {
+it('shows a spent daily budget as paused until it resets, and reads again every half hour meanwhile', async () => {
   vi.useFakeTimers({ now: new Date('2026-11-28T05:00:00Z') });
   const resetAt = Date.parse('2026-11-28T08:00:00Z');
+  const spent = { code: 'resource-exhausted', reason: 'daily-budget', retryAt: resetAt };
   const { onStatus } = await mount('alice');
-  await failRead(503, {
-    code: 'resource-exhausted',
-    reason: 'daily-budget',
-    retryAt: resetAt,
-  });
-  expect(lastStatus(onStatus)).toEqual({
-    status: 'paused',
-    error: '',
-    pausedUntil: resetAt,
-  });
+  await failRead(503, spent);
+  const paused = { status: 'paused', error: '', pausedUntil: resetAt };
+  expect(lastStatus(onStatus)).toEqual(paused);
   await dispatch(new Event('online'));
   await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
-  await advance(resetAt - Date.now() - 1);
+  await advance(30 * 60_000 - 1);
   expect(listens()).toBe(1);
-  expect(lastStatus(onStatus).status).toBe('paused');
+  expect(lastStatus(onStatus)).toEqual(paused);
+  // Hours before the reset the owner may have lifted the pause: it reads again, still paused.
   await advance(1);
   expect(listens()).toBe(2);
-  expect(lastStatus(onStatus)).toEqual({ status: 'syncing', error: '' });
+  expect(lastStatus(onStatus)).toEqual(paused);
+  await failRead(503, spent);
+  expect(lastStatus(onStatus)).toEqual(paused);
+  await advance(30 * 60_000);
+  expect(listens()).toBe(3);
+  // This time it was lifted: the read goes through, and the pause ends before its time.
   await answerRead();
   expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
-  await advance(10_000);
-  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+  expect(Date.now()).toBeLessThan(resetAt);
 });
 
-it('keeps an upload refused for the budget paused until its time, whatever reads succeed', async () => {
+it('keeps an upload refused for the budget paused, whatever reads succeed, and tries it within half an hour', async () => {
   vi.useFakeTimers({ now: new Date('2026-11-28T05:00:00Z') });
   const resetAt = Date.parse('2026-11-28T08:00:00Z');
   localStorage.setItem('shaneweb:quiz-progress', draft);
@@ -416,16 +415,90 @@ it('keeps an upload refused for the budget paused until its time, whatever reads
   await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
   await dispatch(new Event('focus'));
   expect(lastStatus(onStatus).status).toBe('paused');
-  await advance(resetAt - Date.now() - 1);
+  await advance(30 * 60_000 - 1);
   expect(uploads()).toHaveLength(1);
   expect(lastStatus(onStatus).status).toBe('paused');
-  // At the reset the upload goes again; a failure of another kind then shows as itself.
+  // Half an hour on, hours before the reset, the upload goes again, still shown as paused.
   await advance(1);
   expect(uploads()).toHaveLength(2);
-  expect(lastStatus(onStatus)).toEqual({ status: 'syncing', error: '' });
-  await act(() => cloud.drop('POST', PROGRESS));
-  expect(lastStatus(onStatus)).toMatchObject({ status: 'error' });
-  await dispatch(new Event('online'));
+  expect(lastStatus(onStatus)).toEqual({ status: 'paused', error: '', pausedUntil: resetAt });
+  // The owner had lifted it: the upload goes through and the pause ends before its time.
+  await act(() =>
+    cloud.answer('POST', PROGRESS, { record: uploaded().record, written: true }),
+  );
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+  expect(Date.now()).toBeLessThan(resetAt);
+});
+
+it('reads again exactly at the reset after refusals all along, not half an hour late', async () => {
+  vi.useFakeTimers({ now: new Date('2026-11-28T05:10:00Z') });
+  const resetAt = Date.parse('2026-11-28T08:00:00Z');
+  const spent = { code: 'resource-exhausted', reason: 'daily-budget', retryAt: resetAt };
+  const { onStatus } = await mount('alice');
+  // Refused at 05:10, then at every recheck half an hour on: 05:40, …, 07:40.
+  await failRead(503, spent);
+  for (let recheck = 0; recheck < 5; recheck += 1) {
+    await advance(30 * 60_000);
+    await failRead(503, spent);
+  }
+  expect(listens()).toBe(6);
+  // Twenty minutes left: the next read is at the reset itself.
+  await advance(resetAt - Date.now() - 1);
+  expect(listens()).toBe(6);
+  expect(lastStatus(onStatus)).toEqual({
+    status: 'paused',
+    error: '',
+    pausedUntil: resetAt,
+  });
+  await advance(1);
+  expect(listens()).toBe(7);
+  await answerRead();
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+});
+
+it('reads again within seconds when its clock is already past the reset the server named', async () => {
+  // This clock runs 300 ms ahead: it read at the reset, which the server has not reached.
+  vi.useFakeTimers({ now: new Date('2026-11-28T08:00:00.300Z') });
+  const resetAt = Date.parse('2026-11-28T08:00:00Z');
+  const { onStatus } = await mount('alice');
+  await failRead(503, { code: 'resource-exhausted', reason: 'daily-budget', retryAt: resetAt });
+  expect(lastStatus(onStatus)).toEqual({
+    status: 'paused',
+    error: '',
+    pausedUntil: Date.parse('2026-11-28T08:00:05.300Z'),
+  });
+  await advance(5_000 - 1);
+  expect(listens()).toBe(1);
+  await advance(1);
+  expect(listens()).toBe(2);
+  await answerRead();
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+});
+
+it('uploads again exactly at the reset after refusals all along, not half an hour late', async () => {
+  vi.useFakeTimers({ now: new Date('2026-11-28T05:10:00Z') });
+  const resetAt = Date.parse('2026-11-28T08:00:00Z');
+  const refuse = () =>
+    act(() =>
+      cloud.fail('POST', PROGRESS, 503, {
+        code: 'resource-exhausted',
+        reason: 'daily-budget',
+        retryAt: resetAt,
+      }),
+    );
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  const { onStatus } = await mount('alice');
+  await answerRead();
+  await refuse();
+  for (let recheck = 0; recheck < 5; recheck += 1) {
+    await advance(30 * 60_000);
+    await refuse();
+  }
+  expect(uploads()).toHaveLength(6);
+  await advance(resetAt - Date.now() - 1);
+  expect(uploads()).toHaveLength(6);
+  await advance(1);
+  expect(uploads()).toHaveLength(7);
   await act(() =>
     cloud.answer('POST', PROGRESS, { record: uploaded().record, written: true }),
   );

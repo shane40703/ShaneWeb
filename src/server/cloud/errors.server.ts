@@ -1,3 +1,5 @@
+import { nextUsageReset } from './day.server';
+
 /**
  * Errors of the /api/cloud routes. Codes keep Firestore's names, so browser code that already
  * classifies Firestore errors (firestoreErrorCode, listenRetryDelay, the push and progress
@@ -30,7 +32,9 @@ export interface CloudErrorBody {
 const THROTTLE_REASONS = new Set([
   'rate-limited',
   'account-daily-limit',
+  'ip-daily-limit',
   'content-limit',
+  'daily-content-limit',
 ]);
 
 export function cloudErrorStatus(code: CloudErrorCode, reason?: string) {
@@ -135,13 +139,17 @@ function grpcStatus(error: unknown): number | 'network' | null {
   return name in GRPC ? GRPC[name as keyof typeof GRPC] : null;
 }
 
-/** Maps anything thrown while serving a request to the error the client receives. */
-export function toCloudError(error: unknown): CloudError {
+/**
+ * Maps anything thrown while serving a request to the error the client receives. Given the
+ * time, Firestore's own quota names when it resets: at Pacific midnight, with the usage day.
+ */
+export function toCloudError(error: unknown, now?: Date): CloudError {
   if (error instanceof CloudError) return error;
   switch (grpcStatus(error)) {
     case GRPC['resource-exhausted']:
       return new CloudError('resource-exhausted', 'Firestore quota exceeded', {
         reason: 'firestore-quota',
+        ...(now ? { retryAt: nextUsageReset(now).getTime() } : {}),
       });
     case GRPC.unavailable:
     case GRPC['deadline-exceeded']:

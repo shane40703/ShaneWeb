@@ -1079,6 +1079,35 @@ describe('CloudSyncProvider checkpoint', () => {
       expect(controls.status).toBe('synced');
       expect(controls.pausedUntil).toBeNull();
     });
+
+    it('tries a held deletion again every half hour when the reset is hours away', async () => {
+      await load();
+      const retryAt = Date.now() + 5 * HOUR;
+      cloud.deleteError = budgetSpent(retryAt);
+      await remove('a1');
+      await pass(500);
+      expect(controls.status).toBe('paused');
+      expect(controls.pausedUntil).toBe(retryAt);
+      // Still spent at the first recheck: paused again, until the same time.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31 * MINUTE);
+      });
+      await pass(500);
+      expect(cloud.deleteCalls).toBe(2);
+      expect(controls.status).toBe('paused');
+      expect(controls.pausedUntil).toBe(retryAt);
+      // The owner lifted the pause meanwhile: the next recheck goes through.
+      cloud.deleteError = null;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31 * MINUTE);
+      });
+      await pass(500);
+      expect(cloud.deleteCalls).toBe(3);
+      expect(serverLog()).toEqual(['a1']);
+      expect(controls.status).toBe('synced');
+      expect(controls.pausedUntil).toBeNull();
+      expect(Date.now()).toBeLessThan(retryAt);
+    });
   });
 
   describe('with a deletion log on the server', () => {
@@ -1864,6 +1893,32 @@ describe('CloudSyncProvider checkpoint', () => {
         `${attemptsPath}/a1`,
         `${attemptsPath}/a2`,
       ]);
+      expect(controls.status).toBe('synced');
+      expect(controls.pausedUntil).toBeNull();
+    });
+
+    it('goes on by itself when the timer for the pause runs while the clock reads just before it', async () => {
+      await load();
+      const retryAt = Date.now() + 10 * MINUTE;
+      cloud.pushError = budgetSpent(retryAt);
+      await save('a1');
+      await pass(500);
+      expect(controls.status).toBe('paused');
+      cloud.pushError = null;
+      // A timer and Date.now() round differently, and a clock being corrected can fall behind, so
+      // the timer for the end of the pause can run while the clock still reads just before it.
+      const clock = Date.now;
+      const behind = vi.spyOn(Date, 'now').mockImplementation(() => clock() - 1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(retryAt - clock());
+      });
+      expect(controls.status).toBe('paused');
+      behind.mockRestore();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      await pass(500);
+      expect(cloud.writes).toEqual([`${attemptsPath}/a1`, `${attemptsPath}/a1`]);
       expect(controls.status).toBe('synced');
       expect(controls.pausedUntil).toBeNull();
     });

@@ -327,12 +327,55 @@ test("a question's reactions are its shown posts' replies, oldest first, and the
       },
     },
   });
-  assert.equal(
-    sent.headers['vercel-cache-tag'],
-    'cloud-question-law-114-01,cloud-paper-law-114',
-  );
+  // The question's tag alone: posts elsewhere in the paper change nothing here.
+  assert.equal(sent.headers['vercel-cache-tag'], 'cloud-question-law-114-01');
   // Two posts of the question, then p1's three replies and two likes.
   assert.equal(sent.headers['x-cloud-cost'], 'reads=7;writes=0');
+});
+
+test("a question's reactions read posts, replies and likes a page at a time, all of them", async () => {
+  await seedPost('p1', {});
+  const p1 = posts().doc('p1');
+  const batch = db.batch();
+  for (let index = 0; index < 60; index += 1) {
+    batch.set(p1.collection('replies').doc(`r${String(index).padStart(2, '0')}`), {
+      content: `回覆 ${index}`,
+      authorId: `u${index}`,
+      authorName: ANONYMOUS,
+      createdAt: at(START - (60 - index) * 1_000),
+    });
+  }
+  for (let index = 0; index < 120; index += 1) {
+    const uid = `u${String(index).padStart(3, '0')}`;
+    batch.set(p1.collection('likes').doc(uid), { userId: uid, createdAt: at(START) });
+  }
+  await batch.commit();
+  const sent = await call('GET', '/discussions/question/law-114-01/reactions');
+  assert.equal(sent.statusCode, 200);
+  const { replies, likedBy } = sent.body.reactions.p1;
+  assert.deepEqual(
+    replies.map((reply: { id: string }) => reply.id),
+    Array.from({ length: 60 }, (_, index) => `r${String(index).padStart(2, '0')}`),
+  );
+  assert.equal(likedBy.length, 120);
+  assert.equal(new Set(likedBy).size, 120);
+  // One post, then the replies in pages of 50 (50 + 10) and the likes in pages of 100 (100 + 20).
+  assert.equal(sent.headers['x-cloud-cost'], 'reads=181;writes=0');
+  // Each call reserves one page (at most 300 here), so one base lease of 500 serves it all.
+  assert.equal(ledger.ledgerSnapshot().granted.reads, 500);
+});
+
+test("a question with more posts than a page reads every one's reactions", async () => {
+  await Promise.all(
+    Array.from({ length: 55 }, (_, index) =>
+      seedPost(`p${String(index).padStart(2, '0')}`, {}),
+    ),
+  );
+  const sent = await call('GET', '/discussions/question/law-114-01/reactions');
+  assert.equal(sent.statusCode, 200);
+  assert.equal(Object.keys(sent.body.reactions).length, 55);
+  // The posts in pages of 50 (50 + 5), then each post's empty replies and likes, one read each.
+  assert.equal(sent.headers['x-cloud-cost'], 'reads=165;writes=0');
 });
 
 test("my-reports answers only the reader's own reports, privately", async () => {
@@ -476,7 +519,8 @@ test('posts go at most one a minute and 30 a day per account, counted again each
   });
   const daily = await send();
   assert.equal(daily.statusCode, 429);
-  assert.equal(daily.body.error.message, '今天的發文次數已達上限，明天再來分享。');
+  assert.equal(daily.body.error.message, '今天的發文次數已達上限。');
+  assert.equal(daily.body.error.reason, 'daily-content-limit');
   assert.equal(daily.body.error.retryAt, nextUsageReset(now()).getTime());
 
   clock = nextUsageReset(now()).getTime();
@@ -680,8 +724,8 @@ test('a reply needs an active post, and replies go at most one each 10 seconds',
     'createdAt',
   ]);
   assert.equal(data?.authorName, ANONYMOUS);
-  // A reply changes the question's reactions, not its paper's list.
-  assert.deepEqual(invalidated, [['cloud-question-law-114-01']]);
+  // A reply purges no CDN copy (reactionTags): every region would read the question again.
+  assert.deepEqual(invalidated, []);
 
   const tooSoon = await reply('p1', '又一則', 'u1');
   assert.equal(tooSoon.statusCode, 429);
@@ -723,7 +767,7 @@ test('a reply is deleted by its author alone, for good, and deleting it again is
   assert.equal((await remove('u1')).statusCode, 200);
   assert.equal((await db.doc('discussionPosts/p1/replies/r1').get()).exists, false);
   assert.equal((await remove('u1')).statusCode, 200);
-  assert.deepEqual(invalidated, [['cloud-question-law-114-01']]);
+  assert.deepEqual(invalidated, [], 'replies purge no CDN copy');
 });
 
 test('likes and unlikes end as asked, whatever the button thought', async () => {
@@ -743,10 +787,7 @@ test('likes and unlikes end as asked, whatever the button thought', async () => 
   assert.deepEqual((await like('DELETE')).body, { liked: false });
   assert.equal((await db.doc('discussionPosts/p1/likes/u1').get()).exists, false);
   assert.deepEqual((await like('DELETE')).body, { liked: false });
-  assert.deepEqual(invalidated, [
-    ['cloud-question-law-114-01'],
-    ['cloud-question-law-114-01'],
-  ]);
+  assert.deepEqual(invalidated, [], 'likes purge no CDN copy');
 
   assert.equal((await like('PUT', 'gone')).statusCode, 409);
   // A like can always be taken back, even from a deleted post.
@@ -776,5 +817,6 @@ test('a report is made once per account, privately, and only for an active post'
   await discussionLimitsRef(db, 'u2').set({ day: '2026-11-28', reports: 20 });
   const capped = await report('p1', 'u2');
   assert.equal(capped.statusCode, 429);
-  assert.equal(capped.body.error.message, '今天的檢舉次數已達上限，明天再試。');
+  assert.equal(capped.body.error.message, '今天的檢舉次數已達上限。');
+  assert.equal(capped.body.error.reason, 'daily-content-limit');
 });

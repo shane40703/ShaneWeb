@@ -7,8 +7,9 @@ rules_version = '2';
 //
 // Publish only 1-2 days AFTER the /api/cloud version of the site is live: until then, tabs
 // still running the old code read and write here with the client SDK. To go back after
-// publishing, publish the old rules (git show 09cbca4e:firestore.rules) before rolling back
-// the site. See src/firebase/README.md.
+// publishing: on Blaze, switch the project back to Spark first (the old rules have no cap);
+// then publish the old rules (git show 09cbca4e:firestore.rules) before rolling back the site,
+// and publish no rules again while the old site runs. See src/firebase/README.md.
 service cloud.firestore {
   match /databases/{database}/documents {
     match /{document=**} {

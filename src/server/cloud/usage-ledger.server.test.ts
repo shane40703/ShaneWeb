@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DocumentData, Firestore } from 'firebase-admin/firestore';
 import { CloudError } from './errors.server';
 import {
+  anonymousLimits,
   firestoreLedgerStore,
   LEASE_COST,
+  leaseReserve,
   UsageLedger,
   type LeaseResult,
   type LedgerStore,
@@ -53,6 +55,7 @@ function deferred<T>() {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -85,12 +88,279 @@ describe('usage ledger pool', () => {
     expect(ledger.ledgerSnapshot().pool.reads).toBe(497);
 
     const overrun = await ledger.reserve({ reads: 497, writes: 0 });
-    overrun.settle({ reads: 510, writes: 0 });
+    const recorded = overrun.settle({ reads: 510, writes: 0 });
     expect(ledger.ledgerSnapshot().pool.reads).toBe(-13);
-    await ledger.reserve({ reads: 1, writes: 0 });
+    await recorded;
+    // The overrun is recorded at once, as owed, before the operation's answer goes out.
     expect(lease).toHaveBeenCalledTimes(2);
-    // The shortfall covers the debt as well as the request.
-    expect(lease.mock.calls[1][1].reads).toBeGreaterThanOrEqual(14);
+    expect(lease.mock.calls[1]).toEqual([
+      '2026-11-28',
+      { reads: 0, writes: 0 },
+      DEFAULTS,
+      undefined,
+      { reads: 13, writes: 0 },
+    ]);
+    expect(ledger.ledgerSnapshot().pool.reads).toBe(0);
+    await ledger.reserve({ reads: 1, writes: 0 });
+    expect(lease).toHaveBeenCalledTimes(3);
+    expect(lease.mock.calls[2][1].reads).toBeGreaterThanOrEqual(1);
+  });
+
+  it('records an overrun even when the day has nothing left, and waits for it', async () => {
+    const { db, docs } = memoryFirestore();
+    const time = clock();
+    const first = new UsageLedger(firestoreLedgerStore(db), {
+      defaults: { reads: 1_000, writes: 100 },
+      baseLease: { reads: 900, writes: 10 },
+      now: time.now,
+    });
+    const reservation = await first.reserve({ reads: 800, writes: 0 });
+    // A document far bigger than its call reserved.
+    let done = false;
+    const recorded = reservation.settle({ reads: 5_000, writes: 0 }).then(() => {
+      done = true;
+    });
+    expect(done).toBe(false);
+    await recorded;
+    const day = docs.get('usageLedger/2026-11-28');
+    // Past the limit: what was spent is on the day, so no instance leases more.
+    expect(day?.reads).toBe(900 + 4_100 + 2 * LEASE_COST.reads);
+    expect(first.ledgerSnapshot().pool.reads).toBe(0);
+    const second = new UsageLedger(firestoreLedgerStore(db), {
+      defaults: { reads: 1_000, writes: 100 },
+      now: time.now,
+    });
+    await expect(second.reserve({ reads: 1, writes: 0 })).rejects.toMatchObject({
+      code: 'resource-exhausted',
+      reason: 'daily-budget',
+    });
+  });
+
+  it('a recording that fails stays owed, and the next lease records it', async () => {
+    const { store, lease } = grantingStore();
+    const ledger = new UsageLedger(store, { defaults: DEFAULTS, now: clock().now });
+    const reservation = await ledger.reserve({ reads: 500, writes: 0 });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    lease.mockRejectedValueOnce(new Error('Firestore is down'));
+    await expect(reservation.settle({ reads: 520, writes: 0 })).resolves.toBeUndefined();
+    expect(ledger.ledgerSnapshot().pool.reads).toBe(-20);
+    await ledger.reserve({ reads: 1, writes: 0 });
+    expect((lease.mock.calls.at(-1) as unknown[] | undefined)?.[4]).toEqual({
+      reads: 20,
+      writes: 0,
+    });
+    expect(ledger.ledgerSnapshot().pool.reads).toBeGreaterThanOrEqual(0);
+  });
+
+  it('answers within a few seconds when recording an overrun is slow, and records it later', async () => {
+    vi.useFakeTimers({ now: START });
+    const leases: Array<ReturnType<typeof deferred<LeaseResult>>> = [];
+    const lease = vi.fn<LedgerStore['lease']>(() => {
+      const next = deferred<LeaseResult>();
+      leases.push(next);
+      return next.promise;
+    });
+    const ledger = new UsageLedger({ lease }, { defaults: DEFAULTS, now: clock().now });
+    const pending = ledger.reserve({ reads: 500, writes: 0 });
+    leases[0].resolve({
+      granted: { reads: 500, writes: 0 },
+      limits: DEFAULTS,
+      paused: false,
+    });
+    const reservation = await pending;
+    let answered = false;
+    void reservation.settle({ reads: 600, writes: 0 }).then(() => {
+      answered = true;
+    });
+    await vi.advanceTimersByTimeAsync(2_900);
+    expect(lease).toHaveBeenCalledTimes(2);
+    expect(lease.mock.calls[1][4]).toEqual({ reads: 100, writes: 0 });
+    expect(answered).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(answered).toBe(true);
+    // The slow lease still records it when it lands.
+    leases[1].resolve({
+      granted: { reads: 0, writes: 0 },
+      limits: DEFAULTS,
+      paused: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ledger.ledgerSnapshot().pool.reads).toBe(0);
+  });
+
+  it('leases again when smaller requests drained the pool while its full grant was on the way', async () => {
+    const leases: Array<ReturnType<typeof deferred<LeaseResult>>> = [];
+    const lease = vi.fn<LedgerStore['lease']>(() => {
+      const next = deferred<LeaseResult>();
+      leases.push(next);
+      return next.promise;
+    });
+    const grant = (index: number) =>
+      leases[index].resolve({
+        granted: { ...lease.mock.calls[index][1] },
+        limits: DEFAULTS,
+        paused: false,
+      });
+    const ledger = new UsageLedger(
+      { lease },
+      { defaults: DEFAULTS, baseLease: { reads: 100, writes: 20 }, now: clock().now },
+    );
+    const first = ledger.reserve({ reads: 100, writes: 0 });
+    grant(0);
+    await (await first).settle({ reads: 50, writes: 0 });
+    // 50 left: a 256-unit read leases its shortfall, and a 1-unit poll takes from the pool meanwhile.
+    const big = ledger.reserve({ reads: 256, writes: 0 });
+    expect(lease.mock.calls[1][1]).toEqual({ reads: 206, writes: 0 });
+    await ledger.reserve({ reads: 1, writes: 0 });
+    grant(1);
+    await vi.waitFor(() => expect(lease).toHaveBeenCalledTimes(3));
+    grant(2);
+    await expect(big).resolves.toMatchObject({ reserved: { reads: 256, writes: 0 } });
+  });
+
+  it('leases its whole cost again, so requests queued behind its first lease cannot leave it short', async () => {
+    const leases: Array<ReturnType<typeof deferred<LeaseResult>>> = [];
+    const lease = vi.fn<LedgerStore['lease']>(() => {
+      const next = deferred<LeaseResult>();
+      leases.push(next);
+      return next.promise;
+    });
+    const grant = (index: number) =>
+      leases[index].resolve({
+        granted: { ...lease.mock.calls[index][1] },
+        limits: DEFAULTS,
+        paused: false,
+      });
+    const ledger = new UsageLedger(
+      { lease },
+      { defaults: DEFAULTS, baseLease: { reads: 100, writes: 20 }, now: clock().now },
+    );
+    const first = ledger.reserve({ reads: 100, writes: 0 });
+    grant(0);
+    await (await first).settle({ reads: 40, writes: 0 });
+    // 60 left. An attempts page leases its shortfall; two polls take from the pool meanwhile,
+    // and a progress page and an interface read queue behind that lease.
+    const page = ledger.reserve({ reads: 1_700, writes: 0 });
+    expect(lease.mock.calls[1][1]).toEqual({ reads: 1_640, writes: 0 });
+    await ledger.reserve({ reads: 1, writes: 0 });
+    await ledger.reserve({ reads: 1, writes: 0 });
+    const progress = ledger.reserve({ reads: 1_280, writes: 0 });
+    const settings = ledger.reserve({ reads: 256, writes: 0 });
+    grant(1);
+    // 1,698 is 2 short. The queued requests take 1,536 of it, so asking for the 2 (or a doubled
+    // lease of 400) would leave the page short again: it asks for its whole 1,700.
+    await vi.waitFor(() => expect(lease).toHaveBeenCalledTimes(3));
+    expect(lease.mock.calls[2][1]).toEqual({ reads: 1_700, writes: 0 });
+    await expect(progress).resolves.toMatchObject({ reserved: { reads: 1_280 } });
+    await expect(settings).resolves.toMatchObject({ reserved: { reads: 256 } });
+    grant(2);
+    await expect(page).resolves.toMatchObject({ reserved: { reads: 1_700, writes: 0 } });
+    expect(lease).toHaveBeenCalledTimes(3);
+    expect(ledger.ledgerSnapshot().pool.reads).toBe(162);
+  });
+
+  it('leases each kind of its cost again, also one the pool covered when it asked', async () => {
+    const leases: Array<ReturnType<typeof deferred<LeaseResult>>> = [];
+    const lease = vi.fn<LedgerStore['lease']>(() => {
+      const next = deferred<LeaseResult>();
+      leases.push(next);
+      return next.promise;
+    });
+    const grant = (index: number) =>
+      leases[index].resolve({
+        granted: { ...lease.mock.calls[index][1] },
+        limits: DEFAULTS,
+        paused: false,
+      });
+    const ledger = new UsageLedger(
+      { lease },
+      { defaults: DEFAULTS, baseLease: { reads: 100, writes: 20 }, now: clock().now },
+    );
+    const first = ledger.reserve({ reads: 300, writes: 20 });
+    grant(0);
+    await (await first).settle({ reads: 0, writes: 0 });
+    // The pool covers a progress upload's reads but not its writes, so its lease asks for
+    // writes only; a page read takes the reads meanwhile.
+    const upload = ledger.reserve({ reads: 256, writes: 173 });
+    expect(lease.mock.calls[1][1]).toEqual({ reads: 0, writes: 153 });
+    await ledger.reserve({ reads: 256, writes: 0 });
+    grant(1);
+    // Short of reads now. Leasing only reads would let an attempt set take the writes while
+    // that lease is on its way, and the next lease would lack reads again: it asks for both.
+    await vi.waitFor(() => expect(lease).toHaveBeenCalledTimes(3));
+    expect(lease.mock.calls[2][1]).toEqual({ reads: 256, writes: 173 });
+    await ledger.reserve({ reads: 0, writes: 17 });
+    grant(2);
+    await expect(upload).resolves.toMatchObject({
+      reserved: { reads: 256, writes: 173 },
+    });
+    expect(lease).toHaveBeenCalledTimes(3);
+    expect(ledger.ledgerSnapshot().pool).toEqual({ reads: 44, writes: 156 });
+  });
+
+  it('asks a kind the pool still covers for its cost alone when it leases again, and keeps its lease size', async () => {
+    const time = clock();
+    const leases: Array<ReturnType<typeof deferred<LeaseResult>>> = [];
+    const lease = vi.fn<LedgerStore['lease']>(() => {
+      const next = deferred<LeaseResult>();
+      leases.push(next);
+      return next.promise;
+    });
+    const grant = (index: number) =>
+      leases[index].resolve({
+        granted: { ...lease.mock.calls[index][1] },
+        limits: DEFAULTS,
+        paused: false,
+      });
+    const ledger = new UsageLedger(
+      { lease },
+      { defaults: DEFAULTS, baseLease: { reads: 1_000, writes: 20 }, now: time.now },
+    );
+    const first = ledger.reserve({ reads: 1, writes: 1 });
+    grant(0);
+    await (await first).settle({ reads: 0, writes: 0 });
+    // Half a minute later a progress upload leases the writes it lacks, and a like takes 2 of
+    // the 20 writes while that lease is on its way.
+    time.advance(30_000);
+    const upload = ledger.reserve({ reads: 256, writes: 173 });
+    expect(lease.mock.calls[1][1]).toEqual({ reads: 0, writes: 153 });
+    await ledger.reserve({ reads: 5, writes: 2 });
+    grant(1);
+    // 2 writes short, so it leases again. The pool still holds 995 reads: it asks for its 256,
+    // not a doubled read lease of 2,000 that would only sit in the pool.
+    await vi.waitFor(() => expect(lease).toHaveBeenCalledTimes(3));
+    expect(lease.mock.calls[2][1]).toEqual({ reads: 256, writes: 173 });
+    grant(2);
+    await expect(upload).resolves.toMatchObject({
+      reserved: { reads: 256, writes: 173 },
+    });
+    expect(ledger.ledgerSnapshot().pool).toEqual({ reads: 995, writes: 171 });
+    // Reads did not run out: their lease size and time stay. So when they do run out, 70 s
+    // after the last read lease (40 s after that top-up), the size stays instead of doubling.
+    expect(ledger.ledgerSnapshot().leaseSize.reads).toBe(1_000);
+    expect(ledger.ledgerSnapshot().lastLeaseAt.reads).toBe(START.getTime());
+    time.advance(40_000);
+    const page = ledger.reserve({ reads: 996, writes: 0 });
+    expect(lease.mock.calls[3][1]).toEqual({ reads: 1_000, writes: 0 });
+    grant(3);
+    await expect(page).resolves.toMatchObject({ reserved: { reads: 996, writes: 0 } });
+  });
+
+  it('the anonymous pool says anonymous-budget when its share is spent', async () => {
+    const lease = vi.fn(async (): Promise<LeaseResult> => ({
+      granted: { reads: 0, writes: 0 },
+      limits: DEFAULTS,
+      paused: false,
+    }));
+    const ledger = new UsageLedger(
+      { lease },
+      { defaults: DEFAULTS, now: clock().now, scope: 'anonymous' },
+    );
+    await expect(ledger.reserve({ reads: 1, writes: 0 })).rejects.toMatchObject({
+      code: 'resource-exhausted',
+      reason: 'anonymous-budget',
+      retryAt: new Date('2026-11-29T08:00:00Z').getTime(),
+    });
   });
 
   it('asks for the whole shortfall when one request needs more than a lease', async () => {
@@ -263,6 +533,10 @@ describe('usage ledger pool', () => {
     await expect(ledger.reserve({ reads: 1, writes: 0 })).rejects.toMatchObject({
       reason: 'daily-budget',
     });
+    // A pause stops writes too, although that lease asked for reads only.
+    await expect(ledger.reserve({ reads: 0, writes: 1 })).rejects.toMatchObject({
+      reason: 'daily-budget',
+    });
     expect(lease).toHaveBeenCalledTimes(1);
     time.advance(60_001);
     lease.mockResolvedValueOnce({
@@ -272,6 +546,37 @@ describe('usage ledger pool', () => {
     });
     await ledger.reserve({ reads: 1, writes: 0 });
     expect(lease).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks only the kind that came back short: reads still lease while writes are spent', async () => {
+    const time = clock();
+    const { store, lease } = grantingStore({ reads: 10_000, writes: 20 });
+    const ledger = new UsageLedger(store, { defaults: DEFAULTS, now: time.now });
+    // The first lease asks for 500 reads and 100 writes; only 20 writes are left.
+    (await ledger.reserve({ reads: 1, writes: 1 })).settle({ reads: 1, writes: 1 });
+    expect(ledger.ledgerSnapshot().pool).toEqual({ reads: 499, writes: 19 });
+    // More writes than the pool holds: refused without asking Firestore again.
+    await expect(ledger.reserve({ reads: 0, writes: 25 })).rejects.toMatchObject({
+      reason: 'daily-budget',
+    });
+    expect(lease).toHaveBeenCalledTimes(1);
+    // What the pool still holds is served, and reads are not spent: they lease again.
+    await ledger.reserve({ reads: 0, writes: 19 });
+    await ledger.reserve({ reads: 600, writes: 0 });
+    expect(lease).toHaveBeenCalledTimes(2);
+    expect(lease.mock.calls[1][1]).toEqual({ reads: 1_000, writes: 0 });
+    // A minute later writes are asked about again, still spent, and refused for two minutes.
+    time.advance(60_001);
+    await expect(ledger.reserve({ reads: 1, writes: 1 })).rejects.toMatchObject({
+      reason: 'daily-budget',
+    });
+    expect(lease).toHaveBeenCalledTimes(3);
+    await ledger.reserve({ reads: 1, writes: 0 });
+    time.advance(60_000);
+    await expect(ledger.reserve({ reads: 0, writes: 1 })).rejects.toMatchObject({
+      reason: 'daily-budget',
+    });
+    expect(lease).toHaveBeenCalledTimes(3);
   });
 
   it('backs off probes of a spent day: 1, 2, 4, 8, then every 15 minutes', async () => {
@@ -336,7 +641,7 @@ describe('usage ledger pool', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const lease = vi
       .fn<LedgerStore['lease']>()
-      .mockRejectedValueOnce(Object.assign(new Error('quota'), { code: 8 }));
+      .mockRejectedValueOnce(Object.assign(new Error('down'), { code: 14 }));
     lease.mockResolvedValueOnce({
       granted: { reads: 500, writes: 0 },
       limits: DEFAULTS,
@@ -353,6 +658,46 @@ describe('usage ledger pool', () => {
     expect(lease).toHaveBeenCalledTimes(2);
   });
 
+  it('says firestore-quota until the reset when Firestore refuses a lease for its own quota', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const pending = deferred<LeaseResult>();
+    const lease = vi
+      .fn<LedgerStore['lease']>()
+      .mockImplementationOnce(() => pending.promise)
+      .mockRejectedValueOnce(Object.assign(new Error('quota'), { code: 429 }))
+      .mockResolvedValueOnce({
+        granted: { reads: 500, writes: 0 },
+        limits: DEFAULTS,
+        paused: false,
+      });
+    const ledger = new UsageLedger({ lease }, { defaults: DEFAULTS, now: clock().now });
+    // On Spark the day's free reads ran out: Firestore refuses the ledger's own reads too. The
+    // lease and its waiters answer as an operation Firestore refused would, with the reset
+    // (Pacific midnight), so the browser pauses instead of reporting a network failure.
+    const reservations = [1, 2, 3].map(() =>
+      ledger.reserve({ reads: 1, writes: 0 }).catch((error: unknown) => error),
+    );
+    pending.reject(Object.assign(new Error('quota'), { code: 8 }));
+    const reset = new Date('2026-11-29T08:00:00Z').getTime();
+    for (const error of await Promise.all(reservations)) {
+      expect(error).toBeInstanceOf(CloudError);
+      expect(error).toMatchObject({
+        code: 'resource-exhausted',
+        reason: 'firestore-quota',
+        retryAt: reset,
+        httpStatus: 503,
+      });
+    }
+    // Over REST the refusal can come as HTTP 429.
+    await expect(ledger.reserve({ reads: 1, writes: 0 })).rejects.toMatchObject({
+      reason: 'firestore-quota',
+      retryAt: reset,
+    });
+    // Nothing is remembered: the next request asks again.
+    await ledger.reserve({ reads: 1, writes: 0 });
+    expect(lease).toHaveBeenCalledTimes(3);
+  });
+
   it('fails every waiter of a lease that failed', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const pending = deferred<LeaseResult>();
@@ -367,6 +712,22 @@ describe('usage ledger pool', () => {
       errors.every((error) => error instanceof CloudError && error.reason === 'ledger'),
     ).toBe(true);
     expect(lease).toHaveBeenCalledTimes(1);
+  });
+
+  it('leases an anonymous pool with its scope, so the store holds it to its share', async () => {
+    const { store, lease } = grantingStore();
+    const ledger = new UsageLedger(store, {
+      defaults: DEFAULTS,
+      now: clock().now,
+      scope: 'anonymous',
+    });
+    await ledger.reserve({ reads: 1, writes: 0 });
+    expect(lease).toHaveBeenCalledWith(
+      '2026-11-28',
+      { reads: 500, writes: 0 },
+      DEFAULTS,
+      'anonymous',
+    );
   });
 
   it('refuses costs that are not whole non-negative numbers', async () => {
@@ -452,6 +813,26 @@ function memoryFirestore({ abortFirstAttempts = 0 } = {}) {
 }
 
 describe('Firestore ledger store', () => {
+  it('records what is owed whatever the limit or a pause says, in the anonymous share too', async () => {
+    const { db, docs } = memoryFirestore();
+    docs.set('usageLedger/2026-11-28', { reads: 9_990, writes: 10, leases: 1 });
+    docs.set('usageLedger/control', { paused: true });
+    const result = await firestoreLedgerStore(db).lease(
+      '2026-11-28',
+      { reads: 100, writes: 0 },
+      DEFAULTS,
+      'anonymous',
+      { reads: 500, writes: 0 },
+    );
+    expect(result.granted).toEqual({ reads: 0, writes: 0 });
+    expect(docs.get('usageLedger/2026-11-28')).toMatchObject({
+      reads: 9_990 + 500 + LEASE_COST.reads,
+      writes: 10 + LEASE_COST.writes,
+      anonymousReads: 500,
+      leases: 2,
+    });
+  });
+
   it('records the grant plus its own cost, with the limits used', async () => {
     const { db, docs } = memoryFirestore();
     const result = await firestoreLedgerStore(db).lease(
@@ -518,20 +899,135 @@ describe('Firestore ledger store', () => {
   it('never grants past the limit, its own cost included', async () => {
     const { db, docs } = memoryFirestore();
     const store = firestoreLedgerStore(db);
-    const limits = { reads: 100, writes: 10 };
+    // Under 100 of a kind there is no reserve (1%, see the next test).
+    const limits = { reads: 99, writes: 10 };
+    expect(leaseReserve(limits)).toEqual({ reads: 0, writes: 0 });
     const first = await store.lease('2026-11-28', { reads: 90, writes: 5 }, limits);
     expect(first.granted).toEqual({ reads: 90, writes: 5 });
     const second = await store.lease('2026-11-28', { reads: 90, writes: 5 }, limits);
-    expect(second.granted).toEqual({ reads: 100 - 92 - 2, writes: 10 - 6 - 1 });
-    expect(docs.get('usageLedger/2026-11-28')).toMatchObject({ reads: 100, writes: 10 });
+    expect(second.granted).toEqual({ reads: 99 - 92 - 2, writes: 10 - 6 - 1 });
+    expect(docs.get('usageLedger/2026-11-28')).toMatchObject({ reads: 99, writes: 10 });
     // Nothing left: nothing granted and nothing written.
     const third = await store.lease('2026-11-28', { reads: 1, writes: 0 }, limits);
     expect(third.granted).toEqual({ reads: 0, writes: 0 });
     expect(docs.get('usageLedger/2026-11-28')).toMatchObject({
-      reads: 100,
+      reads: 99,
       writes: 10,
       leases: 2,
     });
+  });
+
+  it('keeps the last 1% of each kind for leases: one kind running out does not stop the other', async () => {
+    const { db, docs } = memoryFirestore();
+    const store = firestoreLedgerStore(db);
+    const day = () => docs.get('usageLedger/2026-11-28');
+    expect(leaseReserve(DEFAULTS)).toEqual({ reads: 100, writes: 10 });
+    expect(leaseReserve({ reads: 500_000, writes: 100_000 })).toEqual({
+      reads: 4_000,
+      writes: 1_000,
+    });
+    docs.set('usageLedger/2026-11-28', { reads: 0, writes: 985, leases: 3 });
+    // Operations get only what is left above the reserve: 1,000 − 985 − 1 (this lease) − 10.
+    let result = await store.lease('2026-11-28', { reads: 0, writes: 20 }, DEFAULTS);
+    expect(result.granted).toEqual({ reads: 0, writes: 4 });
+    expect(day()).toMatchObject({ reads: 2, writes: 990, leases: 4 });
+    // No writes for operations any more, but reads still lease, each recording its own write.
+    result = await store.lease('2026-11-28', { reads: 500, writes: 20 }, DEFAULTS);
+    expect(result.granted).toEqual({ reads: 500, writes: 0 });
+    expect(day()).toMatchObject({ reads: 504, writes: 991, leases: 5 });
+    result = await store.lease('2026-11-28', { reads: 0, writes: 1 }, DEFAULTS);
+    expect(result.granted).toEqual({ reads: 0, writes: 0 });
+    expect(day()).toMatchObject({ leases: 5 });
+    // The other way round: reads at their line, writes still lease (each lease reads twice).
+    // This lease also records the 2 reads of the one before, which granted nothing.
+    docs.set('usageLedger/2026-11-28', { reads: 9_896, writes: 0, leases: 9 });
+    result = await store.lease('2026-11-28', { reads: 10, writes: 5 }, DEFAULTS);
+    expect(result.granted).toEqual({ reads: 0, writes: 5 });
+    expect(day()).toMatchObject({ reads: 9_900, writes: 6, leases: 10 });
+  });
+
+  it('records the reads of leases that could not record them in the next one that does', async () => {
+    const { db, docs } = memoryFirestore({ abortFirstAttempts: 5 });
+    const store = firestoreLedgerStore(db, { retryDelayMs: 0 });
+    const day = () => docs.get('usageLedger/2026-11-28');
+    // Five attempts, all aborted: 10 reads billed, nothing recorded.
+    await expect(
+      store.lease('2026-11-28', { reads: 10, writes: 0 }, DEFAULTS),
+    ).rejects.toMatchObject({ code: 10 });
+    expect(docs.size).toBe(0);
+    // A probe of a paused day grants nothing and records nothing either: 2 reads more.
+    docs.set('usageLedger/control', { paused: true });
+    await store.lease('2026-11-28', { reads: 10, writes: 0 }, DEFAULTS);
+    expect(day()).toBeUndefined();
+    docs.delete('usageLedger/control');
+    await store.lease('2026-11-28', { reads: 10, writes: 0 }, DEFAULTS);
+    expect(day()).toMatchObject({ reads: 10 + 2 + 12, writes: 1, leases: 1 });
+    // Recorded once: the lease after carries nothing.
+    await store.lease('2026-11-28', { reads: 10, writes: 0 }, DEFAULTS);
+    expect(day()).toMatchObject({ reads: 24 + 10 + 2, leases: 2 });
+  });
+
+  it('holds anonymous pools to a fifth of each limit, within the limit of all', async () => {
+    const { db, docs } = memoryFirestore();
+    const store = firestoreLedgerStore(db);
+    const day = () => docs.get('usageLedger/2026-11-28');
+    expect(anonymousLimits(DEFAULTS)).toEqual({ reads: 2_000, writes: 200 });
+    expect(anonymousLimits({ reads: 500_000, writes: 100_000 })).toEqual({
+      reads: 100_000,
+      writes: 20_000,
+    });
+    let result = await store.lease(
+      '2026-11-28',
+      { reads: 1_500, writes: 150 },
+      DEFAULTS,
+      'anonymous',
+    );
+    expect(result.granted).toEqual({ reads: 1_500, writes: 150 });
+    result = await store.lease(
+      '2026-11-28',
+      { reads: 1_500, writes: 150 },
+      DEFAULTS,
+      'anonymous',
+    );
+    expect(result.granted).toEqual({ reads: 500, writes: 50 });
+    expect(day()).toMatchObject({
+      reads: 2_000 + 2 * LEASE_COST.reads,
+      writes: 200 + 2 * LEASE_COST.writes,
+      anonymousReads: 2_000,
+      anonymousWrites: 200,
+      leases: 2,
+    });
+    // Its share spent: an anonymous pool gets nothing more, every other pool still leases.
+    result = await store.lease(
+      '2026-11-28',
+      { reads: 1, writes: 1 },
+      DEFAULTS,
+      'anonymous',
+    );
+    expect(result.granted).toEqual({ reads: 0, writes: 0 });
+    result = await store.lease('2026-11-28', { reads: 1_000, writes: 100 }, DEFAULTS);
+    expect(result.granted).toEqual({ reads: 1_000, writes: 100 });
+    expect(day()).toMatchObject({ anonymousReads: 2_000, anonymousWrites: 200 });
+    // And the limit of all still holds for anonymous pools.
+    docs.set('usageLedger/2026-11-28', { reads: 9_800, writes: 0, leases: 9 });
+    result = await store.lease(
+      '2026-11-28',
+      { reads: 1_000, writes: 0 },
+      DEFAULTS,
+      'anonymous',
+    );
+    expect(result.granted.reads).toBeLessThanOrEqual(
+      10_000 - 9_800 - leaseReserve(DEFAULTS).reads,
+    );
+    // A broken anonymous count counts as spent.
+    docs.set('usageLedger/2026-11-28', { reads: 0, writes: 0, anonymousReads: 'x' });
+    result = await store.lease(
+      '2026-11-28',
+      { reads: 5, writes: 0 },
+      DEFAULTS,
+      'anonymous',
+    );
+    expect(result.granted.reads).toBe(0);
   });
 
   it('stops granting reads too once the write budget cannot record a lease', async () => {
@@ -548,7 +1044,7 @@ describe('Firestore ledger store', () => {
   it('takes limits and the pause switch from usageLedger/control', async () => {
     const { db, docs } = memoryFirestore();
     const store = firestoreLedgerStore(db);
-    docs.set('usageLedger/control', { readLimit: 50, writeLimit: 5 });
+    docs.set('usageLedger/control', { day: '2026-11-28', readLimit: 50, writeLimit: 5 });
     let result = await store.lease('2026-11-28', { reads: 500, writes: 100 }, DEFAULTS);
     expect(result).toEqual({
       granted: { reads: 48, writes: 4 },
@@ -556,7 +1052,11 @@ describe('Firestore ledger store', () => {
       paused: false,
     });
 
-    docs.set('usageLedger/control', { paused: true, readLimit: 1_000 });
+    docs.set('usageLedger/control', {
+      paused: true,
+      day: '2026-11-29',
+      readLimit: 1_000,
+    });
     result = await store.lease('2026-11-29', { reads: 500, writes: 100 }, DEFAULTS);
     expect(result).toEqual({
       granted: { reads: 0, writes: 0 },
@@ -570,6 +1070,53 @@ describe('Firestore ledger store', () => {
     expect(result.granted).toEqual({ reads: 500, writes: 100 });
   });
 
+  it('holds console limits on the day they name only, and never over a deployment 0', async () => {
+    const { db, docs } = memoryFirestore();
+    const store = firestoreLedgerStore(db);
+    // Raised for the 28th: the 29th and later days keep the deployment's own limits.
+    docs.set('usageLedger/control', {
+      day: '2026-11-28',
+      readLimit: 2_000_000,
+      writeLimit: 200_000,
+    });
+    expect(
+      (await store.lease('2026-11-28', { reads: 1, writes: 1 }, DEFAULTS)).limits,
+    ).toEqual({ reads: 2_000_000, writes: 200_000 });
+    for (const day of ['2026-11-29', '2026-12-05']) {
+      expect((await store.lease(day, { reads: 1, writes: 1 }, DEFAULTS)).limits).toEqual(
+        DEFAULTS,
+      );
+    }
+    // Without a day, or with one that is not a date string, they hold on no day.
+    for (const control of [
+      { readLimit: 2_000_000 },
+      { day: 20261128, readLimit: 2_000_000 },
+      { day: '2026/11/28', readLimit: 2_000_000 },
+    ]) {
+      docs.set('usageLedger/control', control);
+      expect(
+        (await store.lease('2026-11-28', { reads: 1, writes: 0 }, DEFAULTS)).limits.reads,
+        JSON.stringify(control),
+      ).toBe(DEFAULTS.reads);
+    }
+    // A deployment's limit of 0 is the kill switch: nothing the console says lifts it.
+    docs.set('usageLedger/control', {
+      day: '2026-11-28',
+      readLimit: 2_000_000,
+      writeLimit: 200_000,
+    });
+    const stopped = await store.lease(
+      '2026-11-28',
+      { reads: 500, writes: 100 },
+      { reads: 0, writes: 0 },
+    );
+    expect(stopped).toEqual({
+      granted: { reads: 0, writes: 0 },
+      limits: { reads: 0, writes: 0 },
+      paused: false,
+    });
+  });
+
   it('fails closed on a mistyped control document or a broken day document', async () => {
     const { db, docs } = memoryFirestore();
     const store = firestoreLedgerStore(db);
@@ -578,7 +1125,7 @@ describe('Firestore ledger store', () => {
       (await store.lease('2026-11-28', { reads: 5, writes: 0 }, DEFAULTS)).paused,
     ).toBe(true);
 
-    docs.set('usageLedger/control', { readLimit: '200000' });
+    docs.set('usageLedger/control', { day: '2026-11-28', readLimit: '200000' });
     let result = await store.lease('2026-11-28', { reads: 5, writes: 1 }, DEFAULTS);
     expect(result.limits.reads).toBe(0);
     expect(result.granted).toEqual({ reads: 0, writes: 0 });
@@ -668,9 +1215,10 @@ describe('the cap across instances', () => {
     expect(spent.reads).toBeLessThanOrEqual(granted.reads);
     expect(spent.writes).toBeLessThanOrEqual(granted.writes);
     // Reads no lease recorded come only from leases that granted nothing or failed: one per
-    // instance (the clock stands still, so a spent day is asked once) plus each failed one.
+    // kind per instance (the clock stands still, so a spent kind is asked once) plus each
+    // failed one.
     const unrecorded = reads.count - (day.reads - granted.reads);
-    const unrecordedLeases = instances.length + (refused.ledger ?? 0);
+    const unrecordedLeases = 2 * instances.length + (refused.ledger ?? 0);
     expect(unrecorded).toBeGreaterThanOrEqual(0);
     expect(unrecorded).toBeLessThanOrEqual(LEASE_COST.reads * 5 * unrecordedLeases);
   });

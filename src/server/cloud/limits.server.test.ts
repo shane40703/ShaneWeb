@@ -1,6 +1,12 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { AccountMeter, clientIp, IpRateLimiter, rateLimitKey } from './limits.server';
+import {
+  AccountMeter,
+  clientIp,
+  IpRateLimiter,
+  rateLimitKey,
+  rateLimitNetwork,
+} from './limits.server';
 
 function clock(iso: string) {
   let now = new Date(iso).getTime();
@@ -133,17 +139,55 @@ describe('per-IP rate limiter', () => {
     expect(rateLimitKey('1.2.3.999')).toBe('1.2.3.999');
   });
 
-  it('keeps its map bounded by dropping the oldest windows', () => {
+  it('keeps its map bounded without pushing out live windows: newcomers count by network', () => {
     const time = clock('2026-11-28T12:00:00Z');
     const limiter = new IpRateLimiter(
       { anonymous: 1, authenticated: 1 },
-      { now: time.ms, maxEntries: 3 },
+      { now: time.ms, maxEntries: 3, maxNetworks: 2 },
     );
-    for (const ip of ['a', 'b', 'c', 'd', 'e']) limiter.hit(ip, 'anonymous');
+    for (const ip of ['198.51.100.1', '198.51.100.2', '198.51.100.3']) {
+      limiter.hit(ip, 'anonymous');
+    }
+    // More addresses than the map holds in one minute: a newcomer counts with its network
+    // (IPv6 /48), so rotating through a range's addresses resets no one's count…
+    expect(() => limiter.hit('2001:db8:1:1::1', 'anonymous')).not.toThrow();
+    expect(() => limiter.hit('2001:db8:1:2::1', 'anonymous')).toThrow(
+      expect.objectContaining({ reason: 'rate-limited' }),
+    );
+    // …and fills only that network's window: a newcomer from elsewhere still gets through.
+    expect(() => limiter.hit('203.0.113.9', 'anonymous')).not.toThrow();
+    // Past the networks it can hold as well, the rest share one window.
+    expect(() => limiter.hit('192.0.2.1', 'anonymous')).not.toThrow();
+    expect(() => limiter.hit('100.64.0.1', 'anonymous')).toThrow();
+    // A live window of its own is never pushed out.
+    expect(() => limiter.hit('198.51.100.1', 'anonymous')).toThrow();
     expect(limiter.size).toBe(3);
-    // 'a' was dropped, so it may ask again; 'e' is still counted.
-    expect(() => limiter.hit('a', 'anonymous')).not.toThrow();
-    expect(() => limiter.hit('e', 'anonymous')).toThrow();
+    // Windows that ended make room for new addresses.
+    time.advance(60_000);
+    for (const ip of ['2001:db8:1:1::1', '2001:db8:1:2::1', '203.0.113.9']) {
+      expect(() => limiter.hit(ip, 'anonymous'), ip).not.toThrow();
+    }
+    expect(limiter.size).toBe(3);
+    expect(() => limiter.hit('198.51.100.1', 'anonymous')).not.toThrow();
+    expect(() => limiter.hit('198.51.100.2', 'anonymous')).toThrow();
+  });
+
+  it('names the network a flood of fresh addresses counts by', () => {
+    expect(rateLimitNetwork('203.0.113.9')).toBe('203.0.113.0/24');
+    expect(rateLimitNetwork('::ffff:203.0.113.9')).toBe('203.0.113.0/24');
+    expect(rateLimitNetwork('2001:db8:1:2:3:4:5:6')).toBe('2001:db8:1::/48');
+    expect(rateLimitNetwork('2001:db8::1')).toBe('2001:db8:0::/48');
+    expect(rateLimitNetwork('unknown')).toBe('unknown');
+  });
+
+  it('can say why a per-IP allowance refused, for requests without an account', () => {
+    const meter = new AccountMeter(
+      { reads: 1, writes: 0 },
+      { reason: 'ip-daily-limit', message: 'This address used its cloud allowance' },
+    );
+    expect(() => meter.charge('ip 1.2.3.4', { reads: 2, writes: 0 })).toThrow(
+      expect.objectContaining({ reason: 'ip-daily-limit', httpStatus: 429 }),
+    );
   });
 
   it('refuses a budget it has no number for', () => {

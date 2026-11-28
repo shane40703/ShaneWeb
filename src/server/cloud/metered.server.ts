@@ -1,5 +1,6 @@
 import {
   DocumentReference,
+  FieldValue,
   GeoPoint,
   Query,
   Timestamp,
@@ -23,9 +24,26 @@ import type { Reservation, Usage, UsageLedger } from './usage-ledger.server';
 /**
  * The only way feature code touches Firestore. Each helper reserves an upper bound from the
  * day's ledger and from the account's allowance, runs the operation, counts what Firestore
- * bills (Standard pricing) and gives the rest back. An operation that would go past what it
- * reserved is refused before it runs, so the ledger's grant always covers the real cost.
+ * bills (Standard pricing) and gives the rest back. A write that would go past what it
+ * reserved is refused before it runs. A read is reserved at the most its call can return; only
+ * a stored document bigger than the call allows (one the old direct-access app wrote) costs
+ * more than reserved, and the ledger records that on the day before the answer goes out, unless
+ * that takes longer than REPAY_WAIT_MS (the instance's next lease records it then).
  */
+
+/**
+ * Reads and writes count in units of a document's size: a document of up to 4 KiB is one read
+ * or one write, as Firestore bills it, and every further 4 KiB or part of it one more. Firestore
+ * also bills the bytes a read sends out of Google Cloud (to Vercel, internet egress) and the
+ * bytes it keeps (storage), so the ledger's cap on units caps those bytes too.
+ */
+export const SIZE_UNIT_BYTES = 4 * 1024;
+/** Firestore's own limit on one document. */
+export const MAX_DOCUMENT_BYTES = 1_048_576;
+
+/** The units of a document of `bytes`: one per started 4 KiB, at least one. */
+export const sizeUnits = (bytes: number) =>
+  Math.max(1, Math.ceil(bytes / SIZE_UNIT_BYTES));
 
 /** A query bills one read per document returned, and one when it returns none. */
 export const queryReads = (documents: number) => Math.max(documents, 1);
@@ -35,7 +53,90 @@ export const countReads = (count: number) => Math.max(1, Math.ceil(count / 1000)
 /** Bigger reads need paging; a Firestore batch takes at most 500 writes. */
 export const MAX_READS_PER_CALL = 1000;
 export const MAX_WRITES_PER_COMMIT = 500;
+const MAX_UNITS_PER_DOCUMENT = sizeUnits(MAX_DOCUMENT_BYTES);
+const MAX_READ_UNITS = MAX_READS_PER_CALL * MAX_UNITS_PER_DOCUMENT;
+const MAX_WRITE_UNITS = MAX_WRITES_PER_COMMIT * MAX_UNITS_PER_DOCUMENT;
 const MAX_TRANSACTION_ATTEMPTS = 10;
+
+const utf8 = (text: string) => Buffer.byteLength(text, 'utf8');
+
+/** Firestore's size of a document name: each path segment plus one, and 16. */
+function nameBytes(path: string) {
+  return path.split('/').reduce((sum, segment) => sum + utf8(segment) + 1, 0) + 16;
+}
+
+/**
+ * Firestore's size of a stored value (its storage size calculations): strings as UTF-8 plus
+ * one, numbers, times and sentinels such as serverTimestamp() 8, maps their keys and values.
+ */
+function valueBytes(value: unknown): number {
+  if (value === undefined) return 0;
+  if (value === null || typeof value === 'boolean') return 1;
+  if (typeof value === 'string') return utf8(value) + 1;
+  if (value instanceof Uint8Array) return value.byteLength;
+  if (value instanceof GeoPoint) return 16;
+  if (value instanceof DocumentReference) return nameBytes(value.path);
+  if (Array.isArray(value)) return value.reduce((sum, item) => sum + valueBytes(item), 0);
+  if (
+    value &&
+    typeof value === 'object' &&
+    !(value instanceof FieldValue) &&
+    !(value instanceof Timestamp) &&
+    !(value instanceof Date) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  ) {
+    return Object.entries(value).reduce(
+      (sum, [key, item]) => sum + utf8(key) + 1 + valueBytes(item),
+      0,
+    );
+  }
+  return 8;
+}
+
+/** A document's size as Firestore counts it: its name, its fields' names and values, and 32. */
+export function documentBytes(path: string, data: unknown) {
+  return nameBytes(path) + valueBytes(data ?? {}) + 32;
+}
+
+type Readable = { exists?: boolean; ref?: { path?: string }; data(): unknown };
+
+/** A document read: its size's units; a missing one is billed as one read. */
+function readUnits(snapshot: Readable) {
+  return snapshot.exists === false
+    ? 1
+    : sizeUnits(documentBytes(snapshot.ref?.path ?? '', snapshot.data()));
+}
+
+/** A query's documents in units, one when it returned none (a document a test leaves out is one). */
+function queryUnits(snapshot: { size: number; docs?: readonly Readable[] }) {
+  const docs = snapshot.docs ?? [];
+  return Math.max(
+    1,
+    snapshot.size - docs.length + docs.reduce((sum, doc) => sum + readUnits(doc), 0),
+  );
+}
+
+/**
+ * What a write of `data` to `ref` counts: its units; a delete is one. A whole-document replace
+ * of a document whose stored size is known (`storedBytes`, read in the same transaction attempt)
+ * counts only what it adds: Firestore bills it as one write, and the stored bytes grow by the
+ * difference alone. So rewriting a large record (未完成作答進度) costs one unit, not its size.
+ */
+function writeUnits(ref: { path?: string }, data?: unknown, storedBytes?: number) {
+  if (data === undefined) return 1;
+  const bytes = documentBytes(ref.path ?? '', data);
+  return sizeUnits(storedBytes === undefined ? bytes : Math.max(0, bytes - storedBytes));
+}
+
+/** The units one document of a call may cost: `maxDocBytes`, Firestore's limit at most. */
+function unitsEach(maxDocBytes: number) {
+  return sizeUnits(bound(maxDocBytes, 'maxDocBytes', 1, MAX_DOCUMENT_BYTES));
+}
+
+/** For a read call: how big a document it may return can be, by default up to one unit. */
+export interface ReadSize {
+  maxDocBytes?: number;
+}
 
 function bound(value: number, name: string, min: number, max: number) {
   if (!Number.isSafeInteger(value) || value < min || value > max) {
@@ -92,26 +193,30 @@ export interface MeteredBatch extends MeteredWriter<MeteredBatch> {
   readonly writes: number;
 }
 
+/** Reads and writes in units (see SIZE_UNIT_BYTES), each checked against the attempt's bounds. */
 export interface MeteredTransaction extends MeteredWriter<MeteredTransaction> {
   get<A, D extends DocumentData>(
     ref: DocumentReference<A, D>,
+    size?: ReadSize,
   ): Promise<DocumentSnapshot<A, D>>;
   getAll<A, D extends DocumentData>(
     refs: readonly DocumentReference<A, D>[],
+    size?: ReadSize,
   ): Promise<DocumentSnapshot<A, D>[]>;
   /** Applies the limit itself, so no query in a transaction runs without one. */
   query<A, D extends DocumentData>(
     query: Query<A, D>,
-    options: { limit: number },
+    options: { limit: number } & ReadSize,
   ): Promise<QuerySnapshot<A, D>>;
 }
 
 /** The writes batches and transactions share; both return themselves, which is ignored here. */
 type WriteTarget = Pick<WriteBatch, 'create' | 'set' | 'update' | 'delete'>;
 
-/** Counts each write against a fixed number of allowed writes before handing it on. */
+/** Counts each write, in units of its data, against the allowed units before handing it on. */
 abstract class CountingWriter<Self> implements MeteredWriter<Self> {
   writes = 0;
+  private documents = 0;
 
   constructor(
     readonly db: Firestore,
@@ -121,16 +226,27 @@ abstract class CountingWriter<Self> implements MeteredWriter<Self> {
 
   protected abstract self(): Self;
 
-  private count() {
-    if (this.writes + 1 > this.maxWrites) throw overBound('writes');
-    this.writes += 1;
+  /**
+   * Stored bytes of each document read before these writes, by path, 0 for one that did not
+   * exist (see writeUnits): a transaction attempt's reads; a batch reads nothing.
+   */
+  protected readonly readSizes = new Map<string, number>();
+
+  private count(ref: { path?: string }, data?: unknown, storedBytes?: number) {
+    const units = writeUnits(ref, data, storedBytes);
+    if (this.writes + units > this.maxWrites) throw overBound('writes');
+    if (this.documents + 1 > MAX_WRITES_PER_COMMIT) {
+      throw new Error(`A commit takes at most ${MAX_WRITES_PER_COMMIT} writes`);
+    }
+    this.writes += units;
+    this.documents += 1;
   }
 
   create<A, D extends DocumentData>(
     ref: DocumentReference<A, D>,
     data: WithFieldValue<A>,
   ) {
-    this.count();
+    this.count(ref, data);
     this.target.create(ref, data);
     return this.self();
   }
@@ -149,7 +265,8 @@ abstract class CountingWriter<Self> implements MeteredWriter<Self> {
     data: PartialWithFieldValue<A> | WithFieldValue<A>,
     options?: SetOptions,
   ) {
-    this.count();
+    // Only a replace without options is the whole document; a merge's result is not known.
+    this.count(ref, data, options ? undefined : this.readSizes.get(ref.path));
     if (options) this.target.set(ref, data as PartialWithFieldValue<A>, options);
     else this.target.set(ref, data as WithFieldValue<A>);
     return this.self();
@@ -160,7 +277,7 @@ abstract class CountingWriter<Self> implements MeteredWriter<Self> {
     data: UpdateData<D>,
     precondition?: Precondition,
   ) {
-    this.count();
+    this.count(ref, data);
     // An explicit undefined third argument switches the SDK to its field/value-pairs form.
     if (precondition) this.target.update(ref, data, precondition);
     else this.target.update(ref, data);
@@ -168,7 +285,7 @@ abstract class CountingWriter<Self> implements MeteredWriter<Self> {
   }
 
   delete(ref: DocumentReference<unknown, DocumentData>, precondition?: Precondition) {
-    this.count();
+    this.count(ref);
     if (precondition) this.target.delete(ref, precondition);
     else this.target.delete(ref);
     return this.self();
@@ -181,7 +298,11 @@ class CountingBatch extends CountingWriter<MeteredBatch> implements MeteredBatch
   }
 }
 
-/** One attempt of a transaction: its reads and writes, each checked against the attempt's bounds. */
+/**
+ * One attempt of a transaction: its reads and writes, each checked against the attempt's
+ * bounds. A read counts its call's most first and its documents' real units once they arrive.
+ * The sizes it read let a whole-document replace of the same document count its growth alone.
+ */
 class CountingTransaction
   extends CountingWriter<MeteredTransaction>
   implements MeteredTransaction
@@ -207,29 +328,54 @@ class CountingTransaction
     this.reads += amount;
   }
 
-  async get<A, D extends DocumentData>(ref: DocumentReference<A, D>) {
-    documentsOnly([ref], 'get');
-    this.read(1);
-    return this.transaction.get(ref);
+  private remember(path: string | undefined, snapshot: Readable) {
+    if (!path) return;
+    this.readSizes.set(
+      path,
+      snapshot.exists === false ? 0 : documentBytes(path, snapshot.data()),
+    );
   }
 
-  async getAll<A, D extends DocumentData>(refs: readonly DocumentReference<A, D>[]) {
+  async get<A, D extends DocumentData>(
+    ref: DocumentReference<A, D>,
+    { maxDocBytes = SIZE_UNIT_BYTES }: ReadSize = {},
+  ) {
+    documentsOnly([ref], 'get');
+    const most = unitsEach(maxDocBytes);
+    this.read(most);
+    const snapshot = await this.transaction.get(ref);
+    this.reads += readUnits(snapshot) - most;
+    this.remember(ref.path, snapshot);
+    return snapshot;
+  }
+
+  async getAll<A, D extends DocumentData>(
+    refs: readonly DocumentReference<A, D>[],
+    { maxDocBytes = SIZE_UNIT_BYTES }: ReadSize = {},
+  ) {
     if (!refs.length) return [];
     bound(refs.length, 'getAll refs', 1, MAX_READS_PER_CALL);
     documentsOnly(refs, 'getAll');
-    this.read(refs.length);
-    return this.transaction.getAll<A, D>(...refs);
+    const most = refs.length * unitsEach(maxDocBytes);
+    this.read(most);
+    const snapshots = await this.transaction.getAll<A, D>(...refs);
+    this.reads +=
+      snapshots.reduce((sum, snapshot) => sum + readUnits(snapshot), 0) - most;
+    snapshots.forEach((snapshot, index) => this.remember(refs[index]?.path, snapshot));
+    return snapshots;
   }
 
   async query<A, D extends DocumentData>(
     query: Query<A, D>,
-    { limit }: { limit: number },
+    { limit, maxDocBytes = SIZE_UNIT_BYTES }: { limit: number } & ReadSize,
   ) {
     bound(limit, 'limit', 1, MAX_READS_PER_CALL);
-    // Count the limit until the answer says how many documents came back.
-    this.read(limit);
+    // Count the most until the answer says what came back.
+    const most = limit * unitsEach(maxDocBytes);
+    this.read(most);
     const snapshot = await this.transaction.get(query.limit(limit));
-    this.reads += queryReads(snapshot.size) - limit;
+    this.reads += queryUnits(snapshot) - most;
+    for (const doc of snapshot.docs ?? []) this.remember(doc.ref?.path, doc);
     return snapshot;
   }
 }
@@ -262,6 +408,9 @@ export class Metered {
   /**
    * Reserves `reserve`, runs `operation`, then settles with `actual`, which the operation
    * updates as it learns the real cost. Until it does, the whole reservation counts as spent.
+   * An operation that cost more than it reserved (a stored document bigger than its call
+   * allows) waits for the ledger to record the excess on the day before it returns, up to
+   * REPAY_WAIT_MS: an instance Vercel recycles after answering could never record it.
    */
   private async run<T>(
     reserve: Usage,
@@ -280,41 +429,65 @@ export class Metered {
     try {
       return await operation(actual);
     } finally {
-      reservation.settle(actual);
+      const recorded = reservation.settle(actual);
       account?.meter.settle(account.uid, reserve, actual);
       this.spent.reads += actual.reads;
       this.spent.writes += actual.writes;
+      // Never rejects: a recording that fails stays owed for the instance's next lease.
+      await recorded;
     }
   }
 
-  /** Runs `query` with `limit` applied here, so no query runs without one. */
-  query<A, D extends DocumentData>(query: Query<A, D>, { limit }: { limit: number }) {
+  /**
+   * Runs `query` with `limit` applied here, so no query runs without one. Reserves
+   * `limit` documents of `maxDocBytes` each and settles for the documents' real units.
+   */
+  query<A, D extends DocumentData>(
+    query: Query<A, D>,
+    { limit, maxDocBytes = SIZE_UNIT_BYTES }: { limit: number } & ReadSize,
+  ) {
     bound(limit, 'limit', 1, MAX_READS_PER_CALL);
-    return this.run({ reads: limit, writes: 0 }, async (actual) => {
-      const snapshot = await query.limit(limit).get();
-      actual.reads = queryReads(snapshot.size);
+    return this.run(
+      { reads: limit * unitsEach(maxDocBytes), writes: 0 },
+      async (actual) => {
+        const snapshot = await query.limit(limit).get();
+        actual.reads = queryUnits(snapshot);
+        return snapshot;
+      },
+    );
+  }
+
+  /** The document's units, one when it does not exist. */
+  getDoc<A, D extends DocumentData>(
+    ref: DocumentReference<A, D>,
+    { maxDocBytes = SIZE_UNIT_BYTES }: ReadSize = {},
+  ) {
+    documentsOnly([ref], 'getDoc');
+    return this.run({ reads: unitsEach(maxDocBytes), writes: 0 }, async (actual) => {
+      const snapshot = await ref.get();
+      actual.reads = readUnits(snapshot);
       return snapshot;
     });
   }
 
-  /** One read, also when the document does not exist. */
-  getDoc<A, D extends DocumentData>(ref: DocumentReference<A, D>) {
-    documentsOnly([ref], 'getDoc');
-    return this.run({ reads: 1, writes: 0 }, () => ref.get());
-  }
-
-  /** One read per reference. */
-  async getDocs<A, D extends DocumentData>(refs: readonly DocumentReference<A, D>[]) {
+  /** Each document's units, one for each that does not exist. */
+  async getDocs<A, D extends DocumentData>(
+    refs: readonly DocumentReference<A, D>[],
+    { maxDocBytes = SIZE_UNIT_BYTES }: ReadSize = {},
+  ) {
     if (!refs.length) return [];
     bound(refs.length, 'getDocs refs', 1, MAX_READS_PER_CALL);
     documentsOnly(refs, 'getDocs');
     return this.run(
-      { reads: refs.length, writes: 0 },
-      () =>
+      { reads: refs.length * unitsEach(maxDocBytes), writes: 0 },
+      async (actual) => {
         // Firestore#getAll is not generic; each reference's converter still applies.
-        this.db.getAll(...(refs as readonly DocumentReference[])) as Promise<
-          DocumentSnapshot<A, D>[]
-        >,
+        const snapshots = (await this.db.getAll(
+          ...(refs as readonly DocumentReference[]),
+        )) as DocumentSnapshot<A, D>[];
+        actual.reads = snapshots.reduce((sum, snapshot) => sum + readUnits(snapshot), 0);
+        return snapshots;
+      },
     );
   }
 
@@ -346,7 +519,7 @@ export class Metered {
     data: PartialWithFieldValue<A> | WithFieldValue<A>,
     options?: SetOptions,
   ) {
-    return this.run({ reads: 0, writes: 1 }, () =>
+    return this.run({ reads: 0, writes: writeUnits(ref, data) }, () =>
       options
         ? ref.set(data as PartialWithFieldValue<A>, options)
         : ref.set(data as WithFieldValue<A>),
@@ -357,7 +530,7 @@ export class Metered {
     ref: DocumentReference<A, D>,
     data: WithFieldValue<A>,
   ) {
-    return this.run({ reads: 0, writes: 1 }, () => ref.create(data));
+    return this.run({ reads: 0, writes: writeUnits(ref, data) }, () => ref.create(data));
   }
 
   update<A, D extends DocumentData>(
@@ -365,7 +538,7 @@ export class Metered {
     data: UpdateData<D>,
     precondition?: Precondition,
   ) {
-    return this.run({ reads: 0, writes: 1 }, () =>
+    return this.run({ reads: 0, writes: writeUnits(ref, data) }, () =>
       precondition ? ref.update(data, precondition) : ref.update(data),
     );
   }
@@ -377,9 +550,9 @@ export class Metered {
     );
   }
 
-  /** Builds one atomic batch of at most `writes` writes and commits it. */
+  /** Builds one atomic batch of writes worth at most `writes` units and commits it. */
   commitBatch(build: (batch: MeteredBatch) => void, { writes }: { writes: number }) {
-    bound(writes, 'writes', 1, MAX_WRITES_PER_COMMIT);
+    bound(writes, 'writes', 1, MAX_WRITE_UNITS);
     return this.run({ reads: 0, writes }, async (actual) => {
       const writeBatch = this.db.batch();
       const batch = new CountingBatch(this.db, writeBatch, writes);
@@ -394,7 +567,8 @@ export class Metered {
 
   /**
    * A read-write transaction. Every attempt may read up to `maxReads` and write up to
-   * `maxWrites`; reads are billed on every attempt, writes only by the attempt that commits.
+   * `maxWrites` units; reads are billed on every attempt, writes only by the attempt that
+   * commits.
    */
   transaction<T>(
     run: (transaction: MeteredTransaction) => Promise<T>,
@@ -405,8 +579,8 @@ export class Metered {
     }: { maxAttempts: number; maxReads: number; maxWrites: number },
   ) {
     bound(maxAttempts, 'maxAttempts', 1, MAX_TRANSACTION_ATTEMPTS);
-    bound(maxReads, 'maxReads', 0, MAX_READS_PER_CALL);
-    bound(maxWrites, 'maxWrites', 0, MAX_WRITES_PER_COMMIT);
+    bound(maxReads, 'maxReads', 0, MAX_READ_UNITS);
+    bound(maxWrites, 'maxWrites', 0, MAX_WRITE_UNITS);
     return this.run(
       { reads: maxAttempts * maxReads, writes: maxWrites },
       async (actual) => {

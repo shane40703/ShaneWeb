@@ -1,10 +1,23 @@
 import type { NextApiHandler, NextApiRequest, NextApiResponse } from 'next';
 import type { Firestore } from 'firebase-admin/firestore';
 import { getCloudAdmin, type CloudAdmin } from './admin.server';
-import { rejectCacheBypass, setNoStore, setPublicCache } from './cdn.server';
+import {
+  publicAnswers,
+  rejectCacheBypass,
+  setNoStore,
+  setPublicCache,
+  type KeptAnswer,
+  type PublicAnswerCache,
+} from './cdn.server';
 import { readCloudConfig } from './config.server';
 import { CloudError, describeErrorForLog, toCloudError } from './errors.server';
-import { AccountMeter, clientIp, IpRateLimiter, type RateBudget } from './limits.server';
+import {
+  AccountMeter,
+  clientIp,
+  IpRateLimiter,
+  rateLimitKey,
+  type RateBudget,
+} from './limits.server';
 import { Metered } from './metered.server';
 import { getUsageLedger, type Usage, type UsageLedger } from './usage-ledger.server';
 
@@ -27,6 +40,12 @@ export interface CloudContext<A extends AuthMode = AuthMode> {
 export interface CloudRouteCache {
   cdnMaxAge: number;
   staleWhileRevalidate: number;
+  /**
+   * How long this instance keeps its own copy (on Vercel), cdnMaxAge when absent. Shorter for an
+   * answer a purge changes: a purge reaches only the writing instance's copies, and the CDN's
+   * next fill may come from another instance that still holds the answer from before the write.
+   */
+  copySeconds?: number;
   tags(ctx: CloudContext<'none'>): string[];
 }
 
@@ -51,7 +70,13 @@ export type AnyCloudRoute = CloudRouteOptions<'required'> | CloudRouteOptions<'n
 export interface CloudDeps {
   admin(): CloudAdmin | null;
   ledger(admin: CloudAdmin): UsageLedger;
+  /** The pool of requests without an account, held to its share; `ledger` when absent. */
+  anonymousLedger?(admin: CloudAdmin): UsageLedger;
   accounts: AccountMeter;
+  /** The daily allowance of requests without an account, per address; none when absent. */
+  addresses?: AccountMeter;
+  /** Public answers kept for as long as the CDN keeps them; none when absent. */
+  publicAnswers?: PublicAnswerCache;
   ips: IpRateLimiter;
   now(): Date;
 }
@@ -65,7 +90,16 @@ export function defaultCloudDeps(): CloudDeps {
     sharedDeps = {
       admin: () => getCloudAdmin(),
       ledger: (admin) => getUsageLedger(admin, config),
+      anonymousLedger: (admin) => getUsageLedger(admin, config, 'anonymous'),
       accounts: new AccountMeter(config.accountDailyLimit),
+      addresses: new AccountMeter(config.ipDailyLimit, {
+        reason: 'ip-daily-limit',
+        message: 'This address used its cloud allowance for today',
+      }),
+      // Only behind Vercel's CDN, whose misses the copies bound. Elsewhere (next dev, the
+      // smoke test) no CDN stands in front, and data written behind the server's back shows
+      // at the next request.
+      publicAnswers: process.env.VERCEL ? publicAnswers : undefined,
       ips: new IpRateLimiter(config.ipPerMinute),
       now: () => new Date(),
     };
@@ -124,6 +158,26 @@ function beforeHeaders(res: NextApiResponse, listener: () => void) {
   } as NextApiResponse['writeHead'];
 }
 
+/**
+ * A public answer this instance computed within its CDN lifetime: sent again as it was, for
+ * the rest of that lifetime only, so copies never outlive the first one.
+ */
+function sendKept(
+  res: NextApiResponse,
+  kept: KeptAnswer,
+  cache: CloudRouteCache,
+  now: Date,
+) {
+  setPublicCache(res, {
+    tags: kept.tags,
+    cdnMaxAge: Math.max(1, Math.ceil((kept.expiresAt - now.getTime()) / 1000)),
+    staleWhileRevalidate: cache.staleWhileRevalidate,
+  });
+  res.setHeader('X-Cloud-Cost', formatCloudCost({ reads: 0, writes: 0 }));
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.status(200).send(kept.body);
+}
+
 /** Sends `error` as `{ error: { code, message, reason?, retryAt? } }`, never cached. */
 export function sendCloudError(
   res: NextApiResponse,
@@ -131,7 +185,7 @@ export function sendCloudError(
   now: Date,
   cost: Usage,
 ) {
-  const cloudError = toCloudError(error);
+  const cloudError = toCloudError(error, now);
   if (cloudError.code === 'internal') {
     console.error('[cloud] internal error', describeErrorForLog(error));
   } else if (!(error instanceof CloudError)) {
@@ -195,8 +249,10 @@ function checkBodySize(req: NextApiRequest, maxBodyBytes: number) {
 
 /**
  * The whole request pipeline: method (405 + Allow) → no-store → one-spelling address check for
- * cached routes → configuration (503 not-configured) → IP rate → auth (401) → body size → handle.
- * Every response, error or not, carries X-Cloud-Cost with the Firestore cost counted for it.
+ * cached routes → configuration (503 not-configured) → IP rate → this instance's copy of a
+ * cached answer → auth (401) → body size → handle. Every response, error or not, carries
+ * X-Cloud-Cost with the Firestore cost counted for it. Requests without an account spend the
+ * anonymous pool and their address's daily allowance.
  */
 export async function runCloudRoute(
   route: AnyCloudRoute,
@@ -235,15 +291,27 @@ export async function runCloudRoute(
     }
     const ip = clientIp(req);
     deps.ips.hit(ip, route.rate);
+    const now = deps.now();
+    // Kept under the one spelling of the address, which the check above enforced.
+    const address = route.cache && path ? path.join('/') : null;
+    const kept = address ? deps.publicAnswers?.get(address, now.getTime()) : null;
+    if (kept && route.cache) return sendKept(res, kept, route.cache, now);
     const uid = route.auth === 'required' ? await authenticate(req, admin) : null;
     if (route.maxBodyBytes !== undefined) checkBodySize(req, route.maxBodyBytes);
-    const ledger = deps.ledger(admin);
+    const ledger =
+      uid === null && deps.anonymousLedger
+        ? deps.anonymousLedger(admin)
+        : deps.ledger(admin);
     fs = new Metered({
       db: admin.db,
       ledger,
-      account: uid ? { meter: deps.accounts, uid } : null,
+      account: uid
+        ? { meter: deps.accounts, uid }
+        : deps.addresses
+          ? { meter: deps.addresses, uid: `ip ${rateLimitKey(ip)}` }
+          : null,
     });
-    const ctx = { uid, ip, now: deps.now(), fs, db: admin.db, ledger, params };
+    const ctx = { uid, ip, now, fs, db: admin.db, ledger, params };
     const result = await (
       route.handle as (
         ctx: CloudContext,
@@ -253,12 +321,16 @@ export async function runCloudRoute(
     )(ctx, req, res);
     if (responded(res)) return;
     if (route.cache) {
-      const { cdnMaxAge, staleWhileRevalidate, tags } = route.cache;
-      setPublicCache(res, {
-        tags: tags(ctx as CloudContext<'none'>),
-        cdnMaxAge,
-        staleWhileRevalidate,
-      });
+      const { cdnMaxAge, staleWhileRevalidate, copySeconds = cdnMaxAge } = route.cache;
+      const tags = route.cache.tags(ctx as CloudContext<'none'>);
+      setPublicCache(res, { tags, cdnMaxAge, staleWhileRevalidate });
+      if (address && result !== undefined) {
+        deps.publicAnswers?.set(address, {
+          body: JSON.stringify(result),
+          tags,
+          expiresAt: now.getTime() + Math.min(cdnMaxAge, copySeconds) * 1000,
+        });
+      }
     }
     res.setHeader('X-Cloud-Cost', formatCloudCost(cost()));
     if (result === undefined) res.status(204).end();

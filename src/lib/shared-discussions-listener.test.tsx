@@ -527,11 +527,30 @@ describe("useSharedDiscussions with its paper's posts", () => {
       }),
     );
 
+    // A spent budget, not the connection: it says so.
     expect(result.current.question).toMatchObject({
       loading: false,
       posts: [],
-      error: readFailure,
+      error: '今天的雲端額度已用完，暫時無法讀取共享投稿。',
       paused: true,
+    });
+  });
+
+  it('says the posts are unavailable, not the connection, on a deployment without the key', async () => {
+    const { result } = renderHook(() =>
+      useSharedDiscussions('law-114-01', { reactions: false, waitForServer: true }),
+    );
+    await act(() =>
+      api.fail('GET', PAPER, 503, {
+        code: 'unavailable',
+        reason: 'not-configured',
+        message: 'Cloud is not configured on this deployment',
+      }),
+    );
+    expect(result.current).toMatchObject({
+      loading: false,
+      posts: [],
+      error: '共享投稿暫時無法使用。',
     });
   });
 
@@ -774,11 +793,12 @@ describe('usePaperDiscussions', () => {
         reason: 'firestore-quota',
       }),
     );
+    // Firestore's own daily quota: a spent budget, said as one.
     expect(result.current).toMatchObject({
       ready: true,
       settled: true,
       failed: true,
-      error: readFailure,
+      error: '今天的雲端額度已用完，暫時無法讀取共享投稿。',
     });
 
     rerender({ prefix: 'law-113-' });
@@ -818,7 +838,7 @@ describe('discussion writes', () => {
     });
   }
 
-  it('posts through the API and shows the stored post until a read of the paper has it', async () => {
+  it('posts through the API and shows the stored post over every read for eight minutes', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     signIn();
     const { result } = renderPage();
@@ -853,14 +873,55 @@ describe('discussion writes', () => {
     await answerPaper([]);
     expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
 
-    // A read that has it ends the overlay.
     await advance(MINUTE);
     await answerPaper([stored]);
     expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
+    // An older copy may still come after one that had it (another server instance's, or the
+    // CDN's stale one): the post stays.
+    await advance(MINUTE);
+    await answerPaper([]);
+    expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
+    // Eight minutes after the post, every older copy is gone: the reads alone show it.
+    for (let minute = 0; minute < 5; minute += 1) {
+      await advance(MINUTE);
+      await answerPaper([stored]);
+    }
     expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toBeNull();
+    expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
   });
 
-  it("keeps this tab's own posts across a page load, for a few minutes", () => {
+  it('ends the eight minutes when their timer runs while the clock reads just before', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([]);
+    let done: Promise<void> = Promise.resolve();
+    act(() => {
+      done = result.current.question.addPost('explanation', '新的詳解');
+    });
+    await act(() => settleCloud());
+    const stored = post('mine', { content: '新的詳解', authorId: 'reader-1' });
+    await act(() => api.answer('POST', '/discussions/posts', { post: stored }));
+    await act(() => done);
+    const overlay = () => window.sessionStorage.getItem('shaneweb:discussion-overlay');
+    const at = (JSON.parse(overlay() ?? '{}') as { posts: { mine: { at: number } } })
+      .posts.mine.at;
+    // A timer and Date.now() round differently, and a clock being corrected can fall behind, so
+    // the timer for the eighth minute can run while the clock still reads just before it.
+    const clock = Date.now;
+    const behind = vi.spyOn(Date, 'now').mockImplementation(() => clock() - 1);
+    for (let minute = 0; minute < 7; minute += 1) {
+      await advance(MINUTE);
+      await answerPaper([stored]);
+    }
+    await advance(at + 8 * MINUTE - clock());
+    expect(overlay()).toContain('mine');
+    behind.mockRestore();
+    await advance(1);
+    expect(overlay()).toBeNull();
+  });
+
+  it("keeps this tab's own posts across a page load, for eight minutes", () => {
     const now = Date.now();
     window.sessionStorage.setItem(
       'shaneweb:discussion-overlay',
@@ -870,7 +931,7 @@ describe('discussion writes', () => {
           expired: {
             questionId: 'law-114-01',
             post: post('expired'),
-            at: now - 6 * MINUTE,
+            at: now - 8 * MINUTE - 1_000,
           },
           broken: null,
         },
@@ -953,16 +1014,32 @@ describe('discussion writes', () => {
     await act(() =>
       api.fail('PUT', '/discussions/posts/post-1/like', 409, {
         code: 'failed-precondition',
-        reason: 'post-deleted',
-        message: '這則投稿已刪除。',
+        reason: 'post-inactive',
+        message: '這則投稿目前無法回覆或互動。',
       }),
     );
 
-    await expect(liked).rejects.toThrow('這則投稿已刪除。');
+    await expect(liked).rejects.toThrow('這則投稿目前無法回覆或互動。');
     expect(result.current.question.posts[0]).toMatchObject({
       likes: 0,
       likedByCurrentUser: false,
     });
+
+    // A post the server says is deleted leaves at once.
+    act(() => {
+      liked = result.current.question.toggleLike('post-1', false);
+      liked.catch(() => undefined);
+    });
+    await act(() => settleCloud());
+    await act(() =>
+      api.fail('PUT', '/discussions/posts/post-1/like', 409, {
+        code: 'failed-precondition',
+        reason: 'post-deleted',
+        message: '這則投稿已刪除。',
+      }),
+    );
+    await expect(liked).rejects.toThrow('這則投稿已刪除。');
+    expect(result.current.question.posts).toEqual([]);
   });
 
   it('explains a failed write in Chinese, and pauses every write while a budget is spent', async () => {
@@ -998,6 +1075,18 @@ describe('discussion writes', () => {
       ),
     ).rejects.toThrow('回覆太頻繁，請稍候幾秒再試。');
     expect(result.current.question.paused).toBe(false);
+    // Today's replies used up: the server names no time, and the toast adds this clock's.
+    await expect(
+      attempt(() =>
+        api.fail('POST', replies, 429, {
+          code: 'resource-exhausted',
+          reason: 'daily-content-limit',
+          message: '今天的回覆次數已達上限。',
+          retryAt: Date.parse('2026-11-29T08:00:00Z'),
+        }),
+      ),
+    ).rejects.toThrow(/^今天的回覆次數已達上限，(?:明天 )?\d{2}:\d{2} 後可以再試。$/);
+    expect(result.current.question.paused).toBe(false);
     await expect(attempt(() => api.drop('POST', replies))).rejects.toThrow(
       '無法連線到伺服器，請檢查網路連線後再試。',
     );
@@ -1022,7 +1111,7 @@ describe('discussion writes', () => {
           retryAt: reset,
         }),
       ),
-    ).rejects.toThrow(/^今天的雲端額度已用完，\d{2}:\d{2} 後可以再發文。$/);
+    ).rejects.toThrow(/^今天的雲端額度已用完，(?:明天 )?\d{2}:\d{2} 後可以再發文。$/);
     expect(result.current.question).toMatchObject({ paused: true, pausedUntil: reset });
     expect(publisher.result.current).toMatchObject({ paused: true, pausedUntil: reset });
     // The list keeps what it read.
@@ -1034,10 +1123,145 @@ describe('discussion writes', () => {
     expect(result.current.question.paused).toBe(true);
     expect(publisher.result.current.paused).toBe(true);
 
-    // The time the server named lifts it.
-    await advance(reset - Date.now());
+    // Nothing can ask sooner without a write: the buttons stay off until the time the
+    // server named (a reload, or an edit that goes through, ends it early).
+    await advance(30 * MINUTE);
+    expect(result.current.question.paused).toBe(true);
+    await advance(reset - Date.now() - 1);
+    expect(result.current.question.paused).toBe(true);
+    await advance(1);
     expect(result.current.question).toMatchObject({ paused: false, pausedUntil: null });
     expect(publisher.result.current.paused).toBe(false);
+  });
+
+  it('a public read refused for the share of requests without an account pauses no writes', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    const publisher = renderHook(() => useDiscussionPublisher('law-114-01'));
+    await act(() =>
+      api.fail('GET', PAPER, 503, {
+        code: 'resource-exhausted',
+        reason: 'anonymous-budget',
+        retryAt: Date.parse('2026-11-29T08:00:00Z'),
+      }),
+    );
+    // The reads say the budget is spent; posting runs on the rest of it and stays on.
+    expect(result.current.question).toMatchObject({
+      error: '今天的雲端額度已用完，暫時無法讀取共享投稿。',
+      paused: false,
+      pausedUntil: null,
+    });
+    expect(publisher.result.current.paused).toBe(false);
+  });
+
+  it("pauses writes five minutes, not until the reset, for Firestore's own quota", async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    const publisher = renderHook(() => useDiscussionPublisher('law-114-01'));
+    // On Blaze a RESOURCE_EXHAUSTED is a passing throttle, though the server names the reset.
+    await act(() =>
+      api.fail('GET', PAPER, 503, {
+        code: 'resource-exhausted',
+        reason: 'firestore-quota',
+        retryAt: Date.parse('2026-11-29T08:00:00Z'),
+      }),
+    );
+    const until = Date.parse('2026-11-28T12:05:00Z');
+    expect(result.current.question).toMatchObject({ paused: true, pausedUntil: until });
+    expect(publisher.result.current).toMatchObject({ paused: true, pausedUntil: until });
+    await advance(5 * MINUTE);
+    expect(result.current.question).toMatchObject({ paused: false, pausedUntil: null });
+    expect(publisher.result.current.paused).toBe(false);
+  });
+
+  it("never shortens a pause until the reset for Firestore's own quota", async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+    );
+    const reset = Date.parse('2026-11-29T08:00:00Z');
+    let reply: Promise<void> = Promise.resolve();
+    act(() => {
+      reply = result.current.question.addReply('post-1', '回覆內容');
+      reply.catch(() => undefined);
+    });
+    await act(() => settleCloud());
+    await act(() =>
+      api.fail('POST', '/discussions/posts/post-1/replies', 503, {
+        code: 'resource-exhausted',
+        reason: 'daily-budget',
+        retryAt: reset,
+      }),
+    );
+    expect(result.current.question).toMatchObject({ paused: true, pausedUntil: reset });
+    // The paper's next poll misses the CDN and meets Firestore's own throttle.
+    await advance(MINUTE);
+    await act(() =>
+      api.fail('GET', PAPER, 503, {
+        code: 'resource-exhausted',
+        reason: 'firestore-quota',
+        retryAt: reset,
+      }),
+    );
+    expect(result.current.question).toMatchObject({ paused: true, pausedUntil: reset });
+    await advance(10 * MINUTE);
+    expect(result.current.question.paused).toBe(true);
+  });
+
+  it("drops this tab's own copy of a post the server says is gone", async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([]);
+    const stored = post('mine', { content: '我的詳解', authorId: 'reader-1' });
+    let done: Promise<void> = Promise.resolve();
+    act(() => {
+      done = result.current.question.addPost('explanation', '我的詳解');
+    });
+    await act(() => settleCloud());
+    await act(() => api.answer('POST', '/discussions/posts', { post: stored }));
+    await act(() => done);
+    // Deleted from another device: the reads no longer have it, but the overlay keeps it.
+    await advance(MINUTE);
+    await answerPaper([]);
+    expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
+
+    let edit: Promise<void> = Promise.resolve();
+    act(() => {
+      edit = result.current.question.editPost('mine', '改過的詳解');
+      edit.catch(() => undefined);
+    });
+    await act(() => settleCloud());
+    await act(() =>
+      api.fail('PATCH', '/discussions/posts/mine', 409, {
+        code: 'failed-precondition',
+        reason: 'post-deleted',
+        message: '這則投稿已刪除。',
+      }),
+    );
+    await expect(edit).rejects.toThrow('這則投稿已刪除。');
+    expect(result.current.question.posts).toEqual([]);
+  });
+
+  it('says a read refused for the address’s daily allowance is not the connection', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    const { result } = renderHook(() => usePaperDiscussions('law-114-'));
+    await act(() =>
+      api.fail('GET', PAPER, 429, {
+        code: 'resource-exhausted',
+        reason: 'ip-daily-limit',
+        retryAt: Date.parse('2026-11-29T08:00:00Z'),
+      }),
+    );
+    expect(result.current.error).toMatch(
+      /^這個網路今天讀取共享投稿的次數已達上限，(?:明天 )?\d{2}:\d{2} 後可以再試。$/,
+    );
   });
 
   it('lifts the pause as soon as a write goes through', async () => {

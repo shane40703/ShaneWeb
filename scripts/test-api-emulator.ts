@@ -103,6 +103,29 @@ test('a lease records its grant and its own cost in the day document', async () 
   assert.ok(day?.updatedAt instanceof Timestamp, 'updatedAt is the server time');
 });
 
+test('reads still lease once operations used up the writes, from the reserve leases keep', async () => {
+  const store = firestoreLedgerStore(db);
+  const limits = { reads: 10_000, writes: 1_000 };
+  // 989 recorded: with a lease's own write the day reaches 990, the limit less its 1% reserve.
+  await db
+    .collection(LEDGER_COLLECTION)
+    .doc(DAY)
+    .set({ reads: 0, writes: 989, leases: 1 });
+  let result = await store.lease(DAY, { reads: 0, writes: 20 }, limits);
+  assert.deepEqual(
+    result.granted,
+    { reads: 0, writes: 0 },
+    'no writes left for operations',
+  );
+  result = await store.lease(DAY, { reads: 500, writes: 20 }, limits);
+  assert.deepEqual(result.granted, { reads: 500, writes: 0 });
+  const day = await dayDoc();
+  assert.equal(day?.writes, 990, 'that lease recorded its own write, from the reserve');
+  // Its own 2 reads, and the 2 of the lease before, which granted nothing to record them.
+  assert.equal(day?.reads, 504);
+  assert.equal(day?.leases, 2);
+});
+
 test('several ledgers leasing at once from one day never get more than the limit in total', async () => {
   const limit: Usage = { reads: 3_000, writes: 300 };
   const { store, granted } = countingStore(firestoreLedgerStore(db));
@@ -129,18 +152,32 @@ test('several ledgers leasing at once from one day never get more than the limit
   await Promise.all(
     Array.from({ length: 600 }, async (_, index) => {
       const cost = { reads: 1 + random(30), writes: random(3) };
-      try {
-        const reservation = await ledgers[index % ledgers.length].reserve(cost);
-        const actual = { reads: random(cost.reads + 1), writes: random(cost.writes + 1) };
-        reservation.settle(actual);
-        spent.reads += actual.reads;
-        spent.writes += actual.writes;
-        outcomes.served = (outcomes.served ?? 0) + 1;
-      } catch (error) {
-        assert.ok(error instanceof CloudError, String(error));
-        // Contention the emulator cannot resolve fails closed (ledger); a spent day is daily-budget.
-        assert.ok(['daily-budget', 'ledger'].includes(error.reason ?? ''), error.reason);
-        outcomes[error.reason!] = (outcomes[error.reason!] ?? 0) + 1;
+      // A lease that contention failed fails every request waiting on it (ledger), as a
+      // browser would see it; like the browser, each request tries again a few times, so the
+      // run still reaches the end of the day.
+      for (let tries = 1; ; tries += 1) {
+        try {
+          const reservation = await ledgers[index % ledgers.length].reserve(cost);
+          const actual = {
+            reads: random(cost.reads + 1),
+            writes: random(cost.writes + 1),
+          };
+          reservation.settle(actual);
+          spent.reads += actual.reads;
+          spent.writes += actual.writes;
+          outcomes.served = (outcomes.served ?? 0) + 1;
+          return;
+        } catch (error) {
+          assert.ok(error instanceof CloudError, String(error));
+          // Contention the emulator cannot resolve fails closed (ledger); a spent day is daily-budget.
+          assert.ok(
+            ['daily-budget', 'ledger'].includes(error.reason ?? ''),
+            error.reason,
+          );
+          if (error.reason === 'ledger' && tries < 4) continue;
+          outcomes[error.reason!] = (outcomes[error.reason!] ?? 0) + 1;
+          return;
+        }
       }
     }),
   );
@@ -163,9 +200,9 @@ test('several ledgers leasing at once from one day never get more than the limit
   assert.ok((outcomes['daily-budget'] ?? 0) > 0, 'the day ran out');
 });
 
-test('the control document overrides the limits and pauses every grant', async () => {
+test('the control document overrides the limits on the day it names and pauses every grant', async () => {
   const store = firestoreLedgerStore(db);
-  await control({ readLimit: 40, writeLimit: 5 });
+  await control({ day: DAY, readLimit: 40, writeLimit: 5 });
   let result = await store.lease(
     DAY,
     { reads: 500, writes: 100 },
@@ -173,6 +210,13 @@ test('the control document overrides the limits and pauses every grant', async (
   );
   assert.deepEqual(result.granted, { reads: 38, writes: 4 });
   assert.deepEqual(result.limits, { reads: 40, writes: 5 });
+  // Another day keeps the deployment's limits.
+  result = await store.lease(
+    '2026-11-30',
+    { reads: 1, writes: 0 },
+    { reads: 10_000, writes: 1_000 },
+  );
+  assert.deepEqual(result.limits, { reads: 10_000, writes: 1_000 });
 
   await control({ paused: true });
   result = await store.lease(
@@ -200,6 +244,29 @@ test('the control document overrides the limits and pauses every grant', async (
     now,
   });
   await resumed.reserve({ reads: 1, writes: 0 });
+});
+
+test('anonymous pools lease a fifth of each limit at most, recorded beside the total', async () => {
+  const store = firestoreLedgerStore(db);
+  const limits = { reads: 10_000, writes: 1_000 };
+  let result = await store.lease(DAY, { reads: 1_500, writes: 150 }, limits, 'anonymous');
+  assert.deepEqual(result.granted, { reads: 1_500, writes: 150 });
+  result = await store.lease(DAY, { reads: 1_500, writes: 150 }, limits, 'anonymous');
+  assert.deepEqual(result.granted, { reads: 500, writes: 50 }, 'the rest of the share');
+  result = await store.lease(DAY, { reads: 1, writes: 1 }, limits, 'anonymous');
+  assert.deepEqual(result.granted, { reads: 0, writes: 0 }, 'the share is spent');
+  result = await store.lease(DAY, { reads: 1_000, writes: 100 }, limits);
+  assert.deepEqual(
+    result.granted,
+    { reads: 1_000, writes: 100 },
+    'all else still leases',
+  );
+  const day = await dayDoc();
+  assert.equal(day?.anonymousReads, 2_000);
+  assert.equal(day?.anonymousWrites, 200);
+  // Three leases recorded, each 2 reads and a write, plus the 2 reads of the one that was not.
+  assert.equal(day?.reads, 3_000 + 3 * 2 + 2);
+  assert.equal(day?.writes, 300 + 3);
 });
 
 test('metered access counts a transaction and every other operation as Firestore bills them', async () => {

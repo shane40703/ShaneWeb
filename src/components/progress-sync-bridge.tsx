@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { isCloudPaused } from '@/lib/cloud-api';
+import { PAUSE_RECHECK_MS } from '@/lib/cloud-poll';
 import { pollSyncMarkerSoon } from '@/lib/cloud-sync-marker';
 import { getFirebaseServices } from '@/lib/firebase-client';
 import { firestoreErrorCode } from '@/lib/firestore-error-code';
 import { listenRetryDelay } from '@/lib/listen-retry';
 import { PROGRESS_SYNC_NOW_EVENT } from '@/lib/progress-events';
 import { listenCloudProgress, writeCloudProgress } from '@/lib/progress-sync-api';
-import { connectProgressSync, trackLocalProgress, type ProgressSyncState } from '@/lib/progress-sync-client';
+import { connectProgressSync, RESET_SKEW_RETRY_MS, RESET_SKEW_WINDOW_MS, trackLocalProgress, type ProgressSyncState } from '@/lib/progress-sync-client';
 
 // Each reconnect re-reads every progress record: wait 1 min (5 min over quota), doubling up to 30 min.
 const RECONNECT = { base: 60_000, quota: 5 * 60_000, max: 30 * 60_000 };
@@ -30,9 +31,12 @@ interface Pauses {
 function pauseEnd(cause: { retryAt?: number }) {
   const now = Date.now();
   const at = cause.retryAt;
-  return typeof at === 'number' && Number.isFinite(at) && at > now
-    ? Math.min(at, now + MAX_PAUSE_MS)
-    : now + DEFAULT_PAUSE_MS;
+  if (typeof at === 'number' && Number.isFinite(at)) {
+    if (at > now) return Math.min(at, now + MAX_PAUSE_MS);
+    // A clock ahead of the server's, refused at the reset it reached first: still due soon.
+    if (at > now - RESET_SKEW_WINDOW_MS) return now + RESET_SKEW_RETRY_MS;
+  }
+  return now + DEFAULT_PAUSE_MS;
 }
 
 /**
@@ -101,7 +105,7 @@ export function ProgressSyncBridge({ userId, onStatus }: {
       // A conflict needs a choice whatever the budget.
       if (until > Date.now() && lastState.current.status !== 'conflict') {
         onStatus({ status: 'paused', error: '', pausedUntil: until });
-        pauseTimer = setTimeout(publish, until - Date.now() + PAUSE_GRACE_MS);
+        pauseTimer = setTimeout(publish, Math.min(2 ** 31 - 1, until - Date.now() + PAUSE_GRACE_MS));
       } else {
         onStatus(lastState.current);
       }
@@ -156,8 +160,11 @@ export function ProgressSyncBridge({ userId, onStatus }: {
                 const backoff = backoffCause(cause);
                 const failures = listenFailures.current;
                 let pause = listenRetryDelay(backoff, failures, RECONNECT);
+                // Exactly until the budget's time, asking again every half hour meanwhile: the
+                // owner may lift a pause or raise the limit sooner. No backoff on top, or the
+                // first read after the reset would come up to half an hour late.
                 if (paused && pause !== null)
-                  pause = Math.max(pause, pauses.current.reads - Date.now());
+                  pause = Math.max(1_000, Math.min(pauses.current.reads - Date.now(), PAUSE_RECHECK_MS));
                 const throttled = firestoreErrorCode(backoff) === 'resource-exhausted';
                 // A passing failure stays quiet twice; a refusal, a spent budget or a third in a row shows.
                 if (pause === null || throttled || failures + 1 >= SHOWN_AFTER_FAILURES)

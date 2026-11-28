@@ -18,6 +18,10 @@ const serverFirestoreImport = {
 };
 const serverFirestoreSource =
   '/^(?:firebase-admin(?:\\/firestore)?|@google-cloud\\/firestore(?:\\/.*)?)$/';
+// src/server/cloud hands out the unmetered Admin SDK db too, so other server code imports
+// nothing from a folder named cloud: '@/server/cloud/…', './cloud/…' and '../cloud/…' alike.
+const cloudFolderImport = { regex: '(^|/)cloud(/|$)', message: outsideCloud };
+const cloudFolderSource = '/(^|\\/)cloud(\\/|$)/';
 // Writes on a reference itself, which the metered writers take as their first argument:
 // ref.set({…}), ref.update({…}), ref.create(data), ref.delete(), collection.add({…}), and on
 // one built in place, db.doc(path).set(data, options) or db.collection(path).add(data).
@@ -104,19 +108,21 @@ export default defineConfig([
     rules: {
       'no-restricted-imports': [
         'error',
-        { patterns: [clientDataSdkImport, serverFirestoreImport] },
+        { patterns: [clientDataSdkImport, serverFirestoreImport, cloudFolderImport] },
       ],
       'no-restricted-syntax': [
         'error',
         ...clientDataSdkSyntax,
-        {
-          selector: `ImportExpression[source.value=${serverFirestoreSource}]`,
-          message: outsideCloud,
-        },
-        {
-          selector: `CallExpression[callee.name='require'][arguments.0.value=${serverFirestoreSource}]`,
-          message: outsideCloud,
-        },
+        ...[serverFirestoreSource, cloudFolderSource].flatMap((source) => [
+          {
+            selector: `ImportExpression[source.value=${source}]`,
+            message: outsideCloud,
+          },
+          {
+            selector: `CallExpression[callee.name='require'][arguments.0.value=${source}]`,
+            message: outsideCloud,
+          },
+        ]),
       ],
     },
   },
@@ -139,10 +145,11 @@ export default defineConfig([
           selector: "CallExpression[callee.property.name='get'][arguments.length=0]",
           message: unmetered,
         },
-        // db.getAll(a, b) or (...refs); a metered transaction's getAll takes one array.
+        // db.getAll(a, b) or (...refs); a metered transaction's getAll takes one array (and a
+        // size), which the SDK's own getAll never takes.
         {
           selector:
-            "CallExpression[callee.property.name='getAll']:matches([arguments.length>1], [arguments.0.type='SpreadElement'])",
+            "CallExpression[callee.property.name='getAll']:matches([arguments.length>1]:not([arguments.0.type='ArrayExpression']), [arguments.0.type='SpreadElement'])",
           message: unmetered,
         },
         {

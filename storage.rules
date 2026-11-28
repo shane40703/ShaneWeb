@@ -7,7 +7,8 @@ rules_version = '2';
 // Publish right after firestore.rules, 1-2 days AFTER the /api/cloud version of the site is
 // live, with its own command (firebase deploy --only storage): on Spark the CLI may not reach
 // the bucket, and then this goes out right after the upgrade to Blaze, before anything else.
-// To go back: git show 09cbca4e:storage.rules.
+// To go back (on Blaze, switch the project back to Spark first): publish
+// git show 09cbca4e:storage.rules before rolling back the site. See src/firebase/README.md.
 service firebase.storage {
   match /b/{bucket}/o {
     match /{allPaths=**} {

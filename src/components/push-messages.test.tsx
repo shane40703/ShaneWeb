@@ -137,6 +137,22 @@ describe('live push messages', () => {
     await waitFor(() => expect(screen.queryByText(message.message)).not.toBeInTheDocument());
     expect(trackPush).not.toHaveBeenCalledWith('push_read', 'live');
   });
+  it('takes the notice down when its timer runs while the clock still reads just before expiry', () => {
+    vi.useFakeTimers();
+    render(<PushMessages transport={transport} />);
+    const expiresAt = Date.now() + 100;
+    act(() => emit([{ ...message, expiresAt }]));
+    expect(screen.getByText(message.message)).toBeInTheDocument();
+    // A timer and Date.now() round differently, and a clock being corrected can fall behind, so
+    // the timer for expiresAt can run while the clock still reads just before it.
+    const clock = Date.now;
+    const behind = vi.spyOn(Date, 'now').mockImplementation(() => clock() - 1);
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(screen.getByText(message.message)).toBeInTheDocument();
+    behind.mockRestore();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.queryByText(message.message)).not.toBeInTheDocument();
+  });
   it('does not count a queued notice before it is actually shown', async () => {
     render(<PushMessages transport={transport} />);
     const second = { ...message, id: 'queued-notice', message: '下一則公告' };

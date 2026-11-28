@@ -159,7 +159,17 @@ export function PushMessages({ search = '', transport }: { search?: string; tran
     && (item.status === 'live' || (test && item.status === 'test')) && !getPushReceipt(item)?.read) : undefined;
   useEffect(() => {
     if (!message) return;
-    const timer = setTimeout(() => setNow(Date.now()), Math.min(2_147_483_647, Math.max(0, message.expiresAt - Date.now())));
+    // Until the clock reads expiresAt, wait again: a timer and Date.now() round differently, so the
+    // timer can run while the clock still reads a millisecond before it, and one timer waits about
+    // 24.8 days at most. Either would leave the notice up until the next refresh.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wait = () => {
+      timer = setTimeout(() => {
+        if (Date.now() < message.expiresAt) wait();
+        else setNow(Date.now());
+      }, Math.min(2_147_483_647, Math.max(0, message.expiresAt - Date.now())));
+    };
+    wait();
     return () => clearTimeout(timer);
   }, [message]);
   const delivered = useCallback(() => {

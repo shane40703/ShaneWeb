@@ -67,18 +67,21 @@ describe('content limits', () => {
   });
 
   it('stops each kind at its daily count until midnight Pacific', () => {
+    // No 明天: the reset is 16:00 (15:00 in summer) the same day in Taiwan, and the browser
+    // says when on its own clock.
     const cases = [
-      ['posts', 30, '今天的發文次數已達上限，明天再來分享。'],
-      ['replies', 100, '今天的回覆次數已達上限，明天再來。'],
-      ['reports', 20, '今天的檢舉次數已達上限，明天再試。'],
-      ['likes', 300, '今天的按讚次數已達上限，明天再試。'],
-      ['edits', 100, '今天的編輯與刪除次數已達上限，明天再試。'],
+      ['posts', 30, '今天的發文次數已達上限。'],
+      ['replies', 100, '今天的回覆次數已達上限。'],
+      ['reports', 20, '今天的檢舉次數已達上限。'],
+      ['likes', 300, '今天的按讚次數已達上限。'],
+      ['edits', 100, '今天的編輯與刪除次數已達上限。'],
     ] as const;
     for (const [kind, perDay, message] of cases) {
       expect(CONTENT_LIMITS[kind].perDay).toBe(perDay);
       const stored = { day: '2026-11-28', [kind]: perDay };
       expect(limitError(() => chargeContentLimit(stored, kind, NOW))).toMatchObject({
-        reason: 'content-limit',
+        reason: 'daily-content-limit',
+        httpStatus: 429,
         message,
         retryAt: nextUsageReset(NOW).getTime(),
       });
@@ -264,6 +267,27 @@ describe('reactions answer', () => {
     });
     expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(budget);
     expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it('leaves out likes too when they alone are past the budget, so the answer always fits', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const likes = (count: number) =>
+      Array.from(
+        { length: count },
+        (_, index) => `uid-${String(index).padStart(24, '0')}`,
+      );
+    const read = ['p1', 'p2', 'p3'].map((postId): [string, PostReactions] => [
+      postId,
+      { replies: [], likedBy: likes(100) },
+    ]);
+    const whole = Buffer.byteLength(JSON.stringify(reactionsAnswer('law-114-01', read)));
+    const budget = Math.floor(whole * 0.7);
+    const answer = reactionsAnswer('law-114-01', read, budget);
+    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(budget);
+    expect(answer.reactions.p1.likedBy).toHaveLength(100);
+    expect(answer.reactions.p2.likedBy).toHaveLength(100);
+    expect(answer.reactions.p3.likedBy).toEqual([]);
+    expect(warn).toHaveBeenCalled();
   });
 });
 
