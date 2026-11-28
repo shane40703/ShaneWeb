@@ -1,0 +1,138 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+// Next's record of the URL as received; its absence only leaves the req.url check.
+import { getRequestMeta } from 'next/dist/server/request-meta';
+import { CloudError, describeErrorForLog } from './errors.server';
+
+type HeaderTarget = Pick<ServerResponse, 'setHeader' | 'removeHeader'>;
+
+export interface PublicCacheOptions {
+  /** Lowercase letters, digits and dashes; invalidateTags() purges every response carrying one. */
+  tags: readonly string[];
+  cdnMaxAge: number;
+  staleWhileRevalidate: number;
+}
+
+const TAG = /^[a-z0-9-]{1,256}$/;
+const MAX_TAGS = 128;
+
+function seconds(value: number, name: string) {
+  if (!Number.isSafeInteger(value) || value < 0)
+    throw new Error(`${name} must be whole seconds`);
+  return value;
+}
+
+function checkTags(tags: readonly string[]) {
+  if (!tags.length || tags.length > MAX_TAGS)
+    throw new Error(`A response needs 1 to ${MAX_TAGS} cache tags`);
+  for (const tag of tags)
+    if (!TAG.test(tag)) throw new Error(`Invalid cache tag: ${tag}`);
+}
+
+/**
+ * Lets Vercel's CDN keep one copy for everyone while browsers always come back to it, so a
+ * purge reaches every reader within the next request.
+ */
+export function setPublicCache(
+  response: HeaderTarget,
+  { tags, cdnMaxAge, staleWhileRevalidate }: PublicCacheOptions,
+) {
+  checkTags(tags);
+  response.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+  response.setHeader(
+    'Vercel-CDN-Cache-Control',
+    `max-age=${seconds(cdnMaxAge, 'cdnMaxAge')}, stale-while-revalidate=${seconds(staleWhileRevalidate, 'staleWhileRevalidate')}`,
+  );
+  response.setHeader('Vercel-Cache-Tag', tags.join(','));
+}
+
+/** The default for every cloud route: personal answers and errors are never cached anywhere. */
+export function setNoStore(response: HeaderTarget) {
+  response.removeHeader('Vercel-CDN-Cache-Control');
+  response.removeHeader('Vercel-Cache-Tag');
+  response.setHeader('Cache-Control', 'private, no-store');
+}
+
+/** Unreserved characters only, so a cached address has exactly one spelling. */
+const PLAIN_SEGMENT = /^[A-Za-z0-9._~-]+$/;
+/** The catch-all page itself, as the platform may address it when it routes a request. */
+const CATCH_ALL_PAGE = /^\/api\/cloud\/(?:\[|%5[Bb])\.\.\.path(?:\]|%5[Dd])$/;
+/** How Vercel's routing hands the catch-all its matched path; `/` may arrive encoded. */
+const PLATFORM_QUERY = /^nxtPpath=([^&=#]*)$/;
+
+/** A request URL as sent, nothing decoded: initURL is absolute, req.url starts at the path. */
+function splitAddress(url: string) {
+  const target = url.replace(/^[a-z][a-z\d+.-]*:\/\/[^/?#]*/i, '');
+  const query = target.indexOf('?');
+  return query === -1
+    ? { pathname: target, search: null }
+    : { pathname: target.slice(0, query), search: target.slice(query + 1) };
+}
+
+/** Why `url` is not the one spelling of `path`, or null when it is. */
+function bypassReason(url: string, path: string | null) {
+  const { pathname, search } = splitAddress(url);
+  if (path === null) {
+    // A route outside the router: no routing query to expect, and no path to compare.
+    if (pathname.includes('%')) return 'non-canonical-path';
+    return search === null ? null : 'query-string';
+  }
+  const pageAddressed = CATCH_ALL_PAGE.test(pathname);
+  if (pageAddressed ? search === null : pathname !== `/api/cloud/${path}`)
+    return 'non-canonical-path';
+  if (search === null) return null;
+  const platformPath = PLATFORM_QUERY.exec(search)?.[1].replace(/%2F/gi, '/');
+  return platformPath === path ? null : 'query-string';
+}
+
+/**
+ * Cached GETs answer one spelling of their address only, before touching Firestore: each
+ * distinct URL is its own CDN entry, so `?x=1`, `?x=2`… or `/%61nnouncements` would otherwise
+ * reach Firestore on every request. Next rewrites req.url before the handler runs (it drops
+ * nxtP…, nxtI… and nextInternalLocale keys and a bare `?`), so the URL as the server received
+ * it, which Next keeps as initURL, is checked as well. `path` is the decoded path the
+ * /api/cloud router matched; without it only encoded characters and query strings are refused.
+ */
+export function rejectCacheBypass(
+  request: Pick<IncomingMessage, 'url'>,
+  path: readonly string[] | null,
+) {
+  let reason: string | null =
+    path && !path.every((part) => PLAIN_SEGMENT.test(part)) ? 'non-canonical-path' : null;
+  for (const url of [
+    getRequestMeta(request as IncomingMessage, 'initURL'),
+    request.url,
+  ]) {
+    if (!reason && url !== undefined) reason = bypassReason(url, path?.join('/') ?? null);
+  }
+  if (reason) {
+    throw new CloudError(
+      'invalid-argument',
+      'This address takes no query string or encoded characters',
+      { reason },
+    );
+  }
+}
+
+let warnedInvalidation = false;
+
+/**
+ * Purges cached responses carrying any of `tags`. Off Vercel (dev, tests) the call does
+ * nothing; a failure is logged once and never fails the write that asked for it, since the
+ * copies expire after their max-age anyway.
+ */
+export async function invalidateTags(tags: readonly string[]) {
+  if (!tags.length) return;
+  try {
+    checkTags(tags);
+    const { invalidateByTag } = await import('@vercel/functions');
+    await invalidateByTag([...tags]);
+  } catch (error) {
+    if (!warnedInvalidation) {
+      warnedInvalidation = true;
+      console.warn(
+        '[cloud] cache invalidation failed; cached copies expire on their own',
+        describeErrorForLog(error),
+      );
+    }
+  }
+}
