@@ -16,9 +16,16 @@ import {
   validProgressId,
   type ProgressRecord,
 } from '@/lib/progress-sync';
+import { subjects, years } from '@/question-bank/catalog';
 import { CloudError } from './errors.server';
 import type { CloudContext } from './handler.server';
-import { toRawDoc, type MeteredTransaction, type RawDoc } from './metered.server';
+import {
+  MAX_DOCUMENT_BYTES,
+  sizeUnits,
+  toRawDoc,
+  type MeteredTransaction,
+  type RawDoc,
+} from './metered.server';
 import type { CloudRouteTable } from './router.server';
 import { bumpSyncMarker } from './sync.server';
 
@@ -30,8 +37,22 @@ import { bumpSyncMarker } from './sync.server';
  * tabs and devices know to read again.
  */
 
-/** Progress ids are 'practice' and 'paper-<subject>-<yyy>': a few dozen per account at most. */
-export const PROGRESS_PAGE_SIZE = 100;
+/**
+ * Progress ids are 'practice' and 'paper-<subject>-<yyy>' of the catalog's papers: 65 at
+ * most. A page reads five records, about what an answer can carry of the largest ones: every
+ * record read is billed by its size, sent or not.
+ */
+export const PROGRESS_PAGE_SIZE = 5;
+/** A payload of 700 000 bytes, the record's other fields and its name: what a write stays within. */
+const PROGRESS_DOC_BYTES = MAX_PROGRESS_BYTES + 4 * 1024;
+const PROGRESS_UNITS = sizeUnits(PROGRESS_DOC_BYTES);
+/**
+ * Reads of these documents reserve Firestore's own limit, not the server's: the old rules let a
+ * tab store 700 000 characters (up to 1 MiB) of progress and palette strings of any length, so a
+ * document written before the deny-all rules may be bigger than anything this server writes.
+ */
+const LEGACY_READ = { maxDocBytes: MAX_DOCUMENT_BYTES } as const;
+const LEGACY_UNITS = sizeUnits(MAX_DOCUMENT_BYTES);
 /**
  * Vercel refuses a function answer over 4.5 MB, and a payload may be 700 000 bytes: a page
  * stops adding records past this much JSON and names where the next page starts.
@@ -82,6 +103,14 @@ function jsonBody(req: NextApiRequest): Record<string, unknown> {
   return body as Record<string, unknown>;
 }
 
+/** 'practice', or the progress of one of the catalog's papers. */
+export function catalogProgressId(id: string) {
+  if (!validProgressId(id)) return false;
+  if (id === 'practice') return true;
+  const [, subject, year] = id.split('-');
+  return subjects.some((known) => known.id === subject) && years.includes(Number(year));
+}
+
 function hasExactly(value: object, fields: readonly string[]) {
   const keys = Object.keys(value);
   return keys.length === fields.length && fields.every((field) => keys.includes(field));
@@ -122,7 +151,7 @@ export function interfaceDocument(preferences: AccountPreferences, now: Date) {
 }
 
 async function readInterface(ctx: CloudContext<'required'>) {
-  const snapshot = await ctx.fs.getDoc(interfaceRef(ctx.db, ctx.uid));
+  const snapshot = await ctx.fs.getDoc(interfaceRef(ctx.db, ctx.uid), LEGACY_READ);
   if (!snapshot.exists) return { exists: false, data: null, syncedAt: null };
   // As stored, even when this version cannot parse it: the browser decides.
   const { data, syncedAt } = toRawDoc(snapshot);
@@ -155,10 +184,10 @@ export interface ProgressUpload {
  */
 export function readProgressUpload(body: Record<string, unknown>): ProgressUpload {
   const { id, record } = body;
-  if (typeof id !== 'string' || !validProgressId(id)) {
+  if (typeof id !== 'string' || !catalogProgressId(id)) {
     throw badRequest(
       'invalid-progress-id',
-      "A progress id is 'practice' or 'paper-<subject>-<yyy>'",
+      "A progress id is 'practice' or 'paper-<subject>-<yyy>' of a catalog paper",
     );
   }
   const shape = 'A progress record is exactly { version, payload, updatedAt, writer }';
@@ -190,10 +219,24 @@ export function readProgressUpload(body: Record<string, unknown>): ProgressUploa
       `A progress payload is at most ${MAX_PROGRESS_BYTES} bytes`,
     );
   }
-  if (!parseProgressRecord(id, value)) {
+  const parsed = parseProgressRecord(id, value);
+  if (!parsed) {
     throw badRequest('invalid-progress', 'The progress payload cannot be read back');
   }
-  return { id, record: { version: 1, payload, updatedAt, writer } };
+  // Stored as the browser reads it back (normalizeProgress): a daily set keeps only the fields
+  // the app reads; a paper draft keeps each entry that parses as it came, extra fields and keys
+  // included, so a newer app's fields outlive an older device. Either way the record is billed
+  // by its size and stays within 700 000 bytes.
+  if (
+    parsed.payload !== null &&
+    Buffer.byteLength(parsed.payload, 'utf8') > MAX_PROGRESS_BYTES
+  ) {
+    throw badRequest(
+      'progress-too-large',
+      `A progress payload is at most ${MAX_PROGRESS_BYTES} bytes`,
+    );
+  }
+  return { id, record: { version: 1, payload: parsed.payload, updatedAt, writer } };
 }
 
 /** Lost to another transaction on the same document; REST reports it as HTTP 409. */
@@ -235,7 +278,7 @@ async function writeProgress(
   return inTransaction(
     ctx,
     async (transaction): Promise<{ record: ProgressRecord; written: boolean }> => {
-      const snapshot = await transaction.get(ref);
+      const snapshot = await transaction.get(ref, LEGACY_READ);
       const stored = snapshot.exists ? snapshot.data() : undefined;
       const current = stored ? parseProgressRecord(id, stored) : null;
       if (stored && !current) {
@@ -253,7 +296,8 @@ async function writeProgress(
       bumpSyncMarker(transaction, ctx.uid, ['progress']);
       return { record, written: true };
     },
-    { maxReads: 1, maxWrites: 2 },
+    // A rewrite of the record read here counts only what it adds (see writeUnits).
+    { maxReads: LEGACY_UNITS, maxWrites: PROGRESS_UNITS + 1 },
   );
 }
 
@@ -336,7 +380,10 @@ export function createSyncSettingsRoutes({
     const after = cursor === null ? null : decodeProgressCursor(cursor);
     let query = progressOf(ctx.db, ctx.uid).orderBy(FieldPath.documentId());
     if (after !== null) query = query.startAfter(after);
-    const snapshot = await ctx.fs.query(query, { limit: progressPageSize });
+    const snapshot = await ctx.fs.query(query, {
+      limit: progressPageSize,
+      ...LEGACY_READ,
+    });
     return progressPage(snapshot.docs, {
       full: snapshot.size >= progressPageSize,
       budgetBytes: answerBudgetBytes,

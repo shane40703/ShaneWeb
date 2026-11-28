@@ -5,14 +5,18 @@
  * daily limits and no service-account key, signs two users in through the Auth emulator and
  * checks /api/cloud over real HTTP: sign-in, personal sync, 討論區, announcements, the cache
  * headers, the one-spelling guard of cached GETs, the cost header on every answer and, last,
- * a spent daily budget. It stops the server it started (its process group, by PID) on every
- * way out, and never touches a process it did not start.
+ * a spent daily budget. Before that budget is spent, and once more after, it runs the contract
+ * test (scripts/contract, vitest.contract.config.ts): the browser's own request code against
+ * this same server. It stops the server it started (its process group, by PID) on every way
+ * out, and never touches a process it did not start.
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { deleteApp, initializeApp } from 'firebase-admin/app';
 import { getFirestore, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { nextUsageReset, usageDay } from '../src/server/cloud/day.server';
@@ -34,9 +38,14 @@ if (MODE !== 'dev' && MODE !== 'start') {
 }
 const PORT = 3300;
 const ORIGIN = `http://127.0.0.1:${PORT}`;
-/** Room for every check before the last one; the writes run out in the last one. */
-const READ_LIMIT = 20_000;
-const WRITE_LIMIT = 200;
+/**
+ * Room for every check before the last one; the writes run out in the last one. Reads and
+ * writes count by size (4 KB each), the contract test stores a progress draft of about 680 KB,
+ * and requests without an account get a fifth of each limit: their reads go a page at a time,
+ * at most about 600 reads reserved at once.
+ */
+const READ_LIMIT = 100_000;
+const WRITE_LIMIT = 2_000;
 const MINUTE = 60_000;
 const QUESTION = 'law-114-01';
 const PAPER = '/discussions/paper/law/114';
@@ -46,6 +55,8 @@ const REACTIONS = `/discussions/question/${QUESTION}/reactions`;
 // The server this script starts, and nothing else.
 
 let server: ChildProcess | null = null;
+/** The contract test's vitest, while it runs, in its own process group too. */
+let contract: ChildProcess | null = null;
 let exited: string | null = null;
 const output: string[] = [];
 
@@ -88,6 +99,8 @@ function startServer() {
     // Every request comes from 127.0.0.1; the per-IP brakes are not what this checks.
     CLOUD_IP_ANON_PER_MINUTE: '100000',
     CLOUD_IP_AUTH_PER_MINUTE: '100000',
+    CLOUD_IP_DAILY_READ_LIMIT: '1000000',
+    CLOUD_IP_DAILY_WRITE_LIMIT: '1000000',
     NEXT_TELEMETRY_DISABLED: '1',
   };
   // Next sets it for the mode it runs in.
@@ -125,14 +138,18 @@ function groupAlive(pid: number) {
 }
 
 /** Synchronous, for signal and exit handlers. */
-function killServerNow(signal: NodeJS.Signals) {
-  const pid = server?.pid;
+function killGroupNow(child: ChildProcess | null, signal: NodeJS.Signals) {
+  const pid = child?.pid;
   if (pid === undefined) return;
   try {
     process.kill(-pid, signal);
   } catch {
     // The group is gone already.
   }
+}
+
+function killServerNow(signal: NodeJS.Signals) {
+  killGroupNow(server, signal);
 }
 
 async function stopServer() {
@@ -149,11 +166,15 @@ async function stopServer() {
 
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
   process.once(signal, () => {
+    killGroupNow(contract, 'SIGTERM');
     killServerNow('SIGTERM');
     process.exit(1);
   });
 }
-process.once('exit', () => killServerNow('SIGKILL'));
+process.once('exit', () => {
+  killGroupNow(contract, 'SIGKILL');
+  killServerNow('SIGKILL');
+});
 
 /** Ready once the route answers a request without a token as it should: 401. */
 async function waitForServer() {
@@ -261,6 +282,55 @@ function expectPublic(answer: Answer, cdn: string, tags: string, what: string) {
 async function check(name: string, run: () => Promise<void>) {
   await run();
   console.log(`[smoke] ✓ ${name}`);
+}
+
+/**
+ * The contract test: the browser's own /api/cloud code (src/lib, the hooks and components that
+ * call it), in vitest's jsdom, against this server. Its calls spend the same day's budget, so
+ * what they cost joins this script's sums. 'budget-spent' runs the file that needs the day's
+ * writes spent.
+ */
+async function runContract(phase: 'contract' | 'budget-spent') {
+  const folder = mkdtempSync(join(tmpdir(), 'shaneweb-contract-'));
+  const costFile = join(folder, 'cost.jsonl');
+  try {
+    const child = spawn(
+      'npx',
+      ['vitest', 'run', '--config', 'vitest.contract.config.ts'],
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          CONTRACT_ORIGIN: ORIGIN,
+          CONTRACT_PHASE: phase,
+          CONTRACT_COST_FILE: costFile,
+          GCLOUD_PROJECT: PROJECT,
+          FIRESTORE_EMULATOR_HOST: firestoreHost,
+          FIREBASE_AUTH_EMULATOR_HOST: authHost,
+        },
+        // Its own group, which this script's signal and exit handlers stop with the server.
+        detached: true,
+        stdio: 'inherit',
+      },
+    );
+    contract = child;
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', (exitCode, signal) => resolve(signal ? -1 : exitCode));
+    }).finally(() => {
+      contract = null;
+    });
+    assert.equal(code, 0, `the contract test (${phase}) passes`);
+    const lines = existsSync(costFile) ? readFileSync(costFile, 'utf8').split('\n') : [];
+    for (const line of lines.filter((text) => text.trim())) {
+      const cost = JSON.parse(line) as typeof spent;
+      spent.requests += cost.requests;
+      spent.reads += cost.reads;
+      spent.writes += cost.writes;
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -584,10 +654,11 @@ async function run(db: Firestore) {
 
     answer = await call('GET', REACTIONS);
     expectStatus(answer, 200, 'reactions');
+    // The question's tag alone: a post elsewhere in the paper changes nothing here.
     expectPublic(
       answer,
       'max-age=60, stale-while-revalidate=300',
-      `cloud-question-${QUESTION},cloud-paper-law-114`,
+      `cloud-question-${QUESTION}`,
       'reactions',
     );
     assert.deepEqual(ids(answer.body.reactions[postId].replies), [replyId]);
@@ -693,6 +764,12 @@ async function run(db: Firestore) {
     assert.deepEqual(seen, [], 'every spelling answered as expected');
   });
 
+  // After the checks above, which count announcements and posts of their own.
+  await check(
+    "the browser's own request code agrees with every route (contract test)",
+    () => runContract('contract'),
+  );
+
   const flow = { ...spent };
   console.log(
     `[smoke]   the checks so far: ${flow.requests} requests, ${flow.reads} reads, ${flow.writes} writes counted`,
@@ -705,7 +782,7 @@ async function run(db: Firestore) {
       const resets = [nextUsageReset(new Date()).getTime()];
       let refused: Answer | null = null;
       // Uploads of 25 attempts each, one write apiece, until the day's writes are granted out.
-      for (let round = 0; round < 40 && !refused; round += 1) {
+      for (let round = 0; round < 150 && !refused; round += 1) {
         const answer = await call('POST', '/sync/attempts/push', {
           token: a.token,
           body: {
@@ -718,6 +795,25 @@ async function run(db: Firestore) {
         else expectStatus(answer, 200, `budget round ${round}`);
       }
       assert.ok(refused, `${WRITE_LIMIT} writes ran out`);
+      // Requests without an account lease a pool of their own, a fifth of each limit
+      // (anonymousLimits), which may still hold writes it leased: 公告回條 spend it too.
+      let receiptRefused: Answer | null = null;
+      for (let round = 0; round < 400 && !receiptRefused; round += 1) {
+        const answer = await call('POST', '/announcements/receipt', {
+          body: {
+            messageId: 'smoke-live',
+            status: 'live',
+            receiptId: `live_${randomUUID()}`,
+            read: false,
+          },
+        });
+        if (answer.status === 503) receiptRefused = answer;
+        else expectStatus(answer, 200, `receipt round ${round}`);
+      }
+      assert.ok(receiptRefused, 'the anonymous share of the writes ran out');
+      expectError(receiptRefused, 503, 'resource-exhausted', 'receipts spent');
+      // Its own reason, so a refused public request never pauses the signed-in ones.
+      assert.equal(receiptRefused.body.error.reason, 'anonymous-budget');
       for (const answer of [
         refused,
         // Any later write waits as well, until the same time.
@@ -755,8 +851,8 @@ async function run(db: Firestore) {
       console.log(
         `[smoke]   refused with Retry-After ${refused.headers.get('retry-after')} s (${new Date(refused.body.error.retryAt).toISOString()})`,
       );
-      // No lease of either kind fits any more (each records a write), but this instance still
-      // holds leased reads: what only reads keeps working until they run out.
+      // The writes are spent for operations, but the last 1% stays for leases to record their
+      // own cost (leaseReserve): what only reads keeps working, with or without leased reads.
       const marker = await call('GET', '/sync/marker', { token: a.token });
       expectStatus(marker, 200, 'a read after the writes ran out');
       // The hard cap itself: use ≤ granted ≤ limit. Each lease also recorded its own cost
@@ -777,6 +873,11 @@ async function run(db: Firestore) {
         'the reads used stay within the reads granted',
       );
     },
+  );
+
+  await check(
+    'the browser waits out the spent budget, and reads go on (contract test)',
+    () => runContract('budget-spent'),
   );
 }
 

@@ -9,5 +9,19 @@
       ]
     }
   ],
-  "fieldOverrides": []
+  "fieldOverrides": [
+    { "collectionGroup": "attempts", "fieldPath": "answers", "indexes": [] },
+    { "collectionGroup": "attempts", "fieldPath": "questionIds", "indexes": [] },
+    { "collectionGroup": "attempts", "fieldPath": "id", "indexes": [] },
+    { "collectionGroup": "attempts", "fieldPath": "startedAt", "indexes": [] },
+    { "collectionGroup": "attempts", "fieldPath": "submittedAt", "indexes": [] },
+    { "collectionGroup": "notes", "fieldPath": "content", "indexes": [] },
+    { "collectionGroup": "progress", "fieldPath": "payload", "indexes": [] },
+    { "collectionGroup": "settings", "fieldPath": "questionIds", "indexes": [] },
+    { "collectionGroup": "settings", "fieldPath": "customPalettes", "indexes": [] },
+    { "collectionGroup": "deletions", "fieldPath": "attemptIds", "indexes": [] },
+    { "collectionGroup": "discussionPosts", "fieldPath": "content", "indexes": [] },
+    { "collectionGroup": "discussionPosts", "fieldPath": "images", "indexes": [] },
+    { "collectionGroup": "replies", "fieldPath": "content", "indexes": [] }
+  ]
 }

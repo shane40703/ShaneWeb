@@ -269,6 +269,7 @@ describe('CloudSyncCard signed in', () => {
   });
 
   it('says 同步暫停 and when syncing goes on while the day\'s cloud budget is spent', async () => {
+    vi.useFakeTimers({ now: new Date(2026, 10, 28, 10, 0), toFake: ['Date'] });
     setCloud({ status: 'paused', pausedUntil: new Date(2026, 10, 28, 16, 5).getTime() });
     const { card } = await openCard('林建築，同步暫停');
 
@@ -276,8 +277,22 @@ describe('CloudSyncCard signed in', () => {
     expect(card).toHaveTextContent(
       '今天的雲端同步額度已用完，紀錄都保存在這台裝置，16:05 後會自動繼續同步。',
     );
-    // Nothing failed: nothing is read out as an alert.
+    // Nothing failed: nothing is read out as an alert, but the pause is announced.
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('同步暫停');
+    vi.useRealTimers();
+  });
+
+  it('says 明天 when the budget comes back on the next day here', async () => {
+    // 20:00 in Taiwan: Pacific midnight is 16:00 tomorrow.
+    vi.useFakeTimers({ now: new Date(2026, 10, 28, 20, 0), toFake: ['Date'] });
+    setCloud({ status: 'paused', pausedUntil: new Date(2026, 10, 29, 16, 0).getTime() });
+    const { card } = await openCard('林建築，同步暫停');
+
+    expect(card).toHaveTextContent(
+      '今天的雲端同步額度已用完，紀錄都保存在這台裝置，明天 16:00 後會自動繼續同步。',
+    );
+    vi.useRealTimers();
   });
 
   it('still explains a pause whose end it was not told', async () => {

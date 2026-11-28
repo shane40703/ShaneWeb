@@ -325,10 +325,33 @@ export function discussionPaperOfPrefix(prefix: string): DiscussionPaper | null 
   return match ? discussionPaper(match[1], match[2]) : null;
 }
 
+/**
+ * HH:mm on this device's clock, with 明天 when that is the next day here: Pacific midnight is
+ * 16:00 (15:00 in summer) in Taiwan. Rounded up: at 15:59:30 the budget is still spent at 15:59.
+ */
+function resumeClock(until: number, now: number) {
+  const at = new Date(Math.ceil(until / 60_000) * 60_000);
+  const day = at.toDateString() === new Date(now).toDateString() ? '' : '明天 ';
+  return `${day}${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+}
+
 /** Why 送出共享投稿, 回覆, 按讚, 檢舉 and 分享到討論版 wait, and until when (local time). */
-export function discussionPausedMessage(pausedUntil: number) {
-  // Rounded up: at 15:59:30 the budget is still spent at 15:59.
-  const at = new Date(Math.ceil(pausedUntil / 60_000) * 60_000);
-  const time = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
-  return `今天的雲端額度已用完，${time} 後可以再發文。`;
+export function discussionPausedMessage(pausedUntil: number, now = Date.now()) {
+  return `今天的雲端額度已用完，${resumeClock(pausedUntil, now)} 後可以再發文。`;
+}
+
+/**
+ * A public read refused for the address's daily allowance (ip-daily-limit): people behind one
+ * address (a school, a carrier) share it, so it says so rather than blaming the connection.
+ */
+export function addressLimitMessage(resetAt: number, now = Date.now()) {
+  return `這個網路今天讀取共享投稿的次數已達上限，${resumeClock(resetAt, now)} 後可以再試。`;
+}
+
+/**
+ * An account's daily count used up, as the server says it (「今天的發文次數已達上限。」), and when
+ * the counts start again here. They reset with the budget, so before 16:00 that is today.
+ */
+export function dailyLimitMessage(message: string, resetAt: number, now = Date.now()) {
+  return `${message.replace(/。$/, '')}，${resumeClock(resetAt, now)} 後可以再試。`;
 }

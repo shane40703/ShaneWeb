@@ -318,7 +318,7 @@ describe('ExamsPage discussion reads', () => {
     );
 
     expect(
-      await screen.findByText('其他使用者約 1 分鐘內就會看到這則內容。'),
+      await screen.findByText('其他使用者約 1–2 分鐘內就會看到這則內容。'),
     ).toBeInTheDocument();
     expect(screen.getByText('我的共享詳解')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '編輯' })).toBeInTheDocument();
@@ -348,7 +348,7 @@ describe('ExamsPage discussion reads', () => {
       }),
     );
 
-    const paused = /^今天的雲端額度已用完，\d{2}:\d{2} 後可以再發文。$/;
+    const paused = /^今天的雲端額度已用完，(?:明天 )?\d{2}:\d{2} 後可以再發文。$/;
     // Said by the list for its buttons, by the compose form, and by the like's toast.
     expect(screen.getAllByText(paused)).toHaveLength(3);
     expect(screen.getByRole('button', { name: '送出共享投稿' })).toBeDisabled();

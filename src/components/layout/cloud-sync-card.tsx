@@ -42,17 +42,25 @@ function SyncedContents({ label }: { label: string }) {
   );
 }
 
-/** HH:mm on this device's clock. */
-function clockTime(ms: number) {
+/**
+ * HH:mm on this device's clock, with 明天 when that is tomorrow here: the budget resets at
+ * Pacific midnight, which in Taiwan is 16:00 (15:00 in summer) of the next day after then.
+ */
+function clockTime(ms: number, now = Date.now()) {
   const time = new Date(ms);
-  return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+  const tomorrow = time.toDateString() !== new Date(now).toDateString();
+  return `${tomorrow ? '明天 ' : ''}${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
 }
 
 /** While the day's cloud budget is spent: nothing is lost, and syncing resumes by itself. */
-function pausedLine(until: number | null) {
-  return until === null
-    ? '今天的雲端同步額度已用完，紀錄都保存在這台裝置，稍後會自動繼續同步。'
-    : `今天的雲端同步額度已用完，紀錄都保存在這台裝置，${clockTime(until)} 後會自動繼續同步。`;
+function PausedLine({ until }: { until: number | null }) {
+  return (
+    <>
+      <Phrase>今天的雲端同步額度已用完，</Phrase>
+      <Phrase>紀錄都保存在這台裝置，</Phrase>
+      <Phrase>{until === null ? '稍後會自動繼續同步。' : `${clockTime(until)} 後會自動繼續同步。`}</Phrase>
+    </>
+  );
 }
 
 function RecordLine() {
@@ -155,7 +163,7 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
                   <div
                     className={styles.status}
                     data-failed={failed || undefined}
-                    role={failed ? 'alert' : undefined}
+                    role={failed ? 'alert' : paused ? 'status' : undefined}
                   >
                     {syncing ? (
                       <IconLoader2 size={16} stroke={2} aria-hidden="true" />
@@ -175,11 +183,13 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
                         <span className={styles.statusError}>{cloud.error}</span>
                       ) : null}
                       {paused ? (
-                        <span className={styles.statusDetail}>{pausedLine(cloud.pausedUntil)}</span>
+                        <span className={styles.statusDetail}>
+                          <PausedLine until={cloud.pausedUntil} />
+                        </span>
                       ) : null}
                     </p>
                   </div>
-                  <p className={styles.note}>作答進度先保存在本機，有變更時約每分鐘同步。換裝置前請按「立即同步」並等待完成。</p>
+                  <p className={styles.note}>作答進度先保存在本機，<Phrase>有變更時約每分鐘同步；</Phrase><Phrase>有很大的進度要傳時，改為約每 5 分鐘一次。</Phrase><Phrase>換裝置或登出前請按「立即同步」並等待完成。</Phrase></p>
                   <div className={styles.actions}>
                     <Button fullWidth disabled={syncing || cloud.progressConflicts.length > 0} onClick={cloud.syncProgressNow}>
                       立即同步作答進度

@@ -21,6 +21,7 @@ import {
 } from '../src/server/cloud/admin.server';
 import { CloudError } from '../src/server/cloud/errors.server';
 import type { CloudDeps } from '../src/server/cloud/handler.server';
+import { documentBytes, sizeUnits } from '../src/server/cloud/metered.server';
 import { AccountMeter, IpRateLimiter } from '../src/server/cloud/limits.server';
 import { createCloudRouter } from '../src/server/cloud/router.server';
 import { syncRoutes } from '../src/server/cloud/sync.server';
@@ -298,10 +299,14 @@ test('progress: an empty account, then every record in document order across pag
     return pages;
   };
 
+  // Five a page, about what an answer carries of the largest records.
   let pages = await read({});
-  assert.equal(pages.length, 1);
   assert.deepEqual(
-    pages[0].body.records.map(({ id }: { id: string }) => id),
+    pages.map((page) => page.body.records.length),
+    [5, 2],
+  );
+  assert.deepEqual(
+    pages.flatMap((page) => page.body.records.map(({ id }: { id: string }) => id)),
     ids,
   );
   assert.deepEqual(pages[0].body.records[0], {
@@ -309,7 +314,7 @@ test('progress: an empty account, then every record in document order across pag
     data: record({ updatedAt: 0, payload: draft(0) }),
     syncedAt: syncedAt.toMillis(),
   });
-  assert.equal(pages[0].headers['x-cloud-cost'], 'reads=7;writes=0');
+  assert.equal(pages[0].headers['x-cloud-cost'], 'reads=5;writes=0');
 
   // Full pages of three name where to go on; nothing is lost or repeated.
   pages = await read({ progressPageSize: 3 });
@@ -406,6 +411,35 @@ test('progress: a POST is a compare-and-set on (updatedAt, then writer) that onl
   assert.equal(sent.body.written, true);
   assert.equal((await stored(progressPath('paper-law-114')))?.updatedAt, 2_000);
   assert.equal((await stored(progressPath('paper-law-114', 'user-2')))?.updatedAt, 1);
+});
+
+test('progress: rewriting a large record costs one write for what it adds, not its whole size', async () => {
+  // About 80 KB: twenty units the first time it is stored.
+  const big = (selected: number) =>
+    JSON.stringify(
+      Object.fromEntries(
+        Array.from({ length: 80 }, (_, index) => [
+          `law-114-${String(index + 1).padStart(2, '0')}`,
+          { selected, elapsedSeconds: 20, startedAt: 'x'.repeat(1_000) },
+        ]),
+      ),
+    );
+  const units = sizeUnits(
+    documentBytes(progressPath('paper-law-113'), {
+      ...record({ payload: big(1) }),
+      syncedAt: Timestamp.now(),
+    }),
+  );
+  assert.ok(units >= 20, `${units} units`);
+  let sent = await upload({ payload: big(1) }, 'paper-law-113');
+  assert.equal(sent.body.written, true);
+  // The record and the marker.
+  assert.equal(sent.headers['x-cloud-cost'], `reads=1;writes=${units + 1}`);
+  // The same size again, as every upload of a draft in progress: one write and the marker.
+  sent = await upload({ payload: big(2), updatedAt: 2_000 }, 'paper-law-113');
+  assert.equal(sent.body.written, true);
+  assert.equal(sent.headers['x-cloud-cost'], `reads=${units};writes=2`);
+  assert.equal((await stored(progressPath('paper-law-113')))?.payload, big(2));
 });
 
 test('progress: a stored document this version cannot read is refused, never overwritten', async () => {

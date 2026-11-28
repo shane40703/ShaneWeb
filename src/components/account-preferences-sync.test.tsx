@@ -485,7 +485,7 @@ describe('AccountPreferencesSync', () => {
     expect(keepalive()).toBe(false);
   });
 
-  it('waits for a spent daily budget to reset, and stops for good where the cloud is not set up', async () => {
+  it('waits for a spent daily budget, asking again within half an hour, and stops for good where the cloud is not set up', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T05:00:00Z') });
     const resetAt = Date.parse('2026-11-28T08:00:00Z');
     const first = await mount();
@@ -499,10 +499,13 @@ describe('AccountPreferencesSync', () => {
     await advance(30_000);
     await setVisibility('hidden');
     await setVisibility('visible');
-    await advance(resetAt - Date.now() - 1);
+    // Half an hour after the refusal (and its spread of up to a minute), hours before the
+    // reset: the owner may have lifted the pause or raised the limit meanwhile.
+    await advance(HOUR / 2 - 30_000 - 1);
     expect(reads()).toBe(1);
-    await advance(1);
+    await advance(HOUR / 60 + 1);
     expect(reads()).toBe(2);
+    expect(Date.now()).toBeLessThan(resetAt);
     first.unmount();
 
     const view = await mount();

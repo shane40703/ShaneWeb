@@ -12,6 +12,7 @@ import { after, before, beforeEach, test } from 'node:test';
 import { deleteApp, getApps } from 'firebase-admin/app';
 import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { fakeRequest, fakeResponse } from '../src/test/cloud-route';
+import { deleteDocuments, findOversizedDocuments } from './find-oversized-documents';
 import {
   forgetCloudAdmin,
   getCloudAdmin,
@@ -596,6 +597,75 @@ test('an upload stores exactly the record, refuses what the log lists, and moves
   assert.ok(((await marker()).attempts ?? 0) > (before.attempts ?? 0));
 });
 
+test('the same record sent again replaces each field it sends whole, so it never grows', async () => {
+  const keys = (round: number) =>
+    Object.fromEntries(
+      Array.from({ length: 200 }, (_, index) => [
+        `r${round}-q${index}`.padEnd(80, 'x'),
+        0,
+      ]),
+    );
+  await db.doc('users/u1/attempts/again').set({ ...attempt('again'), year: 113 });
+  for (let round = 0; round < 3; round += 1) {
+    const withoutYear: Record<string, unknown> = attempt('again', {
+      answers: keys(round),
+    });
+    delete withoutYear.year;
+    const sent = await call('POST', '/sync/attempts/push', {
+      body: { attempts: [withoutYear] },
+    });
+    assert.deepEqual(sent.body.results, [{ id: 'again', status: 'written' }]);
+  }
+  const again = await stored('users/u1/attempts/again');
+  // Only the last answers: a merge would have kept all 600 keys.
+  assert.deepEqual(Object.keys(again?.answers ?? {}).sort(), Object.keys(keys(2)).sort());
+  // A field the upload left out stays, as the old tabs' merge kept it.
+  assert.equal(again?.year, 113);
+  assert.ok(again?.syncedAt instanceof Timestamp);
+});
+
+test('the check before Blaze lists the documents past their read bound, and deletes them only when asked', async () => {
+  // What the old rules let a tab write directly: fields of any size.
+  await db
+    .doc('users/u1/attempts/huge')
+    .set({ ...attempt('huge'), subject: 'x'.repeat(80_000) });
+  await db.doc('users/u1/attempts/fine').set(attempt('fine'));
+  const post = db.doc('discussionPosts/huge');
+  await post.set({
+    questionId: 'law-114-01',
+    content: '',
+    images: ['x'.repeat(30_000)],
+    deleted: false,
+  });
+  await post.collection('replies').doc('r1').set({ content: '回覆' });
+  await db.doc('discussionPosts/fine/replies/long').set({ content: '😀'.repeat(2_000) });
+  // Each one is reported as the scan meets it, so a scan stopped part-way still shows it.
+  const found: string[] = [];
+  let read = 0;
+  const { scanned, oversized } = await findOversizedDocuments(db, {
+    found: ({ path }) => found.push(path),
+    read: (count) => {
+      read = count;
+    },
+  });
+  assert.equal(scanned, 5);
+  assert.equal(read, 5);
+  assert.deepEqual(found.sort(), ['discussionPosts/huge', 'users/u1/attempts/huge']);
+  assert.deepEqual(oversized.map(({ path }) => path).sort(), [
+    'discussionPosts/huge',
+    'users/u1/attempts/huge',
+  ]);
+  assert.ok(oversized.every(({ bytes, maxBytes }) => bytes > maxBytes));
+  // Listing deletes nothing.
+  assert.ok((await post.get()).exists);
+  await deleteDocuments(db, oversized);
+  assert.equal((await db.doc('users/u1/attempts/huge').get()).exists, false);
+  assert.equal((await post.get()).exists, false);
+  assert.equal((await post.collection('replies').get()).size, 0);
+  assert.ok((await db.doc('users/u1/attempts/fine').get()).exists);
+  assert.ok((await db.doc('discussionPosts/fine/replies/long').get()).exists);
+});
+
 test('an upload refuses each record the rules refused, on its own, and writes the others', async () => {
   const sent = await call('POST', '/sync/attempts/push', {
     body: {
@@ -741,6 +811,27 @@ test('難題標記 changes apply to the latest list in one transaction, and a li
   const tooMany = await call('POST', '/sync/difficult', { body: { changes: many } });
   assert.equal(tooMany.statusCode, 400);
   assert.equal(tooMany.body.error.reason, 'too-many-difficult');
+  // Fewer than 5000, but ids long enough to take the list past its size: refused as well,
+  // and the stored list stays as it was.
+  const long = (prefix: string, index: number) => `${prefix}-${index}-`.padEnd(80, 'x');
+  await db.doc('users/u1/settings/difficult').set({
+    questionIds: Array.from({ length: 1_900 }, (_, index) => long('old', index)),
+    updatedAt: 'x',
+    syncedAt: FieldValue.serverTimestamp(),
+  });
+  const tooBig = await call('POST', '/sync/difficult', {
+    body: {
+      changes: Object.fromEntries(
+        Array.from({ length: 500 }, (_, index) => [long('new', index), true]),
+      ),
+    },
+  });
+  assert.equal(tooBig.statusCode, 400);
+  assert.equal(tooBig.body.error.reason, 'too-many-difficult');
+  assert.equal(
+    ((await stored('users/u1/settings/difficult'))?.questionIds as string[]).length,
+    1_900,
+  );
   await db.doc('users/u1/settings/difficult').set({ questionIds: 'invalid' });
   const malformed = await call('POST', '/sync/difficult', {
     body: { changes: { 'law-114-03': true } },

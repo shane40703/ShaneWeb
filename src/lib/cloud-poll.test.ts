@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createVisiblePoller,
   defaultPollBackoff,
+  PAUSE_RECHECK_MS,
   type VisiblePollerOptions,
 } from './cloud-poll';
 
@@ -209,7 +210,7 @@ describe('visible-only poller', () => {
     instance.stop();
   });
 
-  it('holds every trigger but now() until a spent budget resets', async () => {
+  it('holds every trigger but now() for a spent budget, asking again within half an hour', async () => {
     const retryAt = Date.now() + 3 * 60 * MINUTE;
     vi.mocked(Math.random).mockReturnValue(0);
     const run = vi
@@ -229,8 +230,12 @@ describe('visible-only poller', () => {
     setVisibility('visible');
     await settle();
     expect(run).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(retryAt - Date.now());
+    // Hours before the reset: the owner may have lifted the pause or raised the limit.
+    await vi.advanceTimersByTimeAsync(PAUSE_RECHECK_MS - MINUTE - 1);
+    expect(run).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(run).toHaveBeenCalledTimes(2);
+    expect(Date.now()).toBeLessThan(retryAt);
     instance.stop();
 
     // now() is a person asking: it goes through.
@@ -286,7 +291,7 @@ describe('default poll backoff', () => {
     expect(defaultPollBackoff({ code: 'deadline-exceeded' }, 1, now)).toBe(MINUTE);
   });
 
-  it('waits until retryAt for a spent budget, else 5 minutes doubling', () => {
+  it('waits until retryAt for a spent budget, half an hour at most, else 5 minutes doubling', () => {
     vi.mocked(Math.random).mockReturnValue(0);
     expect(
       defaultPollBackoff(
@@ -294,7 +299,14 @@ describe('default poll backoff', () => {
         1,
         now,
       ),
-    ).toBe(4 * 3_600_000);
+    ).toBe(PAUSE_RECHECK_MS);
+    expect(
+      defaultPollBackoff(
+        { code: 'resource-exhausted', retryAt: now + 20 * MINUTE },
+        1,
+        now,
+      ),
+    ).toBe(20 * MINUTE);
     vi.mocked(Math.random).mockReturnValue(1);
     // Spread by at most a tenth of the wait, never more than a minute.
     expect(
@@ -303,7 +315,7 @@ describe('default poll backoff', () => {
         1,
         now,
       ),
-    ).toBe(4 * 3_600_000 + MINUTE);
+    ).toBe(PAUSE_RECHECK_MS + MINUTE);
     expect(
       defaultPollBackoff({ code: 'resource-exhausted', retryAt: now + 10_000 }, 1, now),
     ).toBe(11_000);

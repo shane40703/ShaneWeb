@@ -1,8 +1,8 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Timestamp } from 'firebase-admin/firestore';
 import { DEFAULT_THEME_PALETTES } from '@/lib/theme';
-import { MAX_PROGRESS_BYTES } from '@/lib/progress-sync';
+import { MAX_PROGRESS_BYTES, normalizeProgress } from '@/lib/progress-sync';
 import { fakeRequest, fakeResponse, type FakeRequestInit } from '@/test/cloud-route';
 import { CloudError } from './errors.server';
 import { createCloudRouter } from './router.server';
@@ -113,6 +113,32 @@ describe('sync settings routes', () => {
 
     const missing = await send({ path: '/sync/interface' });
     expect(missing.sent.body).toEqual({ exists: false, data: null, syncedAt: null });
+  });
+
+  it('reserves Firestore’s limit for a document the old rules let grow, so it never costs more', async () => {
+    // Palette strings of any length passed the old rules.
+    const huge = 'x'.repeat(80_000);
+    const palette = Object.fromEntries(
+      ['background', 'surface', 'text', 'muted', 'accent', 'border'].map((key) => [
+        key,
+        huge,
+      ]),
+    );
+    const { db } = fakeFirestore({
+      'users/user-1/settings/interface': {
+        ...preferences,
+        customPalettes: { light: palette, dark: palette },
+        updatedAt: '2026-11-27T10:00:00.000Z',
+      },
+    });
+    const { deps, ledger } = fakeCloudDeps({ db, now: () => NOW });
+    const reserve = vi.spyOn(ledger, 'reserve');
+    const router = createCloudRouter([syncSettingsRoutes], { deps: () => deps });
+    const { res, sent } = fakeResponse();
+    await router(fakeRequest({ headers: signedIn, path: '/sync/interface' }), res);
+    expect(sent.statusCode).toBe(200);
+    expect(sent.headers['x-cloud-cost']).toBe('reads=235;writes=0');
+    expect(reserve).toHaveBeenCalledWith({ reads: 256, writes: 0 });
   });
 
   it('needs a signed-in account and answers 405 with the methods each path has', async () => {
@@ -250,20 +276,54 @@ describe('progress uploads', () => {
       elapsedSeconds: {},
       currentIndex: 0,
     });
+    // Kept as the browser reads it back, in the parser's own order.
+    const canonical = normalizeProgress('practice', practice)!;
     expect(
       readProgressUpload({ id: 'practice', record: record({ payload: practice }) }).record
         .payload,
-    ).toBe(practice);
+    ).toBe(canonical);
     expect(
-      readProgressUpload({ id: 'paper-env-099', record: record({ payload: null }) })
+      readProgressUpload({ id: 'paper-env-100', record: record({ payload: null }) })
         .record,
     ).toEqual(record({ payload: null }));
+  });
+
+  it('keeps no padding and no fields the app does not read', () => {
+    const session = {
+      version: 1,
+      id: 'daily-1',
+      subject: 'law',
+      rangeStart: 113,
+      rangeEnd: 114,
+      category: 'all',
+      questionIds: ['law-114-01'],
+      optionOrders: {},
+      answers: {},
+      drafts: {},
+      eliminated: {},
+      elapsedSeconds: {},
+      currentIndex: 0,
+    };
+    const canonical = normalizeProgress('practice', JSON.stringify(session))!;
+    for (const payload of [
+      JSON.stringify(session, null, 2) + ' '.repeat(50_000),
+      JSON.stringify({ ...session, padding: 'x'.repeat(50_000) }),
+    ]) {
+      const stored = readProgressUpload({ id: 'practice', record: record({ payload }) })
+        .record.payload;
+      expect(stored).toBe(canonical);
+    }
+    expect(canonical.length).toBeLessThan(1_000);
   });
 
   it('refuses ids and record shapes the rules refused', () => {
     for (const id of [
       'paper-law-1145',
       'paper-math-114',
+      // Three digits, but not a paper of the catalog (100–115).
+      'paper-env-099',
+      'paper-law-116',
+      'paper-law-000',
       'practice/../x',
       '..',
       'Practice',

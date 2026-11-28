@@ -29,10 +29,25 @@ const FIRESTORE_CODES = new Set([
   'unauthenticated',
 ]);
 
-/** Over a budget until it resets: the cloud waits, the device keeps everything. */
-const PAUSE_REASONS = new Set(['daily-budget', 'account-daily-limit', 'firestore-quota']);
+/**
+ * Over a budget until it resets: the cloud waits, the device keeps everything. anonymous-budget
+ * is the share of requests without an account (public reads, 公告回條) alone: signed-in calls
+ * still go through, so it never pauses them (see shared-discussions).
+ */
+const PAUSE_REASONS = new Set([
+  'daily-budget',
+  'anonymous-budget',
+  'account-daily-limit',
+  'firestore-quota',
+]);
 
 const DEFAULT_TIMEOUT_MS = 20_000;
+/**
+ * A write may run until the function's limit (30 s: a lease of up to 10 s, then up to three
+ * tries of its transaction). Giving up sooner would send a newer change while the older one
+ * can still commit after it and win; past 40 s the function has certainly stopped.
+ */
+const WRITE_TIMEOUT_MS = 40_000;
 
 /**
  * Plain segments only. A dot segment (also spelled %2e), an empty segment, a query or a
@@ -79,13 +94,24 @@ export class CloudApiError extends Error {
   }
 }
 
+/**
+ * A refusal for a spent daily budget, judged by its reason alone, whatever the error's shape:
+ * its retryAt is then the budget's reset, not a throttle's next minute.
+ */
+export function isBudgetReason(error: unknown) {
+  const reason =
+    error && typeof error === 'object'
+      ? (error as { reason?: unknown }).reason
+      : undefined;
+  return typeof reason === 'string' && PAUSE_REASONS.has(reason);
+}
+
 /** True while a daily budget (the site's, the account's or Firestore's own) is spent. */
 export function isCloudPaused(error: unknown): error is CloudApiError {
   return (
     error instanceof CloudApiError &&
     error.code === 'resource-exhausted' &&
-    error.reason !== undefined &&
-    PAUSE_REASONS.has(error.reason)
+    isBudgetReason(error)
   );
 }
 
@@ -206,7 +232,7 @@ async function request(
     body,
     auth = false,
     keepalive,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
+    timeoutMs = method === 'GET' ? DEFAULT_TIMEOUT_MS : WRITE_TIMEOUT_MS,
   } = options;
   if (signal?.aborted)
     throw new CloudApiError({ code: 'cancelled', message: 'Cancelled' });

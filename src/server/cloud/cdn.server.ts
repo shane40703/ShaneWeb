@@ -29,8 +29,9 @@ function checkTags(tags: readonly string[]) {
 }
 
 /**
- * Lets Vercel's CDN keep one copy for everyone while browsers always come back to it, so a
- * purge reaches every reader within the next request.
+ * Lets Vercel's CDN keep one copy for everyone while browsers always come back to it. A purge
+ * (invalidateTags) marks the copies stale: the next request may still get the old copy while
+ * the CDN fetches a new one, so a change reaches readers within about two of their polls.
  */
 export function setPublicCache(
   response: HeaderTarget,
@@ -113,15 +114,82 @@ export function rejectCacheBypass(
   }
 }
 
+/** All public answers one instance keeps, as JSON; the oldest go first past it. */
+const PUBLIC_ANSWERS_BYTES = 16 * 1024 * 1024;
+/** An answer bigger than this is not kept (answers stay under 3.5 MB anyway). */
+const PUBLIC_ANSWER_BYTES = 4 * 1024 * 1024;
+
+export interface KeptAnswer {
+  /** The answer as sent, JSON. */
+  body: string;
+  tags: readonly string[];
+  /** When the CDN's copy of it expires too (epoch ms). */
+  expiresAt: number;
+}
+
+/**
+ * Public answers this instance computed, by address, for as long as their route keeps them (its
+ * CDN max-age, or less: CloudRouteCache.copySeconds). Each distinct CDN entry would otherwise be
+ * a Firestore read of its own: every region keeps its own copies, and the CDN keys on request
+ * headers (Accept, Accept-Encoding) and does not cache a request that carries Authorization.
+ * With this, a public address costs one read set per instance per copy life, however its
+ * requests reach the function.
+ */
+export class PublicAnswerCache {
+  private readonly answers = new Map<string, KeptAnswer & { bytes: number }>();
+  private bytes = 0;
+
+  constructor(private readonly maxBytes = PUBLIC_ANSWERS_BYTES) {}
+
+  get(address: string, now: number): KeptAnswer | null {
+    const kept = this.answers.get(address);
+    if (!kept) return null;
+    if (kept.expiresAt > now) return kept;
+    this.drop(address);
+    return null;
+  }
+
+  set(address: string, answer: KeptAnswer) {
+    this.drop(address);
+    const bytes = Buffer.byteLength(answer.body);
+    if (bytes > PUBLIC_ANSWER_BYTES || bytes > this.maxBytes) return;
+    this.answers.set(address, { ...answer, tags: [...answer.tags], bytes });
+    this.bytes += bytes;
+    while (this.bytes > this.maxBytes) this.drop(this.answers.keys().next().value!);
+  }
+
+  /** Drops every answer carrying one of `tags`: what a write on this instance changed. */
+  forget(tags: readonly string[]) {
+    for (const [address, kept] of this.answers) {
+      if (kept.tags.some((tag) => tags.includes(tag))) this.drop(address);
+    }
+  }
+
+  get size() {
+    return this.answers.size;
+  }
+
+  private drop(address: string) {
+    const kept = this.answers.get(address);
+    if (!kept) return;
+    this.answers.delete(address);
+    this.bytes -= kept.bytes;
+  }
+}
+
+/** The instance's own copies, shared by every request it serves. */
+export const publicAnswers = new PublicAnswerCache();
+
 let warnedInvalidation = false;
 
 /**
- * Purges cached responses carrying any of `tags`. Off Vercel (dev, tests) the call does
- * nothing; a failure is logged once and never fails the write that asked for it, since the
- * copies expire after their max-age anyway.
+ * Purges cached responses carrying any of `tags`, this instance's copies first. Off Vercel
+ * (dev, tests) the CDN call does nothing; a failure is logged once and never fails the write
+ * that asked for it, since the copies expire after their max-age anyway.
  */
 export async function invalidateTags(tags: readonly string[]) {
   if (!tags.length) return;
+  publicAnswers.forget(tags);
   try {
     checkTags(tags);
     const { invalidateByTag } = await import('@vercel/functions');

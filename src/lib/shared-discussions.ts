@@ -10,6 +10,8 @@ import { useOptionalCloudSync } from '@/components/cloud-sync-provider';
 import { CloudApiError, cloudFetch, isCloudPaused } from '@/lib/cloud-api';
 import { createVisiblePoller, defaultPollBackoff } from '@/lib/cloud-poll';
 import {
+  addressLimitMessage,
+  dailyLimitMessage,
   deduplicateAuthorExplanations,
   discussionPaperOf,
   discussionPaperOfPrefix,
@@ -54,6 +56,23 @@ export interface DiscussionPublishResult {
 }
 
 const READ_FAILURE = '無法讀取共享投稿，請檢查網路連線後重試。';
+/** Nothing the network or a retry can fix: a deployment without the server's key. */
+const READ_UNAVAILABLE = '共享投稿暫時無法使用。';
+const READ_PAUSED = '今天的雲端額度已用完，暫時無法讀取共享投稿。';
+const READ_TOO_OFTEN = '讀取共享投稿太頻繁，請稍候再試。';
+
+/** What a failed read of the posts says, by why it failed. */
+function readFailureOf(error: unknown) {
+  if (error instanceof CloudApiError) {
+    if (error.reason === 'not-configured') return READ_UNAVAILABLE;
+    // Many people behind one address (a school, a carrier) share its daily allowance.
+    if (error.reason === 'ip-daily-limit' && typeof error.retryAt === 'number') {
+      return addressLimitMessage(error.retryAt);
+    }
+    if (error.reason === 'rate-limited') return READ_TOO_OFTEN;
+  }
+  return isCloudPaused(error) ? READ_PAUSED : READ_FAILURE;
+}
 
 /** 討論區 open and the page visible: posts and reactions read again this often. */
 const PAPER_POLL_MS = 60_000;
@@ -62,10 +81,15 @@ const REACTIONS_POLL_MS = 60_000;
 const VISIBLE_MIN_GAP_MS = 30_000;
 /** A view that opens within this long of a paper's read takes that read as current. */
 const PAPER_FRESH_MS = 60_000;
-/** The CDN's copy is at most a minute old, plus a purge that may lag: a few minutes covers it. */
-const OVERLAY_TTL_MS = 5 * 60_000;
+/**
+ * How long this tab shows its own writes over what it reads. A read may still be older than a
+ * write for a while after one that showed it: the CDN keeps a copy 60 s and may serve it 300 s
+ * past that while it fetches anew, and another server instance may hand it a copy from before
+ * the write for 15 s (its copySeconds). Eight minutes covers all of it and the next poll.
+ */
+const OVERLAY_TTL_MS = 8 * 60_000;
 const OVERLAY_STORAGE_KEY = 'shaneweb:discussion-overlay';
-/** A spent budget without a reset time (Firestore's own quota) is tried again after this. */
+/** A spent budget without a reset time, or Firestore's own quota, is tried again after this. */
 const DEFAULT_PAUSE_MS = 5 * 60_000;
 const MY_REPORTS_BATCH = 50;
 
@@ -102,6 +126,9 @@ function setPausedUntil(next: number | null) {
   pauseTimer = null;
   if (next !== null) {
     // Writes may be tried again once the budget resets, whether or not anything read since.
+    // Nothing here can ask sooner without a write, so the buttons stay off until then: a
+    // reload, or an edit or deletion that goes through, ends it early (the owner may lift a
+    // pause or raise the limit before the reset).
     pauseTimer = setTimeout(
       () => setPausedUntil(null),
       Math.min(2 ** 31 - 1, Math.max(0, next - Date.now())),
@@ -110,15 +137,23 @@ function setPausedUntil(next: number | null) {
   pauseListeners.forEach((listener) => listener());
 }
 
-/** Any discussion call that finds a budget spent pauses every discussion write on the page. */
+/**
+ * Any discussion call that finds the day's budget spent pauses every discussion write on the
+ * page. A spent share of requests without an account (anonymous-budget) stops the public reads
+ * alone: posting and the other signed-in calls run on the rest of the budget. Firestore's own
+ * quota (firestore-quota) names the next reset too, which is when Spark's free quota comes back,
+ * but on Blaze it is a passing throttle: it pauses DEFAULT_PAUSE_MS at most. A pause is never
+ * shortened this way: only a write that goes through lifts one early.
+ */
 function noteFailure(error: unknown) {
-  if (!isCloudPaused(error)) return;
+  if (!isCloudPaused(error) || error.reason === 'anonymous-budget') return;
   const now = Date.now();
-  setPausedUntil(
+  const longest = error.reason === 'firestore-quota' ? now + DEFAULT_PAUSE_MS : Infinity;
+  const until =
     typeof error.retryAt === 'number' && error.retryAt > now
-      ? error.retryAt
-      : now + DEFAULT_PAUSE_MS,
-  );
+      ? Math.min(error.retryAt, longest)
+      : now + DEFAULT_PAUSE_MS;
+  setPausedUntil(Math.max(until, pausedUntil ?? 0));
 }
 
 /**
@@ -142,7 +177,7 @@ function usePausedUntil(enabled: boolean) {
   return useSyncExternalStore(subscribePause, enabled ? currentPause : nothing, nothing);
 }
 
-// ---- The overlay: this tab's own writes until the CDN's copy shows them ----
+// ---- The overlay: this tab's own writes, shown over every read for OVERLAY_TTL_MS ----
 
 interface OverlayPost {
   questionId: string;
@@ -280,8 +315,11 @@ function scheduleOverlayPrune() {
     () => {
       overlayTimer = null;
       updateOverlay((value) => value);
+      // A timer and Date.now() round differently, and a clock being corrected can fall behind:
+      // run a little before its time, it pruned nothing and armed no timer, so wait again.
+      if (overlayTimer === null) scheduleOverlayPrune();
     },
-    Math.max(0, due),
+    Math.min(2 ** 31 - 1, Math.max(0, due)),
   );
 }
 
@@ -361,9 +399,6 @@ function useOverlay(enabled: boolean) {
   );
 }
 
-const sameText = (left: unknown, right: unknown) =>
-  JSON.stringify(left) === JSON.stringify(right);
-
 // ---- Papers: one read of a paper serves every view of its questions ----
 
 /** A paper's posts as the API last answered. */
@@ -383,10 +418,16 @@ interface PaperEntry {
   fetchedAt: number;
   askedAt: number;
   request: Promise<PaperRead> | null;
+  /** What the last read's failure says; empty once a read arrives. */
+  failure: string;
   listeners: Set<() => void>;
 }
 
 const papers = new Map<string, PaperEntry>();
+
+/** The words for the last failed read of the paper. */
+const failureOf = (prefix: string | null) =>
+  (prefix !== null && papers.get(prefix)?.failure) || READ_FAILURE;
 
 function paperEntry(prefix: string) {
   let entry = papers.get(prefix);
@@ -396,6 +437,7 @@ function paperEntry(prefix: string) {
       fetchedAt: -Infinity,
       askedAt: -Infinity,
       request: null,
+      failure: '',
       listeners: new Set(),
     };
     papers.set(prefix, entry);
@@ -437,27 +479,6 @@ function readPaper(answer: unknown, previous: PaperRead | null): PaperRead {
   return { questionIds: ids, byQuestion, key };
 }
 
-/** This tab's own changes to the paper's posts that its read now shows are no longer needed. */
-function reconcilePosts(prefix: string, read: PaperRead) {
-  updateOverlay((current) => {
-    let posts: Record<string, OverlayPost> | null = null;
-    for (const [id, entry] of Object.entries(current.posts)) {
-      if (!entry.questionId.startsWith(prefix)) continue;
-      const fetched = read.byQuestion
-        .get(entry.questionId)
-        ?.find((post) => post.id === id);
-      const shown =
-        entry.post === null
-          ? fetched === undefined
-          : fetched !== undefined && sameText(discussionPostDto(fetched), entry.post);
-      if (!shown) continue;
-      posts ??= { ...current.posts };
-      delete posts[id];
-    }
-    return posts ? { ...current, posts } : current;
-  });
-}
-
 /** Reads the paper; a read already on its way is shared. Fails as cloudFetch does. */
 function fetchPaper(prefix: string): Promise<PaperRead> {
   const entry = paperEntry(prefix);
@@ -475,11 +496,12 @@ function fetchPaper(prefix: string): Promise<PaperRead> {
         const read = readPaper(answer, entry.read);
         entry.read = read;
         entry.fetchedAt = Date.now();
-        reconcilePosts(prefix, read);
+        entry.failure = '';
         return read;
       },
       (error: unknown) => {
         noteFailure(error);
+        entry.failure = readFailureOf(error);
         throw error;
       },
     )
@@ -696,7 +718,7 @@ export function usePaperDiscussions(
     ready: !reading || settled || copy !== null,
     settled,
     failed,
-    error: failed && copy === null ? READ_FAILURE : '',
+    error: failed && copy === null ? failureOf(readPrefix) : '',
   };
 }
 
@@ -741,31 +763,6 @@ function readReactions(questionId: string, answer: unknown): ReactionsRead {
     };
   }
   return { questionId, byPost, key: JSON.stringify(byPost) };
-}
-
-/** This tab's replies and likes that the reactions now show are no longer needed. */
-function reconcileReactions(read: ReactionsRead) {
-  updateOverlay((current) => {
-    let replies: Record<string, OverlayReply> | null = null;
-    for (const [id, entry] of Object.entries(current.replies)) {
-      const fetched = read.byPost[entry.postId];
-      if (!fetched) continue;
-      const present = fetched.replies.some((reply) => reply.id === id);
-      if (present !== (entry.reply !== null)) continue;
-      replies ??= { ...current.replies };
-      delete replies[id];
-    }
-    let likes: Record<string, OverlayLike> | null = null;
-    for (const [key, entry] of Object.entries(current.likes)) {
-      const fetched = read.byPost[entry.postId];
-      if (!fetched || fetched.likedBy.includes(entry.uid) !== entry.liked) continue;
-      likes ??= { ...current.likes };
-      delete likes[key];
-    }
-    return replies || likes
-      ? { ...current, replies: replies ?? current.replies, likes: likes ?? current.likes }
-      : current;
-  });
 }
 
 function reactionsOf(
@@ -814,6 +811,13 @@ function writeFailure(error: unknown): Error {
       discussionPausedMessage(pausedUntil ?? Date.now() + DEFAULT_PAUSE_MS),
     );
   }
+  if (
+    error.reason === 'daily-content-limit' &&
+    typeof error.retryAt === 'number' &&
+    CHINESE.test(error.message)
+  ) {
+    return new Error(dailyLimitMessage(error.message, error.retryAt));
+  }
   if (CHINESE.test(error.message)) return new Error(error.message);
   if (error.reason === 'rate-limited') return new Error('操作太頻繁，請稍候再試。');
   switch (error.code) {
@@ -842,10 +846,18 @@ function writeFailure(error: unknown): Error {
   }
 }
 
-/** A signed-in write: success lifts a pause, failure explains itself in Chinese. */
+/** The server says the post is gone: deleted, or not there at all. */
+const POST_GONE = new Set(['post-deleted', 'no-post']);
+
+/**
+ * A signed-in write: success lifts a pause, failure explains itself in Chinese. `gone` runs when
+ * the server says the post is gone, so it leaves this tab at once: the overlay would otherwise
+ * keep showing this tab's own copy of it for minutes.
+ */
 async function write<T extends object>(
   path: string,
   options: { method: string; body?: unknown },
+  gone?: () => void,
 ): Promise<Partial<T>> {
   try {
     const answer = await cloudFetch<T | undefined>(path, { ...options, auth: true });
@@ -853,6 +865,14 @@ async function write<T extends object>(
     return answer ?? {};
   } catch (error) {
     noteFailure(error);
+    if (
+      gone &&
+      error instanceof CloudApiError &&
+      error.reason !== undefined &&
+      POST_GONE.has(error.reason)
+    ) {
+      gone();
+    }
     throw writeFailure(error);
   }
 }
@@ -1093,7 +1113,6 @@ export function useSharedDiscussions(
       const read = readReactions(questionId, answer);
       // Only a read that arrived counts: after a failure, opening 討論區 reads at once.
       reactionsAsked.current = { key: postIdsKey, at };
-      reconcileReactions(read);
       if (active) {
         setReactionsRead((current) =>
           current?.questionId === read.questionId && current.key === read.key
@@ -1175,6 +1194,14 @@ export function useSharedDiscussions(
     return user;
   }, [user]);
 
+  /** A post the server says is gone leaves this tab at once, this tab's own copy included. */
+  const goneFrom = useCallback(
+    (postId: string) => () => {
+      if (questionId) rememberDeletedPost(postId, questionId);
+    },
+    [questionId],
+  );
+
   const addPost = useCallback(
     async (type: DiscussionPostType, content: string) => {
       const formatted = normalizeDiscussionContent(content);
@@ -1229,11 +1256,12 @@ export function useSharedDiscussions(
       const answer = await write<{ reply: unknown }>(
         `/discussions/posts/${postId}/replies`,
         { method: 'POST', body: { content: formatted } },
+        goneFrom(postId),
       );
       const reply = parseDiscussionReplyDto(answer.reply);
       if (reply) rememberReply(postId, reply.id, reply);
     },
-    [dispatch, enabled, requireUser],
+    [dispatch, enabled, goneFrom, requireUser],
   );
 
   const toggleLike = useCallback(
@@ -1250,9 +1278,8 @@ export function useSharedDiscussions(
       try {
         const answer = await write<{ liked: unknown }>(
           `/discussions/posts/${postId}/like`,
-          {
-            method: liked ? 'DELETE' : 'PUT',
-          },
+          { method: liked ? 'DELETE' : 'PUT' },
+          goneFrom(postId),
         );
         rememberLike(
           postId,
@@ -1264,7 +1291,7 @@ export function useSharedDiscussions(
         throw error;
       }
     },
-    [dispatch, enabled, overlay, requireUser],
+    [dispatch, enabled, goneFrom, overlay, requireUser],
   );
 
   const reportPost = useCallback(
@@ -1275,10 +1302,14 @@ export function useSharedDiscussions(
       }
       requireUser();
       if (!getFirebaseServices()) return;
-      await write(`/discussions/posts/${postId}/report`, { method: 'PUT' });
+      await write(
+        `/discussions/posts/${postId}/report`,
+        { method: 'PUT' },
+        goneFrom(postId),
+      );
       setReportedPostIds((current) => [...new Set([...current, postId])]);
     },
-    [dispatch, enabled, requireUser],
+    [dispatch, enabled, goneFrom, requireUser],
   );
 
   const editPost = useCallback(
@@ -1293,10 +1324,11 @@ export function useSharedDiscussions(
       if (!getFirebaseServices()) return;
       const post = posts.find((candidate) => candidate.id === postId);
       if (!post) throw new Error('找不到要編輯的投稿，請重新整理後再試。');
-      const answer = await write<{ post: unknown }>(`/discussions/posts/${postId}`, {
-        method: 'PATCH',
-        body: { content: formatted },
-      });
+      const answer = await write<{ post: unknown }>(
+        `/discussions/posts/${postId}`,
+        { method: 'PATCH', body: { content: formatted } },
+        () => rememberDeletedPost(postId, post.questionId),
+      );
       rememberPost(answer.post);
     },
     [dispatch, enabled, posts, requireUser],
@@ -1344,11 +1376,16 @@ export function useSharedDiscussions(
     enabled && !unavailable && questionId !== null && (fromPaper || ownPrefix !== null);
   // A failed read goes unsaid only beside an earlier read's posts of this question.
   const error = paper
-    ? paper.error || (paper.failed && questionPosts.length === 0 ? READ_FAILURE : '')
+    ? paper.error ||
+      (paper.failed && questionPosts.length === 0
+        ? failureOf(
+            questionId === null ? null : (discussionPaperOf(questionId)?.prefix ?? null),
+          )
+        : '')
     : reading &&
         failedQuestionId === questionId &&
         (copy === null || questionPosts.length === 0)
-      ? READ_FAILURE
+      ? failureOf(ownPrefix)
       : '';
 
   return {

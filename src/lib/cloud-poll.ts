@@ -12,6 +12,12 @@ const MINUTE = 60_000;
 export const POLL_BACKOFF = { base: MINUTE, quota: 5 * MINUTE, max: 30 * MINUTE };
 
 /**
+ * A spent budget names when it resets, up to a day away, but the owner can lift a pause or
+ * raise the limit before then: whatever waits for it asks again at least this often.
+ */
+export const PAUSE_RECHECK_MS = 30 * MINUTE;
+
+/**
  * The wait after `failures` failures in a row (this one included): null for permanent
  * problems (rules, sign-in, setup), which wait for going online or the tab coming back.
  */
@@ -21,8 +27,9 @@ export function defaultPollBackoff(error: unknown, failures: number, now = Date.
   const retryAt = (error as { retryAt?: unknown }).retryAt;
   if (typeof retryAt !== 'number' || !Number.isFinite(retryAt) || retryAt <= now)
     return delay;
-  // Until the budget resets, plus a little spread so tabs do not all return at the same second.
-  const wait = retryAt - now;
+  // Until the budget resets or half an hour, plus a little spread so tabs do not all return
+  // at the same second.
+  const wait = Math.min(retryAt - now, PAUSE_RECHECK_MS);
   return wait + Math.round(Math.random() * Math.min(MINUTE, wait / 10));
 }
 

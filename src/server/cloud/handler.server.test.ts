@@ -2,6 +2,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { fakeRequest, fakeResponse } from '@/test/cloud-route';
+import { PublicAnswerCache } from './cdn.server';
+import { nextUsageReset } from './day.server';
 import { CloudError } from './errors.server';
 import {
   checkCloudRoute,
@@ -10,7 +12,9 @@ import {
   type AnyCloudRoute,
   type CloudContext,
 } from './handler.server';
+import { AccountMeter } from './limits.server';
 import { fakeCloudDeps, fakeFirestore } from './testing';
+import { UsageLedger, type LeaseResult, type Usage } from './usage-ledger.server';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -171,6 +175,27 @@ describe('cloud route wrapper', () => {
     expect(sent.headers['retry-after']).toBe(String(20 * 3600));
   });
 
+  it('answers a lease Firestore refused for its own quota as that quota, with the reset', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { deps, lease } = fakeCloudDeps();
+    // Spark's free reads spent for the day: the usage ledger cannot read either.
+    lease.mockRejectedValueOnce(Object.assign(new Error('quota'), { code: 8 }));
+    const sent = await call(readOne, { headers: bearer('user-1') }, deps);
+    expect(sent.statusCode).toBe(503);
+    expect(sent.body).toMatchObject({
+      error: {
+        code: 'resource-exhausted',
+        reason: 'firestore-quota',
+        retryAt: new Date('2026-11-29T08:00:00Z').getTime(),
+      },
+    });
+    expect(sent.headers['retry-after']).toBe(String(20 * 3600));
+    expect(error).toHaveBeenCalledWith(
+      '[cloud] usage ledger lease failed',
+      expect.objectContaining({ code: 8 }),
+    );
+  });
+
   it('maps Firestore failures and hides unexpected ones behind a logged 500', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -184,9 +209,12 @@ describe('cloud route wrapper', () => {
     });
     const quota = await call(failing(Object.assign(new Error('quota'), { code: 8 })));
     expect(quota.statusCode).toBe(503);
+    // Firestore's own quota resets at Pacific midnight, as the usage day does.
+    const reset = nextUsageReset(new Date('2026-11-28T12:00:00Z')).getTime();
     expect(quota.body).toMatchObject({
-      error: { code: 'resource-exhausted', reason: 'firestore-quota' },
+      error: { code: 'resource-exhausted', reason: 'firestore-quota', retryAt: reset },
     });
+    expect(Number(quota.headers['retry-after'])).toBeGreaterThan(0);
     expect(
       (await call(failing(Object.assign(new Error('x'), { code: 10 })))).statusCode,
     ).toBe(409);
@@ -352,6 +380,178 @@ describe('cached public routes', () => {
     expect(() => checkCloudRoute({ ...cached, auth: 'optional' } as never)).toThrow(
       'auth',
     );
+  });
+});
+
+describe('requests without an account', () => {
+  const readPublic: AnyCloudRoute = {
+    methods: ['GET'],
+    auth: 'none',
+    rate: 'anonymous',
+    async handle(ctx) {
+      await ctx.fs.getDoc(ctx.db.collection('pushMessages').doc('m1'));
+      return { ok: true };
+    },
+  };
+
+  function anonymousDeps(addressLimit: Usage = { reads: 2, writes: 0 }) {
+    const base = fakeCloudDeps();
+    const anonymousLease = vi.fn(
+      async (_day: string, want: Usage): Promise<LeaseResult> => ({
+        granted: want,
+        limits: { reads: 100, writes: 10 },
+        paused: false,
+      }),
+    );
+    const anonymous = new UsageLedger(
+      { lease: anonymousLease },
+      { defaults: { reads: 100, writes: 10 }, scope: 'anonymous' },
+    );
+    const addresses = new AccountMeter(addressLimit, {
+      now: () => new Date('2026-11-28T12:00:00Z'),
+      reason: 'ip-daily-limit',
+    });
+    const deps = { ...base.deps, anonymousLedger: () => anonymous, addresses };
+    return { ...base, deps, anonymousLease, addresses };
+  }
+
+  it("spend the anonymous pool and their address's allowance, never an account's", async () => {
+    const { deps, lease, anonymousLease, addresses, accounts } = anonymousDeps();
+    const sent = await call(readPublic, { ip: '2001:db8:1:2::7' }, deps);
+    expect(sent.statusCode).toBe(200);
+    expect(anonymousLease).toHaveBeenCalledTimes(1);
+    expect(lease).not.toHaveBeenCalled();
+    expect(addresses.usageOf('ip 2001:db8:1:2::/64')).toEqual({ reads: 1, writes: 0 });
+
+    // A signed-in request still leases from all of the budget and charges the account.
+    expect((await call(readOne, { headers: bearer('user-1') }, deps)).statusCode).toBe(
+      200,
+    );
+    expect(lease).toHaveBeenCalledTimes(1);
+    expect(accounts.usageOf('user-1')).toEqual({ reads: 1, writes: 0 });
+  });
+
+  it("stop at their address's daily allowance", async () => {
+    const { deps } = anonymousDeps({ reads: 1, writes: 0 });
+    expect((await call(readPublic, {}, deps)).statusCode).toBe(200);
+    const refused = await call(readPublic, {}, deps);
+    expect(refused.statusCode).toBe(429);
+    expect(refused.body).toMatchObject({
+      error: { code: 'resource-exhausted', reason: 'ip-daily-limit' },
+    });
+    // Another address has its own.
+    expect((await call(readPublic, { ip: '198.51.100.9' }, deps)).statusCode).toBe(200);
+  });
+});
+
+describe("this instance's copies of public answers", () => {
+  function keptDeps(start = '2026-11-28T12:00:00Z') {
+    let now = new Date(start).getTime();
+    const base = fakeCloudDeps({ now: () => new Date(now) });
+    const publicAnswers = new PublicAnswerCache();
+    return {
+      ...base,
+      deps: { ...base.deps, publicAnswers },
+      publicAnswers,
+      advance: (ms: number) => {
+        now += ms;
+      },
+    };
+  }
+
+  const paper = (
+    handle: () => unknown,
+    copySeconds: number | null = 15,
+  ): AnyCloudRoute => ({
+    methods: ['GET'],
+    auth: 'none',
+    rate: 'anonymous',
+    cache: {
+      cdnMaxAge: 60,
+      staleWhileRevalidate: 300,
+      ...(copySeconds === null ? {} : { copySeconds }),
+      tags: () => ['cloud-paper-law-114'],
+    },
+    async handle(ctx) {
+      await ctx.fs.getDoc(ctx.db.collection('discussionPosts').doc('p1'));
+      return handle();
+    },
+  });
+
+  async function get(route: AnyCloudRoute, deps: ReturnType<typeof keptDeps>['deps']) {
+    const { res, sent } = fakeResponse();
+    await runCloudRoute(route, fakeRequest({ path: '/discussions/paper/law/114' }), res, {
+      deps,
+      path: ['discussions', 'paper', 'law', '114'],
+    });
+    return sent;
+  }
+
+  it('answer again from the copy for 15 s at most, with no Firestore read', async () => {
+    const { deps, advance, publicAnswers } = keptDeps();
+    let version = 0;
+    const handle = vi.fn(() => ({ version: (version += 1) }));
+    const route = paper(handle);
+    const first = await get(route, deps);
+    expect(first.body).toEqual({ version: 1 });
+    expect(first.headers['x-cloud-cost']).toBe('reads=1;writes=0');
+    expect(first.headers['vercel-cdn-cache-control']).toBe(
+      'max-age=60, stale-while-revalidate=300',
+    );
+
+    advance(5_000);
+    const again = await get(route, deps);
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(again.statusCode).toBe(200);
+    expect(again.body).toEqual({ version: 1 });
+    expect(again.headers['x-cloud-cost']).toBe('reads=0;writes=0');
+    expect(again.headers['content-type']).toBe('application/json; charset=utf-8');
+    // The CDN may keep it only as long as the copy lives: a purge another instance made can
+    // be undone by this copy for 15 s at most.
+    expect(again.headers['vercel-cdn-cache-control']).toBe(
+      'max-age=10, stale-while-revalidate=300',
+    );
+    expect(again.headers['vercel-cache-tag']).toBe('cloud-paper-law-114');
+
+    advance(10_000);
+    expect((await get(route, deps)).body).toEqual({ version: 2 });
+    expect(handle).toHaveBeenCalledTimes(2);
+
+    // A write on this instance drops the copies it changed.
+    publicAnswers.forget(['cloud-paper-law-114']);
+    expect((await get(route, deps)).body).toEqual({ version: 3 });
+  });
+
+  it('keep an answer no purge changes for its whole CDN life', async () => {
+    const { deps, advance } = keptDeps();
+    let version = 0;
+    const route = paper(() => ({ version: (version += 1) }), null);
+    await get(route, deps);
+    advance(50_000);
+    const again = await get(route, deps);
+    expect(again.body).toEqual({ version: 1 });
+    expect(again.headers['vercel-cdn-cache-control']).toBe(
+      'max-age=10, stale-while-revalidate=300',
+    );
+    advance(10_000);
+    expect((await get(route, deps)).body).toEqual({ version: 2 });
+  });
+
+  it('keep no error, and nothing for an address the router did not match', async () => {
+    const { deps, publicAnswers } = keptDeps();
+    const failing = paper(() => {
+      throw new CloudError('not-found', 'No such paper');
+    });
+    expect((await get(failing, deps)).statusCode).toBe(404);
+    expect(publicAnswers.size).toBe(0);
+    const { res } = fakeResponse();
+    await runCloudRoute(
+      paper(() => ({ ok: true })),
+      fakeRequest(),
+      res,
+      { deps },
+    );
+    expect(publicAnswers.size).toBe(0);
   });
 });
 

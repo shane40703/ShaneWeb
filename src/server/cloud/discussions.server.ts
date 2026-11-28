@@ -5,6 +5,7 @@ import {
   type DocumentData,
   type DocumentSnapshot,
   type Firestore,
+  type Query,
   type QueryDocumentSnapshot,
 } from 'firebase-admin/firestore';
 import {
@@ -27,11 +28,16 @@ import {
   type DiscussionReplyDto,
 } from '@/lib/discussion-posts';
 import type { DiscussionPostType } from '@/lib/types';
-import { invalidateTags } from './cdn.server';
+import { invalidateTags, publicAnswers } from './cdn.server';
 import { nextUsageReset, usageDay } from './day.server';
 import { CloudError } from './errors.server';
 import type { CloudContext } from './handler.server';
-import { millisOf, type MeteredTransaction } from './metered.server';
+import {
+  MAX_DOCUMENT_BYTES,
+  millisOf,
+  sizeUnits,
+  type MeteredTransaction,
+} from './metered.server';
 import type { CloudRouteTable } from './router.server';
 
 /**
@@ -43,27 +49,61 @@ import type { CloudRouteTable } from './router.server';
 
 const POSTS = 'discussionPosts';
 
-/** A paper rarely holds more than a few hundred posts; past 10 pages the rest is left out. */
-export const PAPER_PAGE_SIZE = 500;
-export const PAPER_MAX_PAGES = 10;
+/*
+ * The public reads go a page at a time, so each call reserves one page (POST_DOC_BYTES a post,
+ * REPLY_DOC_BYTES a reply): most answers fit in the first. What an instance's anonymous pool
+ * leased for them and did not spend stays small, and Vercel recycling the instance loses it.
+ */
+
+/** A paper rarely holds more than a few hundred posts; past 50 pages the rest is left out. */
+export const PAPER_PAGE_SIZE = 100;
+export const PAPER_MAX_PAGES = 50;
 const QUESTION_POSTS_LIMIT = 200;
+const QUESTION_POSTS_PAGE = 50;
 const REPLIES_LIMIT = 200;
+const REPLIES_PAGE = 50;
 const LIKES_LIMIT = 1000;
+const LIKES_PAGE = 100;
 /** Posts whose replies and likes are read at once: bounds what one answer reserves. */
-const REACTION_READS_AT_ONCE = 4;
+const REACTION_READS_AT_ONCE = 2;
 /** The account's own posts on one question that 分享到討論版 looks through. */
 const SHARE_LOOKUP_LIMIT = 50;
 const MY_REPORTS_LIMIT = 50;
 /** A post's text is at most 5000 characters: 3 bytes each as UTF-8, with room to spare. */
 const CONTENT_BODY_BYTES = 64 * 1024;
 const SMALL_BODY_BYTES = 8 * 1024;
-const CACHE = { cdnMaxAge: 60, staleWhileRevalidate: 300 } as const;
+/**
+ * Posts, edits and deletes purge these answers; an instance keeps its own copy 15 s only, so a
+ * copy from before a write that another instance hands the CDN after the purge undoes the
+ * write for 15 s at most (see CloudRouteCache.copySeconds).
+ */
+const CACHE = { cdnMaxAge: 60, staleWhileRevalidate: 300, copySeconds: 15 } as const;
 /**
  * Vercel refuses a function answer over 4.5 MB, and then every reader of the paper or the
  * question would fail. An answer stops short of it: past this much JSON its oldest posts or
  * replies are left out, with a warning in the log.
  */
 export const ANSWER_BUDGET_BYTES = 3_500_000;
+
+/**
+ * The most a post or reply the app ever wrote can be, which reads reserve and writes stay within
+ * (see SIZE_UNIT_BYTES): 5000 and 2000 characters at up to 4 bytes each (the old rules counted
+ * characters), the old app's four Storage image links, the other fields and the name. Only one a
+ * tab wrote directly, past what the app would write, is bigger (scripts/find-oversized-documents.ts).
+ */
+export const POST_DOC_BYTES = 24 * 1024;
+export const REPLY_DOC_BYTES = 12 * 1024;
+const POST = { maxDocBytes: POST_DOC_BYTES };
+const POST_UNITS = sizeUnits(POST_DOC_BYTES);
+const REPLY_UNITS = sizeUnits(REPLY_DOC_BYTES);
+/**
+ * One post read on its own reserves Firestore's limit: the old rules took up to four images of
+ * any size, so a post written before the deny-all rules may be far past POST_DOC_BYTES. Lists of
+ * posts keep the server's bound (their reservations would be too big otherwise); a bigger one
+ * there is recorded on the day at once (see the usage ledger).
+ */
+const ONE_POST = { maxDocBytes: MAX_DOCUMENT_BYTES };
+const ONE_POST_UNITS = sizeUnits(MAX_DOCUMENT_BYTES);
 
 /** Firestore auto-ids, the only ids the site ever gave posts and replies. */
 const DOCUMENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -84,6 +124,11 @@ type ContentLimitKind = 'posts' | 'replies' | 'reports' | 'likes' | 'edits';
 
 interface ContentLimitRule {
   perDay: number;
+  /**
+   * Said once today's are used up, with reason daily-content-limit and retryAt the reset. It
+   * names no time: the counts start again at Pacific midnight, 16:00 (15:00 in summer) the same
+   * day in Taiwan, so the browser adds when on its own clock.
+   */
   tooMany: string;
   /** The shortest wait between two of them, and where the last one's time is kept. */
   gap?: { ms: number; field: 'lastPostAt' | 'lastReplyAt'; message: string };
@@ -93,17 +138,17 @@ interface ContentLimitRule {
 export const CONTENT_LIMITS: Readonly<Record<ContentLimitKind, ContentLimitRule>> = {
   posts: {
     perDay: 30,
-    tooMany: '今天的發文次數已達上限，明天再來分享。',
+    tooMany: '今天的發文次數已達上限。',
     gap: { ms: 60_000, field: 'lastPostAt', message: '發文太頻繁，請稍候一分鐘再試。' },
   },
   replies: {
     perDay: 100,
-    tooMany: '今天的回覆次數已達上限，明天再來。',
+    tooMany: '今天的回覆次數已達上限。',
     gap: { ms: 10_000, field: 'lastReplyAt', message: '回覆太頻繁，請稍候幾秒再試。' },
   },
-  reports: { perDay: 20, tooMany: '今天的檢舉次數已達上限，明天再試。' },
-  likes: { perDay: 300, tooMany: '今天的按讚次數已達上限，明天再試。' },
-  edits: { perDay: 100, tooMany: '今天的編輯與刪除次數已達上限，明天再試。' },
+  reports: { perDay: 20, tooMany: '今天的檢舉次數已達上限。' },
+  likes: { perDay: 300, tooMany: '今天的按讚次數已達上限。' },
+  edits: { perDay: 100, tooMany: '今天的編輯與刪除次數已達上限。' },
 };
 
 const LIMIT_COUNTS: readonly ContentLimitKind[] = [
@@ -114,11 +159,12 @@ const LIMIT_COUNTS: readonly ContentLimitKind[] = [
   'edits',
 ];
 
-function contentLimited(message: string, retryAt: number) {
-  return new CloudError('resource-exhausted', message, {
-    reason: 'content-limit',
-    retryAt,
-  });
+function contentLimited(
+  message: string,
+  retryAt: number,
+  reason: 'content-limit' | 'daily-content-limit' = 'content-limit',
+) {
+  return new CloudError('resource-exhausted', message, { reason, retryAt });
 }
 
 /**
@@ -149,7 +195,11 @@ export function chargeContentLimit(
     }
   }
   if (count(kind) >= rule.perDay) {
-    throw contentLimited(rule.tooMany, nextUsageReset(now).getTime());
+    throw contentLimited(
+      rule.tooMany,
+      nextUsageReset(now).getTime(),
+      'daily-content-limit',
+    );
   }
   const next: DocumentData = { day };
   for (const name of LIMIT_COUNTS) next[name] = count(name) + (name === kind ? 1 : 0);
@@ -227,7 +277,11 @@ export function postTags(questionId: unknown) {
     : [];
 }
 
-/** Replies and likes appear only in the question's reactions, not in its paper's list. */
+/**
+ * Replies and likes appear only in the question's reactions, not in its paper's list. They
+ * purge no CDN copy: each purge would cost every region a read of the whole question, and the
+ * writer's page shows its own change anyway. Others see it once the copy expires.
+ */
 export function reactionTags(questionId: unknown) {
   return typeof questionId === 'string' && discussionPaperOf(questionId)
     ? [questionTag(questionId)]
@@ -266,6 +320,7 @@ export async function readPaperDocuments(
     const last = docs.at(-1);
     const snapshot = await fs.query(last ? range.startAfter(last) : range, {
       limit: pageSize,
+      ...POST,
     });
     docs.push(...snapshot.docs);
     if (snapshot.size < pageSize) return { docs, complete: true };
@@ -341,7 +396,9 @@ export interface PostReactions {
 
 /**
  * The question's reactions as answered, within `budgetBytes`: past it the oldest replies of
- * the question go first. Likes are an id each, and all stay, since their count shows.
+ * the question go first. Likes are an id each and stay, since their count shows, unless they
+ * alone are past the budget: then the likes of the posts read last go, so the answer always
+ * fits (an answer Vercel refuses would be read again by every request).
  */
 export function reactionsAnswer(
   questionId: string,
@@ -355,6 +412,20 @@ export function reactionsAnswer(
   for (const [postId, { replies, likedBy }] of read) {
     reactions[postId] = { replies: [], likedBy };
     for (const reply of replies) postOf.set(reply, postId);
+  }
+  let size = jsonBytes({ questionId, reactions });
+  let likesLeftOut = 0;
+  for (const [postId] of [...read].reverse()) {
+    if (size <= budgetBytes) break;
+    const { likedBy } = reactions[postId];
+    size -= jsonBytes(likedBy) - jsonBytes([]);
+    likesLeftOut += likedBy.length;
+    reactions[postId] = { replies: [], likedBy: [] };
+  }
+  if (likesLeftOut) {
+    console.warn(
+      `[cloud] reactions of ${questionId} left out ${likesLeftOut} likes to stay under ${budgetBytes} bytes`,
+    );
   }
   const room = budgetBytes - jsonBytes({ questionId, reactions });
   const kept = leadingWithin(sortNewestFirst([...postOf.keys()]), room);
@@ -387,30 +458,57 @@ async function mapAtMost<T, R>(
   return results;
 }
 
+/**
+ * The first `limit` documents of `query` in its order, read `page` at a time: each call
+ * reserves one page, and an answer shorter than a page is one call.
+ */
+async function readInPages(
+  fs: CloudContext['fs'],
+  query: Query,
+  { limit, page, maxDocBytes }: { limit: number; page: number; maxDocBytes?: number },
+) {
+  const docs: QueryDocumentSnapshot[] = [];
+  while (docs.length < limit) {
+    const size = Math.min(page, limit - docs.length);
+    const last = docs.at(-1);
+    const snapshot = await fs.query(last ? query.startAfter(last) : query, {
+      limit: size,
+      maxDocBytes,
+    });
+    docs.push(...snapshot.docs);
+    if (snapshot.size < size) break;
+  }
+  return docs;
+}
+
 /** Replies and likes of every post of the question that readers can see. */
 async function readReactions(ctx: CloudContext, questionId: string) {
-  const posts = await ctx.fs.query(
+  const posts = await readInPages(
+    ctx.fs,
     postsOf(ctx.db).where('questionId', '==', questionId),
-    {
-      limit: QUESTION_POSTS_LIMIT,
-    },
+    { limit: QUESTION_POSTS_LIMIT, page: QUESTION_POSTS_PAGE, ...POST },
   );
   // Deleted or malformed posts never show, so their reactions are not worth a read.
-  const shown = posts.docs.filter(
+  const shown = posts.filter(
     (doc) => parseCloudDiscussionPost(doc.id, doc.data(), doc.createTime) !== null,
   );
   const read = await mapAtMost(shown, REACTION_READS_AT_ONCE, async (doc) => {
     const [replies, likes] = await Promise.all([
       // The newest 200 when there are more.
-      ctx.fs.query(doc.ref.collection('replies').orderBy('createdAt', 'desc'), {
+      readInPages(ctx.fs, doc.ref.collection('replies').orderBy('createdAt', 'desc'), {
         limit: REPLIES_LIMIT,
+        page: REPLIES_PAGE,
+        maxDocBytes: REPLY_DOC_BYTES,
       }),
       // Only the ids are needed; select() sends no fields (each like is still one read).
-      ctx.fs.query(doc.ref.collection('likes').select(), { limit: LIKES_LIMIT }),
+      readInPages(ctx.fs, doc.ref.collection('likes').select(), {
+        limit: LIKES_LIMIT,
+        page: LIKES_PAGE,
+      }),
     ]);
     const reactions: PostReactions = {
       replies: sortOldestFirst(
-        replies.docs.flatMap((reply) => {
+        replies.flatMap((reply) => {
           const parsed = parseCloudDiscussionReply(
             reply.id,
             reply.data(),
@@ -419,7 +517,7 @@ async function readReactions(ctx: CloudContext, questionId: string) {
           return parsed ? [parsed] : [];
         }),
       ),
-      likedBy: likes.docs.map((like) => like.id),
+      likedBy: likes.map((like) => like.id),
     };
     return [doc.id, reactions] as const;
   });
@@ -526,6 +624,8 @@ export function createDiscussionRoutes({
   const purge = async (tags: readonly string[]) => {
     if (tags.length) await invalidate(tags);
   };
+  // This instance's own copies only, so its next read shows the change (see reactionTags).
+  const refresh = (tags: readonly string[]) => publicAnswers.forget(tags);
 
   async function createPost(ctx: CloudContext<'required'>, req: NextApiRequest) {
     const body = jsonBody(req);
@@ -551,7 +651,7 @@ export function createDiscussionRoutes({
         transaction.set(ref, data);
         transaction.set(limitsRef, counted);
       },
-      { maxReads: 1, maxWrites: 2 },
+      { maxReads: 1, maxWrites: POST_UNITS + 1 },
     );
     await purge(postTags(questionId));
     return { post: postDto(ref.id, data) };
@@ -571,7 +671,7 @@ export function createDiscussionRoutes({
           postsOf(ctx.db)
             .where('questionId', '==', questionId)
             .where('authorId', '==', ctx.uid),
-          { limit: SHARE_LOOKUP_LIMIT },
+          { limit: SHARE_LOOKUP_LIMIT, ...POST },
         );
         const target = newestOwnExplanation(own.docs, ctx.uid);
         const stored = target?.data();
@@ -614,7 +714,7 @@ export function createDiscussionRoutes({
         transaction.set(fresh, data);
         return { post: postDto(fresh.id, data), created: true, wrote: true };
       },
-      { maxReads: SHARE_LOOKUP_LIMIT + 1, maxWrites: 2 },
+      { maxReads: SHARE_LOOKUP_LIMIT * POST_UNITS + 1, maxWrites: POST_UNITS + 1 },
     );
     if (result.wrote) await purge(postTags(questionId));
     return { post: result.post, created: result.created };
@@ -628,7 +728,7 @@ export function createDiscussionRoutes({
     const edited = await inTransaction(
       ctx,
       async (transaction) => {
-        const post = await transaction.get(ref);
+        const post = await transaction.get(ref, ONE_POST);
         const data = requireOwnEditable(post, ctx.uid);
         const limits = await transaction.get(limitsRef);
         const counted = chargeContentLimit(limits.data(), 'edits', ctx.now);
@@ -642,7 +742,7 @@ export function createDiscussionRoutes({
         const stored: DocumentData = { ...data, ...update };
         return { stored, createTime: post.createTime };
       },
-      { maxReads: 2, maxWrites: 2 },
+      { maxReads: ONE_POST_UNITS + 1, maxWrites: POST_UNITS + 1 },
     );
     await purge(postTags(edited.stored.questionId));
     return { post: postDto(postId, edited.stored, edited.createTime) };
@@ -655,7 +755,7 @@ export function createDiscussionRoutes({
     const result = await inTransaction(
       ctx,
       async (transaction) => {
-        const post = await transaction.get(ref);
+        const post = await transaction.get(ref, ONE_POST);
         const data = post.data();
         if (!post.exists || !data) throw notFound();
         if (data.authorId !== ctx.uid) {
@@ -676,7 +776,7 @@ export function createDiscussionRoutes({
         transaction.set(limitsRef, counted);
         return { questionId: data.questionId, wrote: true };
       },
-      { maxReads: 2, maxWrites: 2 },
+      { maxReads: ONE_POST_UNITS + 1, maxWrites: 2 },
     );
     if (result.wrote) await purge(postTags(result.questionId));
     return { ok: true };
@@ -697,16 +797,16 @@ export function createDiscussionRoutes({
     const questionId = await inTransaction(
       ctx,
       async (transaction) => {
-        const parent = requireActive(await transaction.get(ref));
+        const parent = requireActive(await transaction.get(ref, ONE_POST));
         const limits = await transaction.get(limitsRef);
         const counted = chargeContentLimit(limits.data(), 'replies', ctx.now);
         transaction.set(replyRef, data);
         transaction.set(limitsRef, counted);
         return parent.questionId as unknown;
       },
-      { maxReads: 2, maxWrites: 2 },
+      { maxReads: ONE_POST_UNITS + 1, maxWrites: REPLY_UNITS + 1 },
     );
-    await purge(reactionTags(questionId));
+    refresh(reactionTags(questionId));
     return { reply: parseCloudDiscussionReply(replyRef.id, data) };
   }
 
@@ -719,7 +819,7 @@ export function createDiscussionRoutes({
     const result = await inTransaction(
       ctx,
       async (transaction) => {
-        const reply = await transaction.get(replyRef);
+        const reply = await transaction.get(replyRef, { maxDocBytes: REPLY_DOC_BYTES });
         // Already gone: deleting it again is done.
         if (!reply.exists) return { questionId: null as unknown, wrote: false };
         if (reply.data()?.authorId !== ctx.uid) {
@@ -727,7 +827,7 @@ export function createDiscussionRoutes({
             reason: 'not-owner',
           });
         }
-        const post = await transaction.get(ref);
+        const post = await transaction.get(ref, ONE_POST);
         const limits = await transaction.get(limitsRef);
         const counted = chargeContentLimit(limits.data(), 'edits', ctx.now);
         // Hard, as before: replies have no deleted state.
@@ -735,9 +835,9 @@ export function createDiscussionRoutes({
         transaction.set(limitsRef, counted);
         return { questionId: post.data()?.questionId as unknown, wrote: true };
       },
-      { maxReads: 3, maxWrites: 2 },
+      { maxReads: REPLY_UNITS + ONE_POST_UNITS + 1, maxWrites: 2 },
     );
-    if (result.wrote) await purge(reactionTags(result.questionId));
+    if (result.wrote) refresh(reactionTags(result.questionId));
     return { ok: true };
   }
 
@@ -750,7 +850,7 @@ export function createDiscussionRoutes({
     const result = await inTransaction(
       ctx,
       async (transaction) => {
-        const post = await transaction.get(ref);
+        const post = await transaction.get(ref, ONE_POST);
         const existing = await transaction.get(likeRef);
         const questionId = post.data()?.questionId as unknown;
         // Either way it ends as asked, so a stale button state is no failure.
@@ -770,9 +870,9 @@ export function createDiscussionRoutes({
         transaction.set(limitsRef, counted);
         return { questionId, wrote: true };
       },
-      { maxReads: 3, maxWrites: 2 },
+      { maxReads: ONE_POST_UNITS + 2, maxWrites: 2 },
     );
-    if (result.wrote) await purge(reactionTags(result.questionId));
+    if (result.wrote) refresh(reactionTags(result.questionId));
     return { liked: wantLiked };
   }
 
@@ -784,7 +884,7 @@ export function createDiscussionRoutes({
     await inTransaction(
       ctx,
       async (transaction) => {
-        const post = await transaction.get(ref);
+        const post = await transaction.get(ref, ONE_POST);
         // One report per account per post, never withdrawn: a second one is the first.
         if ((await transaction.get(reportRef)).exists) return;
         requireActive(post);
@@ -796,7 +896,7 @@ export function createDiscussionRoutes({
         });
         transaction.set(limitsRef, counted);
       },
-      { maxReads: 3, maxWrites: 2 },
+      { maxReads: ONE_POST_UNITS + 2, maxWrites: 2 },
     );
     // Reports are private: no public answer changed, so nothing to purge.
     return { reported: true };
@@ -855,13 +955,9 @@ export function createDiscussionRoutes({
         rate: 'anonymous',
         cache: {
           ...CACHE,
-          tags: (ctx) => {
-            const paper = discussionPaperOf(ctx.params.questionId)!;
-            return [
-              questionTag(ctx.params.questionId),
-              paperTag(paper.subject, paper.year),
-            ];
-          },
+          // The question's own tag only: a post elsewhere in the paper changes nothing here,
+          // and a post on this question purges this tag too (postTags).
+          tags: (ctx) => [questionTag(ctx.params.questionId)],
         },
         async handle(ctx) {
           const questionId = ctx.params.questionId ?? '';

@@ -19,6 +19,8 @@ describe('cloud errors', () => {
     expect(cloudErrorStatus('resource-exhausted', 'rate-limited')).toBe(429);
     expect(cloudErrorStatus('resource-exhausted', 'account-daily-limit')).toBe(429);
     expect(cloudErrorStatus('resource-exhausted', 'content-limit')).toBe(429);
+    expect(cloudErrorStatus('resource-exhausted', 'daily-content-limit')).toBe(429);
+    expect(cloudErrorStatus('resource-exhausted', 'ip-daily-limit')).toBe(429);
     expect(cloudErrorStatus('resource-exhausted', 'daily-budget')).toBe(503);
     expect(cloudErrorStatus('resource-exhausted', 'firestore-quota')).toBe(503);
     expect(cloudErrorStatus('unavailable')).toBe(503);

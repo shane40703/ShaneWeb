@@ -9,18 +9,42 @@ import type { Usage } from './usage-ledger.server';
  * approximate across instances) and free of Firestore operations. The cap is the usage ledger.
  */
 
+export interface AccountMeterOptions {
+  now?: () => Date;
+  maxAccounts?: number;
+  /** What a refusal says; the per-IP allowance of anonymous requests says ip-daily-limit. */
+  reason?: string;
+  message?: string;
+}
+
+/**
+ * A daily allowance per key: an account's uid, or (for requests without one) the address the
+ * IP limiter counts.
+ */
 export class AccountMeter {
   private readonly limits: Usage;
   private readonly now: () => Date;
   private readonly maxAccounts: number;
+  private readonly reason: string;
+  private readonly message: string;
   private day: string | null = null;
   /** Oldest use first, so the map can drop the longest-idle account when full. */
   private readonly usage = new Map<string, Usage>();
 
-  constructor(limits: Usage, { now = () => new Date(), maxAccounts = 10_000 } = {}) {
+  constructor(
+    limits: Usage,
+    {
+      now = () => new Date(),
+      maxAccounts = 10_000,
+      reason = 'account-daily-limit',
+      message = 'This account used its cloud allowance for today',
+    }: AccountMeterOptions = {},
+  ) {
     this.limits = { ...limits };
     this.now = now;
     this.maxAccounts = maxAccounts;
+    this.reason = reason;
+    this.message = message;
   }
 
   private entry(uid: string, now: Date) {
@@ -49,14 +73,10 @@ export class AccountMeter {
       !(used.reads + cost.reads <= this.limits.reads) ||
       !(used.writes + cost.writes <= this.limits.writes)
     ) {
-      throw new CloudError(
-        'resource-exhausted',
-        'This account used its cloud allowance for today',
-        {
-          reason: 'account-daily-limit',
-          retryAt: nextUsageReset(now).getTime(),
-        },
-      );
+      throw new CloudError('resource-exhausted', this.message, {
+        reason: this.reason,
+        retryAt: nextUsageReset(now).getTime(),
+      });
     }
     used.reads += cost.reads;
     used.writes += cost.writes;
@@ -115,38 +135,95 @@ export function rateLimitKey(ip: string) {
   return `${groups.slice(0, 4).join(':')}::/64`;
 }
 
+/**
+ * The wider network of an address, which the limiter counts by once it holds a window for every
+ * address it can: an IPv6 /48 (one site's allocation), an IPv4 /24. Anything else is itself.
+ */
+export function rateLimitNetwork(ip: string) {
+  const key = rateLimitKey(ip);
+  if (isIPv4(key)) return `${key.split('.').slice(0, 3).join('.')}.0/24`;
+  const v6 = /^([0-9a-f]+:[0-9a-f]+:[0-9a-f]+):[0-9a-f]+::\/64$/.exec(key);
+  return v6 ? `${v6[1]}::/48` : key;
+}
+
+interface RateWindow {
+  start: number;
+  count: number;
+}
+
+/** Live windows of one minute in insertion order, the oldest first. */
+class WindowMap {
+  private readonly windows = new Map<string, RateWindow>();
+
+  constructor(private readonly maxEntries: number) {}
+
+  get size() {
+    return this.windows.size;
+  }
+
+  /**
+   * The window `key` counts in this minute, or null when every entry is a live window of this
+   * minute: windows of earlier minutes make room, a live one is never pushed out.
+   */
+  windowFor(key: string, start: number): RateWindow | null {
+    const known = this.windows.get(key);
+    if (known?.start === start) return known;
+    if (known) this.windows.delete(key);
+    else if (this.windows.size >= this.maxEntries) {
+      // Re-inserted when a new window starts: everything before the first window of this
+      // minute has ended.
+      for (const [oldKey, old] of this.windows) {
+        if (old.start === start) break;
+        this.windows.delete(oldKey);
+      }
+      if (this.windows.size >= this.maxEntries) return null;
+    }
+    const window = { start, count: 0 };
+    this.windows.set(key, window);
+    return window;
+  }
+}
+
 export class IpRateLimiter {
   private readonly perWindow: Record<RateBudget, number>;
   private readonly windowMs: number;
   private readonly now: () => number;
-  private readonly maxEntries: number;
-  /** Re-inserted when a new window starts, so the oldest windows come first. */
-  private readonly windows = new Map<string, { start: number; count: number }>();
+  private readonly windows: WindowMap;
+  /** By network, for addresses that arrive while every entry is a live window (see hit). */
+  private readonly networks: WindowMap;
+  /** The last resort, when every network entry is live too. */
+  private readonly shared = new Map<RateBudget, RateWindow>();
 
   constructor(
     perWindow: Record<RateBudget, number>,
-    { windowMs = 60_000, now = () => Date.now(), maxEntries = 10_000 } = {},
+    {
+      windowMs = 60_000,
+      now = () => Date.now(),
+      maxEntries = 10_000,
+      maxNetworks = 1_000,
+    } = {},
   ) {
     this.perWindow = { ...perWindow };
     this.windowMs = windowMs;
     this.now = now;
-    this.maxEntries = maxEntries;
+    this.windows = new WindowMap(maxEntries);
+    this.networks = new WindowMap(maxNetworks);
   }
 
-  /** Counts one request from `ip` against `budget`, or refuses it until the window ends. */
+  /**
+   * Counts one request from `ip` against `budget`, or refuses it until the window ends. Past
+   * `maxEntries` addresses in one minute, a newcomer counts with its network instead, so a
+   * flood of fresh addresses (a whole IPv6 range) shares the windows of its own networks and
+   * neither resets anyone's count nor fills the minute for everyone else. Past `maxNetworks`
+   * networks too, newcomers share one window.
+   */
   hit(ip: string, budget: RateBudget) {
     const now = this.now();
     const start = now - (now % this.windowMs);
-    const key = `${budget} ${rateLimitKey(ip)}`;
-    let window = this.windows.get(key);
-    if (!window || window.start !== start) {
-      this.windows.delete(key);
-      window = { start, count: 0 };
-      this.windows.set(key, window);
-      while (this.windows.size > this.maxEntries) {
-        this.windows.delete(this.windows.keys().next().value!);
-      }
-    }
+    const window =
+      this.windows.windowFor(`${budget} ${rateLimitKey(ip)}`, start) ??
+      this.networks.windowFor(`${budget} ${rateLimitNetwork(ip)}`, start) ??
+      this.sharedWindow(budget, start);
     // Written so that a budget with no number refuses rather than allows.
     if (!(window.count < this.perWindow[budget])) {
       throw new CloudError('resource-exhausted', 'Too many requests; try again shortly', {
@@ -157,8 +234,17 @@ export class IpRateLimiter {
     window.count += 1;
   }
 
+  /** Addresses with a window of their own. */
   get size() {
     return this.windows.size;
+  }
+
+  private sharedWindow(budget: RateBudget, start: number) {
+    const known = this.shared.get(budget);
+    if (known?.start === start) return known;
+    const fresh = { start, count: 0 };
+    this.shared.set(budget, fresh);
+    return fresh;
   }
 }
 

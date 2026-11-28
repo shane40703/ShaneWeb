@@ -76,6 +76,11 @@ describe('PrivacyPage', () => {
       'Firebase 會保存你 Google 帳號的 Email、名稱和大頭貼',
     );
     expect(document.body).toHaveTextContent('能看出哪些投稿、回覆和按讚來自同一個帳號。');
+    // What the server keeps per account besides the content (users/{uid}/meta/*).
+    expect(document.body).toHaveTextContent(
+      '伺服器會記下每個帳號投稿、回覆、按讚、檢舉、編輯和刪除的次數（保留最近一次使用那天的數字），以及最後一次投稿和回覆的時間',
+    );
+    expect(document.body).toHaveTextContent('伺服器也會記下每一類資料最後變更的時間');
   });
 
   it('says announcements are checked from time to time and receipts go through the site server', () => {

@@ -3,6 +3,7 @@ import { parsePushMessage, type PushStatus } from '@/lib/push-messages';
 import type { PushReceiptResult } from '@/lib/push-transport';
 import { CloudError } from './errors.server';
 import type { CloudContext } from './handler.server';
+import { sizeUnits } from './metered.server';
 import type { CloudRouteTable } from './router.server';
 
 /**
@@ -18,6 +19,11 @@ export const ANNOUNCEMENTS_CACHE_TAG = 'cloud-announcements';
 export const ANNOUNCEMENT_LIST_LIMIT = 20;
 /** Attempts of one receipt transaction, each of a single SDK attempt (see recordReceipt). */
 export const RECEIPT_ATTEMPTS = 3;
+/**
+ * The most an announcement read is reserved at: up to 2000 characters of text (6000 bytes as
+ * UTF-8), the stage, expiry and the legacy counters, with room. A receipt is far smaller.
+ */
+const ANNOUNCEMENT = { maxDocBytes: 12 * 1024 } as const;
 
 const LIVE_ONLY: readonly PushStatus[] = ['live'];
 const TEST_AND_LIVE: readonly PushStatus[] = ['live', 'test'];
@@ -44,7 +50,10 @@ async function listAnnouncements(
   )
     .where('expiresAt', '>', Timestamp.fromMillis(ctx.now.getTime()))
     .orderBy('expiresAt', 'asc');
-  const snapshot = await ctx.fs.query(query, { limit: ANNOUNCEMENT_LIST_LIMIT });
+  const snapshot = await ctx.fs.query(query, {
+    limit: ANNOUNCEMENT_LIST_LIMIT,
+    ...ANNOUNCEMENT,
+  });
   const now = ctx.now.getTime();
   return {
     messages: snapshot.docs.flatMap((document) => {
@@ -119,10 +128,10 @@ async function countReceipt(
   const now = ctx.now.getTime();
   return ctx.fs.transaction(
     async (transaction) => {
-      const [parentSnapshot, receiptSnapshot] = await transaction.getAll([
-        parent,
-        receipt,
-      ]);
+      const [parentSnapshot, receiptSnapshot] = await transaction.getAll(
+        [parent, receipt],
+        ANNOUNCEMENT,
+      );
       const data = parentSnapshot.exists ? parentSnapshot.data() : undefined;
       const message = data ? parsePushMessage(parent.id, data, now) : null;
       if (!message || message.status !== report.status) return null;
@@ -153,7 +162,7 @@ async function countReceipt(
     },
     // One SDK attempt per call: over REST the SDK waits 30–90 s before retrying an aborted
     // transaction, longer than this function may run. recordReceipt retries within a second.
-    { maxAttempts: 1, maxReads: 2, maxWrites: 2 },
+    { maxAttempts: 1, maxReads: 2 * sizeUnits(ANNOUNCEMENT.maxDocBytes), maxWrites: 2 },
   );
 }
 

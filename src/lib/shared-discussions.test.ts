@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  dailyLimitMessage,
   discussionPaper,
   discussionPaperOf,
   discussionPaperOfPrefix,
@@ -277,12 +278,38 @@ describe('discussion posts across the API', () => {
   });
 
   it('says until when writes wait, rounded up to the minute in local time', () => {
+    const morning = new Date(2026, 10, 28, 8, 0).getTime();
     const at = new Date(2026, 10, 28, 15, 59, 30).getTime();
-    expect(discussionPausedMessage(at)).toBe(
+    expect(discussionPausedMessage(at, morning)).toBe(
       '今天的雲端額度已用完，16:00 後可以再發文。',
     );
-    expect(discussionPausedMessage(new Date(2026, 10, 28, 9, 5).getTime())).toBe(
+    expect(discussionPausedMessage(new Date(2026, 10, 28, 9, 5).getTime(), morning)).toBe(
       '今天的雲端額度已用完，09:05 後可以再發文。',
     );
+    // After 16:00 here the reset is tomorrow's 16:00.
+    expect(
+      discussionPausedMessage(
+        new Date(2026, 10, 29, 16, 0).getTime(),
+        new Date(2026, 10, 28, 20, 0).getTime(),
+      ),
+    ).toBe('今天的雲端額度已用完，明天 16:00 後可以再發文。');
+  });
+
+  it('says when a daily count starts again: today before the reset, 明天 after it', () => {
+    const reset = new Date(2026, 10, 28, 16, 0).getTime();
+    expect(
+      dailyLimitMessage(
+        '今天的發文次數已達上限。',
+        reset,
+        new Date(2026, 10, 28, 10, 0).getTime(),
+      ),
+    ).toBe('今天的發文次數已達上限，16:00 後可以再試。');
+    expect(
+      dailyLimitMessage(
+        '今天的按讚次數已達上限。',
+        new Date(2026, 10, 29, 16, 0).getTime(),
+        new Date(2026, 10, 28, 17, 0).getTime(),
+      ),
+    ).toBe('今天的按讚次數已達上限，明天 16:00 後可以再試。');
   });
 });

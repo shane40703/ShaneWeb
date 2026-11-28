@@ -7,6 +7,8 @@ vi.mock('@vercel/functions', () => vercel);
 
 import {
   invalidateTags,
+  PublicAnswerCache,
+  publicAnswers,
   rejectCacheBypass,
   setNoStore,
   setPublicCache,
@@ -170,7 +172,60 @@ describe('one spelling per cached address', () => {
   });
 });
 
+describe("an instance's copies of public answers", () => {
+  const answer = (body: string, tags = ['cloud-paper-law-114'], expiresAt = 60_000) => ({
+    body,
+    tags,
+    expiresAt,
+  });
+
+  it('keeps an answer until its CDN copy expires', () => {
+    const kept = new PublicAnswerCache();
+    kept.set('discussions/paper/law/114', answer('{"posts":[]}'));
+    expect(kept.get('discussions/paper/law/114', 59_999)?.body).toBe('{"posts":[]}');
+    expect(kept.get('discussions/paper/law/114', 60_000)).toBeNull();
+    expect(kept.size).toBe(0);
+  });
+
+  it('stays within its bytes, dropping the oldest first, and keeps no oversized answer', () => {
+    const kept = new PublicAnswerCache(25);
+    kept.set('a', answer('x'.repeat(10)));
+    kept.set('b', answer('x'.repeat(10)));
+    kept.set('c', answer('x'.repeat(10)));
+    expect([kept.get('a', 0), kept.get('b', 0), kept.get('c', 0)].map(Boolean)).toEqual([
+      false,
+      true,
+      true,
+    ]);
+    kept.set('d', answer('x'.repeat(26)));
+    expect(kept.get('d', 0)).toBeNull();
+    // Kept again under the same address: replaced, not counted twice.
+    kept.set('b', answer('y'.repeat(10)));
+    expect(kept.size).toBe(2);
+  });
+
+  it('forgets what a write changed, by tag', () => {
+    const kept = new PublicAnswerCache();
+    kept.set('paper', answer('{}', ['cloud-paper-law-114']));
+    kept.set('question', answer('{}', ['cloud-question-law-114-01']));
+    kept.forget(['cloud-question-law-114-01']);
+    expect(kept.get('paper', 0)).not.toBeNull();
+    expect(kept.get('question', 0)).toBeNull();
+  });
+});
+
 describe('cache invalidation', () => {
+  it("drops this instance's copies as well as the CDN's", async () => {
+    publicAnswers.set('discussions/paper/law/114', {
+      body: '{}',
+      tags: ['cloud-paper-law-114'],
+      expiresAt: Date.now() + 60_000,
+    });
+    await invalidateTags(['cloud-paper-law-114']);
+    expect(publicAnswers.get('discussions/paper/law/114', Date.now())).toBeNull();
+    expect(vercel.invalidateByTag).toHaveBeenCalledWith(['cloud-paper-law-114']);
+  });
+
   it('purges the tags through @vercel/functions', async () => {
     await invalidateTags(['cloud-paper-law-114', 'cloud-question-law-114-03']);
     expect(vercel.invalidateByTag).toHaveBeenCalledWith([
