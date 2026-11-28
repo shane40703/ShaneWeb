@@ -95,3 +95,8 @@ export const 作答進度衝突: Story = {
 export const 同步失敗: Story = {
   globals: { cloud: 'sync-error' },
 };
+
+/** 今天的雲端額度用完：狀態列是「同步暫停」和恢復的時間，紀錄都留在這台裝置。 */
+export const 同步暫停: Story = {
+  globals: { cloud: 'paused' },
+};

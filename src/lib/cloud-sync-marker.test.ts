@@ -198,6 +198,24 @@ describe('sync marker poll', () => {
     b.unsubscribe();
   });
 
+  it('tells subscribers that asked about every poll that went through, changed or not', async () => {
+    const subscriber = { ...handlers(), onSuccess: vi.fn() };
+    const subscription = marker.subscribeSyncMarker('user-1', subscriber);
+    await subscription.baseline;
+    // The baseline is the subscriber's own load's business.
+    expect(subscriber.onSuccess).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(subscriber.onSuccess).toHaveBeenCalledTimes(1);
+    server = 503;
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(subscriber.onSuccess).toHaveBeenCalledTimes(1);
+    server = { ...empty, notes: 3 };
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(subscriber.onSuccess).toHaveBeenCalledTimes(2);
+    expect(subscriber.onChange).toHaveBeenCalledWith(['notes']);
+    subscription.unsubscribe();
+  });
+
   it('polls at once when asked', async () => {
     const subscription = marker.subscribeSyncMarker('user-1', handlers());
     await subscription.baseline;

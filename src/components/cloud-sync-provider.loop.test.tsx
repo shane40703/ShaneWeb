@@ -2,29 +2,35 @@ import { act, cleanup, render } from '@testing-library/react';
 import { useEffect, type Dispatch } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudSyncProvider } from '@/components/cloud-sync-provider';
-import type { QuizAttempt } from '@/lib/types';
+import type { SyncKind } from '@/lib/cloud-sync-kinds';
+import type { AttemptPushResult, NotePushResult, SyncPull } from '@/lib/sync-api';
+import type { QuizAttempt, SyncedNote } from '@/lib/types';
 import type { AppAction } from '@/state/app-reducer';
 import { AppStateProvider, useAppState } from '@/state/app-state';
 
 type Outcome = { kind: 'ack' | 'deny'; delay: number; code?: string } | { kind: 'never' };
 
-// A stand-in for Firestore 12 that behaves like the real SDK where it matters here: every
-// setDoc with serverTimestamp() shows up at once as a pending local change (one per local
-// write millisecond), the server answers later or never, and a refused write is rolled
-// back with a non-pending snapshot.
-const firestore = vi.hoisted(() => ({
+// A stand-in for /api/cloud/sync that answers each upload the way the server can: after a
+// while, never, by refusing the record (a deny without a code), or by failing the request
+// with a code. What the server accepted comes back in the next read the marker asks for, with
+// its map fields in Firestore's order, as this device's own writes always do.
+const cloud = vi.hoisted(() => ({
   outcome: (() => ({ kind: 'ack', delay: 150 })) as (path: string) => Outcome,
   writes: new Map<string, number>(),
   deletes: new Map<string, number>(),
   server: new Map<string, Record<string, unknown>>(),
-  local: new Set<string>(),
-  lastLocalWrite: new Map<string, number>(),
-  listeners: new Map<string, (snapshot: unknown) => void>(),
+  // The account's deletion log: what each deletion the server accepted listed.
+  log: [] as string[],
+  clock: 1_000,
+}));
+const marker = vi.hoisted(() => ({
+  subscribers: new Set<{ onChange(kinds: string[]): void }>(),
 }));
 
 vi.mock('@/lib/firebase-client', () => ({
   firebaseConfigurationAvailable: () => true,
-  getFirebaseServices: () => ({ db: {}, auth: {} }),
+  firestoreDebugRequested: () => false,
+  getFirebaseServices: () => ({ auth: {} }),
 }));
 vi.mock('@/components/progress-sync-bridge', () => ({ ProgressSyncBridge: () => null }));
 vi.mock('firebase/auth', () => ({
@@ -37,9 +43,21 @@ vi.mock('firebase/auth', () => ({
   signInWithRedirect: vi.fn(),
   signOut: vi.fn(),
 }));
-vi.mock('firebase/firestore', () => {
+vi.mock('@/lib/cloud-sync-marker', () => ({
+  SYNC_MARKER_MIN_GAP_MS: 30_000,
+  subscribeSyncMarker: (_uid: string, handlers: { onChange(kinds: string[]): void }) => {
+    marker.subscribers.add(handlers);
+    return {
+      baseline: Promise.resolve(),
+      unsubscribe: () => marker.subscribers.delete(handlers),
+    };
+  },
+  pollSyncMarkerSoon: () => {},
+}));
+vi.mock('@/lib/sync-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/sync-api')>();
+  const { CloudApiError } = await import('@/lib/cloud-api');
   const parent = (path: string) => path.split('/').slice(0, -1).join('/');
-  const ref = (path: string) => ({ path, id: path.split('/').pop() });
   // Firestore hands map fields back in its own order, not in the order they were written.
   const reorder = (value: unknown): unknown =>
     Array.isArray(value)
@@ -51,149 +69,107 @@ vi.mock('firebase/firestore', () => {
               .map(([key, item]) => [key, reorder(item)]),
           )
         : value;
-  const emit = (
-    path: string,
-    type: 'added' | 'modified' | 'removed',
-    data: Record<string, unknown>,
-    pending: boolean,
-  ) =>
-    // The SDK raises listener events from a later task.
-    setTimeout(() => {
-      const item = {
-        id: path.split('/').pop(),
-        data: () => reorder(data),
-        metadata: { hasPendingWrites: pending },
-      };
-      firestore.listeners.get(parent(path))?.({
-        docChanges: () => [{ type, doc: item }],
-        docs: type === 'removed' ? [] : [item],
-        metadata: { fromCache: false, hasPendingWrites: pending },
-      });
-    });
-  const onServer = (target: { path: string }) =>
-    [...firestore.server].filter(([path]) => parent(path) === target.path);
-  return {
-    collection: (_db: unknown, ...path: string[]) => ref(path.join('/')),
-    doc: (base: { path?: string }, ...path: string[]) =>
-      ref([base.path, ...path].filter(Boolean).join('/')),
-    // These tests are about writes: a query reads like its whole collection.
-    query: (target: { path: string }) => target,
-    where: () => ({}),
-    Timestamp: { fromMillis: (millis: number) => ({ millis }) },
-    serverTimestamp: () => 'SERVER_TIME',
-    getDocs: async (target: { path: string }) => ({
-      docs: onServer(target).map(([path, data]) => ({
-        id: path.split('/').pop(),
-        data: () => reorder(data),
-        metadata: { hasPendingWrites: false },
+  const pull = async (collection: string, request: SyncPull) => ({
+    docs: [...cloud.server]
+      .filter(([path, data]) => {
+        if (parent(path) !== collection) return false;
+        return request.mode !== 'since' || (data.syncedAt as number) >= request.after;
+      })
+      .map(([path, { syncedAt, ...data }]) => ({
+        id: path.split('/').pop() ?? '',
+        data: reorder(data) as Record<string, unknown>,
+        syncedAt: syncedAt as number,
       })),
-      metadata: { fromCache: false },
+    readTime: cloud.clock,
+  });
+  const count = (path: string, into: Map<string, number>) =>
+    into.set(path, (into.get(path) ?? 0) + 1);
+  /** One request for the batch, answered as its first record's outcome says. */
+  function send<T>(paths: string[], store: () => T[], refused: () => T[]) {
+    const outcome = cloud.outcome(paths[0] ?? '');
+    if (outcome.kind === 'never') return new Promise<T[]>(() => {});
+    return new Promise<T[]>((resolve, reject) =>
+      setTimeout(() => {
+        if (outcome.kind === 'ack') resolve(store());
+        else if (outcome.code) {
+          reject(
+            new CloudApiError({ code: outcome.code, message: 'Refused.', status: 400 }),
+          );
+        } else resolve(refused());
+      }, outcome.delay),
+    );
+  }
+  return {
+    ...actual,
+    readDeletionLog: async () => ({
+      exists: cloud.log.length > 0,
+      attemptIds: [...cloud.log],
+      syncedAt: null,
     }),
-    getCountFromServer: async (target: { path: string }) => ({
-      data: () => ({ count: onServer(target).length }),
+    pullAttempts: (request: SyncPull) => pull('users/u1/attempts', request),
+    pullNotes: (request: SyncPull) => pull('users/u1/notes', request),
+    countAttempts: async () =>
+      [...cloud.server.keys()].filter((path) => parent(path) === 'users/u1/attempts')
+        .length,
+    readDifficult: async () => ({
+      exists: false,
+      questionIds: [],
+      updatedAt: null,
+      syncedAt: null,
+      valid: true,
     }),
-    getDoc: async () => ({ exists: () => false, metadata: { fromCache: false } }),
-    deleteDoc: (target: { path: string }) => {
-      const { path } = target;
-      firestore.deletes.set(path, (firestore.deletes.get(path) ?? 0) + 1);
-      const outcome = firestore.outcome(path);
-      if (outcome.kind === 'never') return new Promise(() => {});
-      return new Promise((resolve, reject) =>
-        setTimeout(
-          () =>
-            outcome.kind === 'ack'
-              ? resolve(undefined)
-              : reject(Object.assign(new Error('Refused.'), { code: outcome.code })),
-          outcome.delay,
-        ),
+    applyDifficult: async () => ({ questionIds: [], updatedAt: null, syncedAt: null }),
+    pushAttempts: (attempts: QuizAttempt[]) => {
+      const paths = attempts.map((attempt) => `users/u1/attempts/${attempt.id}`);
+      paths.forEach((path) => count(path, cloud.writes));
+      return send<AttemptPushResult>(
+        paths,
+        () =>
+          attempts.map((attempt, index) => {
+            cloud.server.set(paths[index], {
+              ...attempt,
+              syncedAt: (cloud.clock += 1_000),
+            });
+            return { id: attempt.id, status: 'written' as const };
+          }),
+        () =>
+          attempts.map((attempt) => ({
+            id: attempt.id,
+            status: 'rejected' as const,
+            reason: 'invalid-count',
+          })),
+      );
+    },
+    pushNotes: (notes: SyncedNote[]) => {
+      const paths = notes.map((note) => `users/u1/notes/${note.questionId}`);
+      paths.forEach((path) => count(path, cloud.writes));
+      return send<NotePushResult>(
+        paths,
+        () =>
+          notes.map((note, index) => {
+            cloud.server.set(paths[index], { ...note, syncedAt: (cloud.clock += 1_000) });
+            return { questionId: note.questionId, status: 'written' as const };
+          }),
+        () =>
+          notes.map((note) => ({
+            questionId: note.questionId,
+            status: 'rejected' as const,
+            reason: 'invalid-content',
+          })),
       );
     },
     // Deleting attempts: the server answers as it would the first one deleted.
-    runTransaction: async (
-      _db: unknown,
-      update: (transaction: unknown) => Promise<unknown>,
-    ) => {
-      const deleted: string[] = [];
-      const transaction = {
-        get: async (target: { path: string }) => ({
-          exists: () => firestore.server.has(target.path),
-          data: () => firestore.server.get(target.path),
-        }),
-        delete: (target: { path: string }) => {
-          deleted.push(target.path);
-          firestore.deletes.set(
-            target.path,
-            (firestore.deletes.get(target.path) ?? 0) + 1,
-          );
-          return transaction;
+    deleteAttempts: (ids: string[]) => {
+      const paths = ids.map((id) => `users/u1/attempts/${id}`);
+      paths.forEach((path) => count(path, cloud.deletes));
+      return send<string>(
+        paths,
+        () => {
+          paths.forEach((path) => cloud.server.delete(path));
+          cloud.log.push(...ids.filter((id) => !cloud.log.includes(id)));
+          return [...ids];
         },
-        set: () => transaction,
-      };
-      await update(transaction);
-      const outcome = firestore.outcome(deleted[0] ?? '');
-      if (outcome.kind === 'never') return new Promise(() => {});
-      return new Promise((resolve, reject) =>
-        setTimeout(() => {
-          if (outcome.kind === 'ack') {
-            deleted.forEach((path) => firestore.server.delete(path));
-            resolve(undefined);
-            return;
-          }
-          reject(Object.assign(new Error('Refused.'), { code: outcome.code }));
-        }, outcome.delay),
-      );
-    },
-    onSnapshot: (target: { path: string }, ...rest: unknown[]) => {
-      // The deletion log's listener passes options first.
-      const next = rest.find((item) => typeof item === 'function') as (
-        snapshot: unknown,
-      ) => void;
-      firestore.listeners.set(target.path, next);
-      setTimeout(() =>
-        next({
-          docChanges: () => [],
-          docs: [],
-          exists: () => false,
-          metadata: { fromCache: false, hasPendingWrites: false },
-        }),
-      );
-      return () => firestore.listeners.delete(target.path);
-    },
-    setDoc: (target: { path: string }, data: Record<string, unknown>) => {
-      const { path } = target;
-      firestore.writes.set(path, (firestore.writes.get(path) ?? 0) + 1);
-      // A pending serverTimestamp() reads back as null.
-      const written = { ...data, syncedAt: null };
-      const existed = firestore.local.has(path) || firestore.server.has(path);
-      if (firestore.lastLocalWrite.get(path) !== Date.now()) {
-        emit(path, existed ? 'modified' : 'added', written, true);
-      }
-      firestore.lastLocalWrite.set(path, Date.now());
-      firestore.local.add(path);
-      const outcome = firestore.outcome(path);
-      if (outcome.kind === 'never') return new Promise(() => {});
-      return new Promise((resolve, reject) =>
-        setTimeout(() => {
-          if (outcome.kind === 'ack') {
-            const accepted = { ...data, syncedAt: { seconds: 1 } };
-            firestore.server.set(path, accepted);
-            resolve(undefined);
-            emit(path, 'modified', accepted, false);
-            return;
-          }
-          reject(
-            Object.assign(new Error('Refused.'), {
-              code: outcome.code ?? 'permission-denied',
-            }),
-          );
-          // The SDK rolls the refused write back to what the server has.
-          const previous = firestore.server.get(path);
-          if (previous) emit(path, 'modified', previous, false);
-          else {
-            firestore.local.delete(path);
-            emit(path, 'removed', written, false);
-          }
-        }, outcome.delay),
+        () => [],
       );
     },
   };
@@ -244,28 +220,24 @@ async function signIn() {
     </AppStateProvider>,
   );
   await pass(200);
-  expect(firestore.listeners.has('users/u1/attempts')).toBe(true);
-  expect(firestore.listeners.has('users/u1/notes')).toBe(true);
+  expect(marker.subscribers.size).toBe(1);
 }
 
-const writesTo = (path: string) => firestore.writes.get(path) ?? 0;
-const deletesOf = (path: string) => firestore.deletes.get(path) ?? 0;
+const writesTo = (path: string) => cloud.writes.get(path) ?? 0;
+const deletesOf = (path: string) => cloud.deletes.get(path) ?? 0;
 
-/** A change another device made, as the server reports it. */
-async function serverChange(path: string, data: Record<string, unknown>) {
-  firestore.server.set(path, data);
-  const item = {
-    id: path.split('/').pop(),
-    data: () => data,
-    metadata: { hasPendingWrites: false },
-  };
+/** The marker poll reports these kinds changed: this page reads what is new. */
+async function changed(...kinds: SyncKind[]) {
   await act(async () =>
-    firestore.listeners.get(path.split('/').slice(0, -1).join('/'))?.({
-      docChanges: () => [{ type: 'modified', doc: item }],
-      docs: [item],
-      metadata: { fromCache: false, hasPendingWrites: false },
-    }),
+    marker.subscribers.forEach((handlers) => handlers.onChange(kinds)),
   );
+  await pass(100);
+}
+
+/** A change another device made, as the server holds it and the marker reports it. */
+async function serverChange(path: string, data: Record<string, unknown>) {
+  cloud.server.set(path, { ...data, syncedAt: (cloud.clock += 1_000) });
+  await changed(path.includes('/notes/') ? 'notes' : 'attempts');
 }
 
 async function saveNote(questionId: string, content: string, updatedAt: string) {
@@ -288,29 +260,33 @@ describe('CloudSyncProvider write echoes', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     localStorage.clear();
-    firestore.outcome = () => ({ kind: 'ack', delay: 150 });
-    firestore.writes.clear();
-    firestore.deletes.clear();
-    firestore.server.clear();
-    firestore.local.clear();
-    firestore.lastLocalWrite.clear();
-    firestore.listeners.clear();
+    cloud.outcome = () => ({ kind: 'ack', delay: 150 });
+    cloud.writes.clear();
+    cloud.deletes.clear();
+    cloud.server.clear();
+    cloud.log = [];
+    cloud.clock = 1_000;
+    marker.subscribers.clear();
   });
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
   });
 
-  it('writes a saved attempt once when the server accepts it', async () => {
+  it('writes a saved attempt once when the server accepts it, and once its echo comes back', async () => {
     await signIn();
     await save(savedAttempt('attempt-a'));
     await pass(3_000);
     expect(writesTo('users/u1/attempts/attempt-a')).toBe(1);
-    expect(firestore.server.has('users/u1/attempts/attempt-a')).toBe(true);
+    expect(cloud.server.has('users/u1/attempts/attempt-a')).toBe(true);
+    // The write moved the marker: the next read brings the record back, fields reordered.
+    await changed('attempts');
+    await pass(3_000);
+    expect(writesTo('users/u1/attempts/attempt-a')).toBe(1);
   });
 
   it('writes a saved attempt once while the server never answers', async () => {
-    firestore.outcome = () => ({ kind: 'never' });
+    cloud.outcome = () => ({ kind: 'never' });
     await signIn();
     await save(savedAttempt('attempt-a'));
     await pass(5_000);
@@ -322,8 +298,8 @@ describe('CloudSyncProvider write echoes', () => {
     expect(writesTo('users/u1/attempts/attempt-b')).toBe(1);
   });
 
-  it('does not send an attempt the rules refused again on later changes', async () => {
-    firestore.outcome = () => ({ kind: 'deny', delay: 150 });
+  it('does not send an attempt the server refused again on later changes', async () => {
+    cloud.outcome = () => ({ kind: 'deny', delay: 150 });
     await signIn();
     await save(savedAttempt('attempt-a'));
     await pass(2_000);
@@ -332,6 +308,7 @@ describe('CloudSyncProvider write echoes', () => {
     await act(async () =>
       controls.dispatch({ type: 'toggle-difficult', questionId: 'law-114-01' }),
     );
+    await act(async () => window.dispatchEvent(new Event('online')));
     await pass(2_000);
     expect(writesTo('users/u1/attempts/attempt-a')).toBe(1);
     expect(writesTo('users/u1/attempts/attempt-b')).toBe(1);
@@ -341,18 +318,17 @@ describe('CloudSyncProvider write echoes', () => {
     ).toHaveLength(2);
   });
 
-  // The SDK only rejects a write it will not retry, whatever the code; the rollback to the
-  // older server version must not make the newer one look unsent.
+  // A refused version stays refused, even when a read then shows the server's older one.
   it.each(['permission-denied', 'failed-precondition'])(
     'does not send a note version refused with %s again',
     async (code) => {
-      firestore.server.set('users/u1/notes/law-114-01', {
+      cloud.server.set('users/u1/notes/law-114-01', {
         questionId: 'law-114-01',
         content: '舊筆記',
         updatedAt: '2026-11-01T00:00:00.000Z',
-        syncedAt: { seconds: 1 },
+        syncedAt: 500,
       });
-      firestore.outcome = (path) =>
+      cloud.outcome = (path) =>
         path.includes('/notes/')
           ? { kind: 'deny', delay: 150, code }
           : { kind: 'ack', delay: 150 };
@@ -366,6 +342,9 @@ describe('CloudSyncProvider write echoes', () => {
         }),
       );
       await pass(3_000);
+      expect(writesTo('users/u1/notes/law-114-01')).toBe(1);
+      await changed('notes');
+      await pass(1_000);
       expect(writesTo('users/u1/notes/law-114-01')).toBe(1);
       // A later edit is a new version and is tried again.
       await act(async () =>
@@ -382,7 +361,7 @@ describe('CloudSyncProvider write echoes', () => {
   );
 
   it('does not send a note version again while its write is on its way', async () => {
-    firestore.outcome = () => ({ kind: 'never' });
+    cloud.outcome = () => ({ kind: 'never' });
     await signIn();
     await act(async () =>
       controls.dispatch({
@@ -412,19 +391,20 @@ describe('CloudSyncProvider write echoes', () => {
     await saveNote('law-114-01', '桌機新版', '2026-11-12T10:30:00.000Z');
     await pass(1_000);
     expect(writesTo(note)).toBe(1);
-    // The phone's offline edit from 10:00 reaches the server last.
+    // The phone's offline edit from 10:00, written by an older app straight to Firestore,
+    // reaches the server last.
     await serverChange(note, {
       questionId: 'law-114-01',
       content: '手機舊版',
       updatedAt: '2026-11-12T10:00:00.000Z',
-      syncedAt: { seconds: 2 },
     });
     await pass(1_000);
     expect(writesTo(note)).toBe(2);
-    expect(firestore.server.get(note)).toMatchObject({
+    expect(cloud.server.get(note)).toMatchObject({
       content: '桌機新版',
       updatedAt: '2026-11-12T10:30:00.000Z',
     });
+    await changed('notes');
     await pass(3_000);
     expect(writesTo(note)).toBe(2);
   });
@@ -439,17 +419,38 @@ describe('CloudSyncProvider write echoes', () => {
     const remove = (attemptId: string) =>
       act(async () => controls.dispatch({ type: 'delete-attempt', attemptId }));
     // Two deletions the server never answers, then one it accepts.
-    firestore.outcome = () => ({ kind: 'never' });
+    cloud.outcome = () => ({ kind: 'never' });
     await remove('attempt-a');
     await pass(200);
     await remove('attempt-b');
     await pass(200);
-    firestore.outcome = () => ({ kind: 'ack', delay: 150 });
+    cloud.outcome = () => ({ kind: 'ack', delay: 150 });
     await remove('attempt-c');
     await pass(2_000);
     expect(deletesOf(path('attempt-a'))).toBe(1);
     expect(deletesOf(path('attempt-b'))).toBe(1);
     expect(deletesOf(path('attempt-c'))).toBe(1);
+  });
+
+  it('deletes an attempt once, though the marker then reports its deletion', async () => {
+    const path = 'users/u1/attempts/attempt-a';
+    await signIn();
+    await save(savedAttempt('attempt-a'));
+    await pass(1_000);
+    expect(writesTo(path)).toBe(1);
+    await act(async () =>
+      controls.dispatch({ type: 'delete-attempt', attemptId: 'attempt-a' }),
+    );
+    await pass(1_000);
+    expect(deletesOf(path)).toBe(1);
+    expect(cloud.log).toEqual(['attempt-a']);
+    // The deletion moved the deletions and attempts markers: this page reads its own echo.
+    await changed('deletions', 'attempts');
+    await pass(3_000);
+    await changed('deletions', 'attempts');
+    await pass(3_000);
+    expect(deletesOf(path)).toBe(1);
+    expect(writesTo(path)).toBe(1);
   });
 
   it('sends a deletion that failed offline again with the next one, but not one refused for good', async () => {
@@ -461,17 +462,17 @@ describe('CloudSyncProvider write echoes', () => {
     await pass(1_000);
     const remove = (attemptId: string) =>
       act(async () => controls.dispatch({ type: 'delete-attempt', attemptId }));
-    firestore.outcome = () => ({ kind: 'deny', delay: 150, code: 'unavailable' });
+    cloud.outcome = () => ({ kind: 'deny', delay: 150, code: 'unavailable' });
     await remove('attempt-a');
     await pass(500);
     expect(deletesOf(path('attempt-a'))).toBe(1);
     // attempt-a goes again with attempt-b, and both are refused for good.
-    firestore.outcome = () => ({ kind: 'deny', delay: 150, code: 'invalid-argument' });
+    cloud.outcome = () => ({ kind: 'deny', delay: 150, code: 'invalid-argument' });
     await remove('attempt-b');
     await pass(500);
     expect(deletesOf(path('attempt-a'))).toBe(2);
     expect(deletesOf(path('attempt-b'))).toBe(1);
-    firestore.outcome = () => ({ kind: 'ack', delay: 150 });
+    cloud.outcome = () => ({ kind: 'ack', delay: 150 });
     await remove('attempt-c');
     await pass(1_000);
     expect(deletesOf(path('attempt-a'))).toBe(2);

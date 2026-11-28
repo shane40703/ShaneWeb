@@ -19,6 +19,8 @@ export type SyncMarker = Record<SyncKind, number | null>;
 export interface SyncMarkerHandlers {
   onChange(kinds: SyncKind[]): void;
   onError?(error: CloudApiError): void;
+  /** After every poll that read the marker, changed or not: failures in a row end here. */
+  onSuccess?(): void;
 }
 
 export interface SyncMarkerSubscription {
@@ -113,6 +115,7 @@ function startPolling(current: Session) {
       const changed = SYNC_KINDS.filter(
         (kind) => previous === null || previous[kind] !== marker[kind],
       );
+      notify(current, (handlers) => handlers.onSuccess?.());
       if (changed.length) notify(current, (handlers) => handlers.onChange(changed));
     },
     onError(error, failures) {
@@ -174,6 +177,7 @@ export function subscribeSyncMarker(
   const entry: SyncMarkerHandlers = {
     onChange: handlers.onChange,
     onError: handlers.onError,
+    onSuccess: handlers.onSuccess,
   };
   current.subscribers.add(entry);
   let active = true;

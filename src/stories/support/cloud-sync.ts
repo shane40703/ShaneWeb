@@ -18,6 +18,7 @@ export const cloudModes = {
   conflict: '雲端：作答進度衝突',
   error: '雲端：登入失敗',
   'sync-error': '雲端：同步失敗',
+  paused: '雲端：同步暫停',
 } as const;
 
 export type CloudMode = keyof typeof cloudModes;
@@ -29,7 +30,7 @@ const storyUser = {
 } as User;
 
 function cloudValue(mode: Exclude<CloudMode, 'local'>) {
-  const signedIn = mode === 'signed-in' || mode === 'syncing' || mode === 'pending' || mode === 'conflict' || mode === 'sync-error';
+  const signedIn = mode === 'signed-in' || mode === 'syncing' || mode === 'pending' || mode === 'conflict' || mode === 'sync-error' || mode === 'paused';
   return {
     user: signedIn ? storyUser : null,
     status:
@@ -37,6 +38,8 @@ function cloudValue(mode: Exclude<CloudMode, 'local'>) {
         ? ('synced' as const)
         : mode === 'pending'
           ? ('pending' as const)
+        : mode === 'paused'
+          ? ('paused' as const)
         : mode === 'signing-in' || mode === 'syncing'
           ? ('syncing' as const)
           : mode === 'error' || mode === 'sync-error' || mode === 'conflict'
@@ -50,6 +53,8 @@ function cloudValue(mode: Exclude<CloudMode, 'local'>) {
         : mode === 'sync-error'
           ? '無法連線到雲端，最新的紀錄還沒有同步。'
           : '',
+    // 今天的雲端額度用完：台灣時間 16:00（太平洋時間午夜）額度重新開始。
+    pausedUntil: mode === 'paused' ? 1795852800000 : null,
     progressConflicts: mode === 'conflict' ? [{ id: 'practice', localUpdatedAt: 1794439200000, remoteUpdatedAt: 1794439260000 }] : [],
     syncProgressNow: fn().mockName('cloud.syncProgressNow'),
     resolveProgressConflict: fn().mockName('cloud.resolveProgressConflict'),

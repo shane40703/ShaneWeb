@@ -1,23 +1,16 @@
 /**
  * What this browser already holds of one account's cloud 作答紀錄 and 筆記, so a page load
  * asks the server only for what was synced since, not for both whole collections. It keeps
- * ids and versions only; the records themselves live in the app state. The account's
- * deletion log on the server is read and written here too: the deleted ids it lists are what
- * the checkpoint mirrors.
+ * ids and versions only; the records themselves live in the app state. The deleted ids it
+ * keeps mirror the account's deletion log, which only the server writes; the log helpers
+ * here are shared with it, so this module imports no Firebase SDK.
  */
-import {
-  doc,
-  runTransaction,
-  serverTimestamp,
-  type DocumentData,
-  type Firestore,
-} from 'firebase/firestore';
 
 export const CLOUD_SYNC_CHECKPOINT_PREFIX = 'shaneweb:cloud-sync:';
 /**
  * The deletion log keeps the latest 1000 deleted attempts, and so does the checkpoint: a
  * device that has not loaded since more than that many deletions may send an older one back.
- * The rules hold the log to the same size.
+ * The server keeps the log to the same size.
  */
 export const DELETED_ATTEMPTS_KEPT = 1000;
 /**
@@ -242,16 +235,14 @@ export function attemptsGoneFromServer(
 }
 
 /**
- * The account's deletion log: { attemptIds, syncedAt }, the latest deleted attempt ids, oldest
- * first. Every device that deletes adds to it, so the others read a deletion from the server
- * instead of guessing it from a count.
+ * The ids the account's deletion log (users/{uid}/deletions/attempts: { attemptIds, syncedAt },
+ * the latest deleted attempt ids, oldest first) lists; none for a malformed one. Every device
+ * that deletes adds to it, so the others read a deletion from the server instead of guessing
+ * it from a count.
  */
-export function deletionLogRef(db: Firestore, uid: string) {
-  return doc(db, 'users', uid, 'deletions', 'attempts');
-}
-
-/** The ids a deletion log lists; none for a malformed one. */
-export function parseDeletionLog(data: DocumentData | undefined): string[] {
+export function parseDeletionLog(
+  data: Readonly<Record<string, unknown>> | undefined,
+): string[] {
   const attemptIds: unknown = data?.attemptIds;
   return Array.isArray(attemptIds)
     ? attemptIds.filter((attemptId): attemptId is string => typeof attemptId === 'string')
@@ -264,30 +255,6 @@ export function withDeletions(logged: readonly string[], attemptIds: readonly st
   return [...logged.filter((attemptId) => !added.has(attemptId)), ...added].slice(
     -DELETED_ATTEMPTS_KEPT,
   );
-}
-
-/**
- * Deletes these attempts and adds them to the deletion log in one transaction, so no device
- * can see one without the other. It costs one read, of the log. Unlike a plain write it fails
- * offline instead of waiting, after the SDK has tried a few times.
- */
-export function deleteAndLogAttempts(
-  db: Firestore,
-  uid: string,
-  attemptIds: readonly string[],
-) {
-  const log = deletionLogRef(db, uid);
-  return runTransaction(db, async (transaction) => {
-    const snapshot = await transaction.get(log);
-    const logged = snapshot.exists() ? parseDeletionLog(snapshot.data()) : [];
-    attemptIds.forEach((attemptId) =>
-      transaction.delete(doc(db, 'users', uid, 'attempts', attemptId)),
-    );
-    transaction.set(log, {
-      attemptIds: withDeletions(logged, attemptIds),
-      syncedAt: serverTimestamp(),
-    });
-  });
 }
 
 /** The stored text as well as what it says, so a save compares without reading again. */
