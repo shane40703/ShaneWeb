@@ -1,10 +1,11 @@
 /**
  * Run only against the local emulator: npm run test:api-emulator (Java 21+). Checks the
  * /api/cloud/sync record routes (作答紀錄, 筆記, 難題標記, the deletion log) through the real
- * router and Admin SDK: what the incremental sync of scripts/test-cloud-sync-incremental.ts
- * relied on from the client SDK, now on the server, plus paging, cursors, costs and the
- * version checks the server makes. Its own project id, so the other test-api-* files, which
- * run at the same time and clear their project before each test, never clear this one.
+ * router and Admin SDK: what the incremental sync relied on from the client SDK while the
+ * browser used it (the old scripts/test-cloud-sync-incremental.ts, removed with the deny-all
+ * rules), now on the server, plus paging, cursors, costs and the version checks the server
+ * makes. Its own project id, so the other test-api-* files, which run at the same time and
+ * clear their project before each test, never clear this one.
  */
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
@@ -451,6 +452,38 @@ test('a deletion the day budget cannot cover fails to wait, and deletes nothing'
   assert.equal(spent.body.error.reason, 'daily-budget');
   assert.equal(typeof spent.body.error.retryAt, 'number');
   assert.ok(await stored('users/u1/attempts/keep'), 'nothing was deleted');
+  assert.equal(await logIds(), undefined);
+});
+
+test('a deletion that cannot reach Firestore fails as unavailable, and deletes nothing', async () => {
+  // The browser keeps a deletion pending on 'unavailable', as it did on the client SDK's.
+  await push(['offline']);
+  // What the Admin SDK reports for a Firestore it cannot reach (measured against a closed
+  // port, after about 45 s of its own retries): injected, so the test takes no 45 s.
+  const unreachable = Object.assign(
+    new Error(
+      '14 UNAVAILABLE: No connection established. Last error: Error: connect ECONNREFUSED 127.0.0.1:1.',
+    ),
+    { code: 14 },
+  );
+  const offline = new Proxy(db, {
+    get(target, key) {
+      if (key === 'runTransaction') return () => Promise.reject(unreachable);
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const reachable = deps;
+  // The ledger still leases from the emulator; only the deletion's own transaction fails.
+  deps = { ...reachable, admin: () => ({ ...reachable.admin()!, db: offline }) };
+  const sent = await call('POST', '/sync/attempts/delete', {
+    body: { ids: ['offline'] },
+  });
+  assert.equal(sent.statusCode, 503);
+  assert.equal(sent.body.error.code, 'unavailable');
+  assert.equal(sent.body.error.reason, undefined, 'Firestore, not the ledger, failed');
+  assert.equal(cost(sent), 'reads=0;writes=0');
+  assert.ok(await stored('users/u1/attempts/offline'), 'nothing was deleted');
   assert.equal(await logIds(), undefined);
 });
 

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import {
   updateQuestionClassification,
@@ -48,7 +49,10 @@ export default async function handler(
     return;
   }
   const requestKey = stringValue(request.headers['x-author-key']);
-  if (requestKey !== authorKey) {
+  // Constant time, like the other author routes.
+  const supplied = Buffer.from(requestKey);
+  const expected = Buffer.from(authorKey);
+  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
     response.status(401).json({ error: '作者編輯金鑰不正確' });
     return;
   }

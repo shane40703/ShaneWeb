@@ -59,6 +59,14 @@ describe('PrivacyPage', () => {
   it('says what leaves the browser beyond the synced study data', () => {
     render(<PrivacyPage />);
 
+    // Everything a signed-in account syncs, unfinished practice included (users/{uid}/progress).
+    expect(document.body).toHaveTextContent(
+      '作答紀錄、未完成的練習進度、文字筆記、難題標記以及字體大小和配色設定',
+    );
+    // The browser reaches Firebase's database only through the site's server.
+    expect(document.body).toHaveTextContent(
+      '字體大小和配色設定會經由網站的伺服器同步到 Firebase（Google 的雲端服務）',
+    );
     // Shared posts are text only: a note's images never leave the browser.
     expect(document.body).toHaveTextContent(
       '筆記裡的圖片只存在瀏覽器，不會同步；把筆記分享到討論版時也只分享文字，圖片不會上傳。',
@@ -77,5 +85,12 @@ describe('PrivacyPage', () => {
     expect(document.body).toHaveTextContent(
       '網站的伺服器把該代碼對應的公告顯示、已讀紀錄及總人次存在 Firebase，不連結你的 Google 帳號。',
     );
+    // True before and after the deny-all rules are published: until then the old rules still
+    // let anyone read the totals, so the page claims only what the site itself does.
+    expect(document.body).toHaveTextContent(
+      '公告是公開的；網站不顯示總人次或個別紀錄，只有網站維護者會查看。',
+    );
+    expect(document.body).not.toHaveTextContent('可公開讀取');
+    expect(document.body).not.toHaveTextContent('都不公開');
   });
 });

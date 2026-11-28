@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/lib/firebase-client', () => ({
   firebaseConfigurationAvailable: () => true,
-  getFirebaseServices: () => ({ auth: {}, db: {} }),
+  getFirebaseServices: () => ({ auth: {} }),
 }));
 vi.mock('firebase/auth', () => ({
   GoogleAuthProvider: class {},

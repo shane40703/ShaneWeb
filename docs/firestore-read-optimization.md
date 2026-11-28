@@ -1,5 +1,7 @@
 # Firestore 讀取量研究與優化
 
+> **2026-11-28 更新**：瀏覽器不再直接連 Firestore。作答紀錄、筆記、難題標記、介面偏好、未完成作答進度、討論區與公告，全部改由網站的伺服器（`/api/cloud`，firebase-admin）讀寫，每一次讀寫都計入伺服器的每日用量上限。即時監聽改成只在分頁可見時定時檢查：個人資料每個帳號讀一份變更標記（載入時、回到分頁時、開著時每 5 分鐘），討論區每 60 秒，公告每 5 分鐘。`firestore.rules` 與 `storage.rules` 改成拒絕瀏覽器的一切讀寫，等新版上線 1–2 天後才發布。以下是 11/14–15 的研究與當時的改動，其中監聽、規則，以及 `npm run test:sync-emulator`、`npm run test:push-rules`（已移除，改為 `npm run test:rules` 與 `npm run test:api-emulator`）的部分只適用於當時的版本。現在的做法見 [Firestore 費用上限](firestore-abuse-protection.md) 與 [src/firebase/README.md](../src/firebase/README.md)。
+
 日期：2026-11-14（台灣時間）；第七節 2026-11-15 更新
 範圍：找出網站所有會產生 Firestore 讀取的地方，估算各自的占比，提出優化方案，並記錄本次已實作的改動。
 相關文件：[公告讀取量優化紀錄](announcement-read-optimization.md)

@@ -299,16 +299,3 @@ export function saveCloudSyncCheckpoint(
     // An older checkpoint, or none, only costs reads at the next load.
   }
 }
-
-/**
- * A server syncedAt in whole ms, rounded down so a query from it still includes that record.
- * Null for anything else, such as the null a pending serverTimestamp() reads back as.
- */
-export function syncedAtMillis(value: unknown): number | null {
-  if (!value || typeof value !== 'object') return null;
-  const { seconds, nanoseconds } = value as { seconds?: unknown; nanoseconds?: unknown };
-  if (typeof seconds !== 'number' || !Number.isInteger(seconds)) return null;
-  const nanos = typeof nanoseconds === 'number' ? nanoseconds : 0;
-  const millis = seconds * 1000 + Math.floor(nanos / 1_000_000);
-  return Number.isSafeInteger(millis) && millis >= 0 ? millis : null;
-}

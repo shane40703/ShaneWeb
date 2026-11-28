@@ -1,18 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  isCrawlerUserAgent,
-  resolveFirebaseAuthDomain,
-  resolveFirebaseStorageBucket,
-} from '@/lib/firebase-client';
+import { isCrawlerUserAgent, resolveFirebaseAuthDomain } from '@/lib/firebase-client';
 
 const firebase = vi.hoisted(() => ({
   initializeApp: vi.fn(() => ({ name: 'app' })),
   getApps: vi.fn(() => []),
   getApp: vi.fn(),
   getAuth: vi.fn(() => ({ name: 'auth' })),
-  getFirestore: vi.fn(() => ({ name: 'db' })),
-  setLogLevel: vi.fn(),
-  getStorage: vi.fn(() => ({ name: 'storage' })),
+  /** SDK modules the browser must never load: their mocks note it when something does. */
+  loaded: [] as string[],
 }));
 vi.mock('firebase/app', () => ({
   initializeApp: firebase.initializeApp,
@@ -20,11 +15,15 @@ vi.mock('firebase/app', () => ({
   getApp: firebase.getApp,
 }));
 vi.mock('firebase/auth', () => ({ getAuth: firebase.getAuth }));
-vi.mock('firebase/firestore', () => ({
-  getFirestore: firebase.getFirestore,
-  setLogLevel: firebase.setLogLevel,
-}));
-vi.mock('firebase/storage', () => ({ getStorage: firebase.getStorage }));
+// Firestore is reached through /api/cloud only, and Storage not at all.
+vi.mock('firebase/firestore', () => {
+  firebase.loaded.push('firebase/firestore');
+  return {};
+});
+vi.mock('firebase/storage', () => {
+  firebase.loaded.push('firebase/storage');
+  return {};
+});
 
 const crawlers = {
   'Googlebot smartphone':
@@ -165,20 +164,6 @@ describe('resolveFirebaseAuthDomain', () => {
   });
 });
 
-describe('resolveFirebaseStorageBucket', () => {
-  it('uses the explicitly configured bucket', () => {
-    expect(resolveFirebaseStorageBucket('project-id', 'custom.appspot.com')).toBe(
-      'custom.appspot.com',
-    );
-  });
-
-  it('derives the current Firebase bucket when deployment omitted the variable', () => {
-    expect(resolveFirebaseStorageBucket('project-id', undefined)).toBe(
-      'project-id.firebasestorage.app',
-    );
-  });
-});
-
 describe('isCrawlerUserAgent', () => {
   it.each(Object.entries(crawlers))('recognises %s', (_name, userAgent) => {
     expect(isCrawlerUserAgent(userAgent)).toBe(true);
@@ -218,7 +203,7 @@ describe('getFirebaseServices', () => {
     window.history.replaceState(null, '', '/');
   });
 
-  it('starts neither Auth, Firestore nor Storage for a crawler, and keeps that answer', async () => {
+  it('starts no Firebase for a crawler, and keeps that answer', async () => {
     const userAgent = vi
       .spyOn(navigator, 'userAgent', 'get')
       .mockReturnValue(crawlers['Googlebot smartphone']);
@@ -228,8 +213,6 @@ describe('getFirebaseServices', () => {
     expect(getFirebaseServices()).toBeNull();
     expect(firebase.initializeApp).not.toHaveBeenCalled();
     expect(firebase.getAuth).not.toHaveBeenCalled();
-    expect(firebase.getFirestore).not.toHaveBeenCalled();
-    expect(firebase.getStorage).not.toHaveBeenCalled();
   });
 
   it('says whether Firebase runs here without starting it, as a render may ask', async () => {
@@ -251,25 +234,25 @@ describe('getFirebaseServices', () => {
     expect(firebaseRunsHere()).toBe(false);
     expect(firebase.initializeApp).not.toHaveBeenCalled();
     expect(firebase.getAuth).not.toHaveBeenCalled();
-    expect(firebase.getFirestore).not.toHaveBeenCalled();
-    expect(firebase.getStorage).not.toHaveBeenCalled();
-    expect(firebase.setLogLevel).not.toHaveBeenCalled();
   });
 
-  it('starts Firebase once for people, and as before without a navigator', async () => {
+  it('starts only Auth, once, for people, and as before without a navigator', async () => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
       people['HeadlessChrome (Playwright)'],
     );
     const getFirebaseServices = await load();
     const services = getFirebaseServices();
-    expect(services).toEqual({
-      app: { name: 'app' },
-      auth: { name: 'auth' },
-      db: { name: 'db' },
-      storage: { name: 'storage' },
-    });
+    expect(services).toEqual({ app: { name: 'app' }, auth: { name: 'auth' } });
     expect(getFirebaseServices()).toBe(services);
     expect(firebase.initializeApp).toHaveBeenCalledOnce();
+    // No storage bucket: nothing in the browser uses Storage any more.
+    expect(firebase.initializeApp).toHaveBeenCalledWith({
+      apiKey: 'api-key',
+      authDomain: 'project-id.firebaseapp.com',
+      projectId: 'project-id',
+      messagingSenderId: undefined,
+      appId: 'app-id',
+    });
 
     vi.stubGlobal('navigator', undefined);
     expect((await load())()).not.toBeNull();
@@ -278,22 +261,42 @@ describe('getFirebaseServices', () => {
     expect(firebase.initializeApp).toHaveBeenCalledTimes(3);
   });
 
-  it('logs Firestore traffic for the session after ?fsdebug=1, until ?fsdebug=0', async () => {
-    (await load())();
-    expect(firebase.setLogLevel).not.toHaveBeenCalled();
+  it('never loads the Firestore or Storage SDK', async () => {
+    const getFirebaseServices = await load();
+    expect(getFirebaseServices()).not.toBeNull();
+    expect(firebase.loaded).toEqual([]);
+  });
+});
+
+describe('firestoreDebugRequested', () => {
+  // cloud-api.ts asks before logging each /api/cloud call; the module keeps no state of its own.
+  async function requested() {
+    vi.resetModules();
+    return (await import('@/lib/firebase-client')).firestoreDebugRequested();
+  }
+
+  beforeEach(() => {
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '/');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('stays off until ?fsdebug=1, then lasts the session until ?fsdebug=0', async () => {
+    expect(await requested()).toBe(false);
 
     window.history.replaceState(null, '', '/exams/law/114/3?fsdebug=1');
-    (await load())();
-    expect(firebase.setLogLevel).toHaveBeenCalledWith('debug');
+    expect(await requested()).toBe(true);
     expect(sessionStorage.getItem('shaneweb:fsdebug')).toBe('1');
 
     window.history.replaceState(null, '', '/exams');
-    (await load())();
-    expect(firebase.setLogLevel).toHaveBeenCalledTimes(2);
+    expect(await requested()).toBe(true);
 
     window.history.replaceState(null, '', '/exams?fsdebug=0');
-    (await load())();
-    expect(firebase.setLogLevel).toHaveBeenCalledTimes(2);
+    expect(await requested()).toBe(false);
     expect(sessionStorage.getItem('shaneweb:fsdebug')).toBeNull();
   });
 
@@ -304,11 +307,9 @@ describe('getFirebaseServices', () => {
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(blocked);
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(blocked);
     window.history.replaceState(null, '', '/?fsdebug=1');
-    expect((await load())()).not.toBeNull();
-    expect(firebase.setLogLevel).toHaveBeenCalledWith('debug');
+    expect(await requested()).toBe(true);
 
     window.history.replaceState(null, '', '/');
-    expect((await load())()).not.toBeNull();
-    expect(firebase.setLogLevel).toHaveBeenCalledOnce();
+    expect(await requested()).toBe(false);
   });
 });

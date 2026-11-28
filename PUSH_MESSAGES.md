@@ -14,7 +14,7 @@ firebase deploy --only firestore:indexes --project shaneweb
 
 若 Console 已有其他複合索引，保留它們；不要答應刪除不在本機檔案內的既有索引。
 
-伺服器讀寫不受 Firestore 規則限制。等所有功能都改走伺服器、舊版頁面也都重新整理過（約 1–2 天）後，規則才會改成全部拒絕；在那之前保留現在的規則，讓還開著的舊版頁面照常運作。這次程式修改不會自動發布 Firebase 規則。
+伺服器讀寫不受 Firestore 規則限制。專案裡的 `firestore.rules`、`storage.rules` 已改成拒絕瀏覽器的一切讀寫，但要等新版網站上線 1–2 天、還開著的舊版頁面都重新整理過後才發布（`firebase deploy --only firestore:rules --project shaneweb`；Storage 的規則另外用 `--only storage` 發布，原因見 README 第 5 節第 7 步）；在那之前 Console 上的舊規則讓舊版頁面照常收公告、送回條。程式修改不會自動發布 Firebase 規則，完整的上線順序見 [src/firebase/README.md](src/firebase/README.md)。
 
 若網站比金鑰或索引先上線，當時已開著的頁面收不到公告，也不會一直重試，要重新整理（或斷線後再連上）才會開始接收；之後新開的頁面不受影響。GA 使用既有 `NEXT_PUBLIC_GA_MEASUREMENT_ID`。
 
@@ -81,9 +81,14 @@ Firebase Console → Firestore Database → 資料 → 建立集合 `pushMessage
 npm run typecheck
 npx vitest run src/lib/push-messages.test.ts src/lib/push-messages-api.test.ts src/components/push-messages.test.tsx src/server/cloud/announcements.test.ts src/lib/analytics.test.ts
 # 需要 Firebase CLI 與 Java 21，只使用 demo 專案及 127.0.0.1:8089
+# 公告清單、回條與人次在伺服器上的檢查
 npm run test:api-emulator
-# 舊版頁面仍在使用的規則；規則改成全部拒絕時一起移除
-npm run test:push-rules
+# 規則拒絕瀏覽器的一切讀寫，包括公告、回條與 stats
+npm run test:rules
+# 另開 Next 伺服器（port 3300，再加 Auth 模擬器 127.0.0.1:9099），以真正的 HTTP 檢查公告清單的快取標頭與回條
+SMOKE_MODE=dev npm run test:api-smoke
+# next dev 同一個資料夾只能開一個：npm run dev 開著時，改用正式版的建置
+npm run build && SMOKE_MODE=start npm run test:api-smoke
 ```
 
 本機開發與 e2e 沒有 Firebase 設定時，網站不會檢查公告，也不會呼叫 `/api/cloud`。Storybook：`Components/基礎 UI/PushMessageToast`，使用示範文字、不連 Firebase。部署後仍需以兩個瀏覽器實測：一般模式不能收到 test；test → live 兩邊均能收到；已讀重整不重複；到期自動消失；GA DebugView 與 Console 計數各自正確。

@@ -1,13 +1,17 @@
 rules_version = '2';
 
+// Every client is refused. The site no longer uses Cloud Storage (shared posts are text only),
+// and an open bucket would be outside the hard daily cap the server keeps for Firestore. Token
+// download URLs of old post images reportedly skip these rules: see src/firebase/README.md.
+//
+// Publish right after firestore.rules, 1-2 days AFTER the /api/cloud version of the site is
+// live, with its own command (firebase deploy --only storage): on Spark the CLI may not reach
+// the bucket, and then this goes out right after the upgrade to Blaze, before anything else.
+// To go back: git show 09cbca4e:storage.rules.
 service firebase.storage {
   match /b/{bucket}/o {
-    match /discussion-images/{userId}/{postId}/{imageId} {
-      allow read: if true;
-      allow write: if request.auth != null
-        && request.auth.uid == userId
-        && request.resource.size <= 2 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*');
+    match /{allPaths=**} {
+      allow read, write: if false;
     }
   }
 }

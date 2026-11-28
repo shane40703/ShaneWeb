@@ -1,23 +1,17 @@
 import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, type Auth } from 'firebase/auth';
-import { getFirestore, setLogLevel, type Firestore } from 'firebase/firestore';
-import { getStorage, type FirebaseStorage } from 'firebase/storage';
 
+/**
+ * Only Google sign-in runs in the browser. Firestore is reached through the site's /api/cloud
+ * alone (cloud-api.ts), whose server counts every operation against the daily cap; the rules
+ * refuse the browser everything.
+ */
 export interface FirebaseServices {
   app: FirebaseApp;
   auth: Auth;
-  db: Firestore;
-  storage: FirebaseStorage;
 }
 
 let services: FirebaseServices | null | undefined;
-
-export function resolveFirebaseStorageBucket(
-  projectId: string | undefined,
-  configuredBucket: string | undefined,
-) {
-  return configuredBucket?.trim() || (projectId ? `${projectId}.firebasestorage.app` : undefined);
-}
 
 /**
  * Google sign-in runs on this site's own /__/auth/, which next.config.ts forwards to Firebase.
@@ -44,9 +38,9 @@ export function firebaseConfigurationAvailable() {
 }
 
 /**
- * Crawlers that run JavaScript render the sitemap's question pages with no saved state, and
- * firestore.googleapis.com has no robots.txt: each render would pay for fresh listeners and
- * even count as a new announcement reader. No bare "bot": phones such as CUBOT_P30 have it.
+ * Crawlers that run JavaScript render the sitemap's question pages with no saved state: each
+ * render would ask /api/cloud for the same announcements and posts again, and even count as a
+ * new announcement reader. No bare "bot": phones such as CUBOT_P30 have it.
  */
 const CRAWLER_TOKENS = [
   'googlebot', 'google-inspectiontool', 'googleother', 'storebot-google', 'adsbot-google',
@@ -85,9 +79,9 @@ export function firebaseRunsHere() {
 const FIRESTORE_DEBUG_KEY = 'shaneweb:fsdebug';
 
 /**
- * ?fsdebug=1 logs every Firestore listen target, resume token and received document to the
- * console for the rest of this tab's session, to measure reads; ?fsdebug=0 turns it off.
- * cloud-api.ts logs each /api/cloud call and its counted cost under the same switch.
+ * ?fsdebug=1 makes cloud-api.ts log every /api/cloud call, its status and the Firestore cost the
+ * server counted for it, for the rest of this tab's session, to measure reads; ?fsdebug=0 turns
+ * it off.
  */
 export function firestoreDebugRequested() {
   if (typeof window === 'undefined') return false;
@@ -104,12 +98,11 @@ export function firestoreDebugRequested() {
 
 export function getFirebaseServices(): FirebaseServices | null {
   if (services !== undefined) return services;
-  // Before initializeApp, so a crawler never starts Auth, Firestore or Storage.
+  // Before initializeApp: a crawler never starts Auth, and so never calls /api/cloud.
   if (!firebaseRunsHere()) {
     services = null;
     return services;
   }
-  if (firestoreDebugRequested()) setLogLevel('debug');
 
   const app = getApps().length
     ? getApp()
@@ -117,18 +110,9 @@ export function getFirebaseServices(): FirebaseServices | null {
         apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
         authDomain: resolveFirebaseAuthDomain(process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN),
         projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
-        storageBucket: resolveFirebaseStorageBucket(
-          process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
-          process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
-        ),
         messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
         appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
       });
-  services = {
-    app,
-    auth: getAuth(app),
-    db: getFirestore(app),
-    storage: getStorage(app),
-  };
+  services = { app, auth: getAuth(app) };
   return services;
 }

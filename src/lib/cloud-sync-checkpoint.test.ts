@@ -11,7 +11,6 @@ import {
   parseCloudSyncCheckpoint,
   parseDeletionLog,
   saveCloudSyncCheckpoint,
-  syncedAtMillis,
   withDeletions,
   type CloudSyncCheckpoint,
 } from '@/lib/cloud-sync-checkpoint';
@@ -438,23 +437,6 @@ describe('cloud sync checkpoint', () => {
         cloudSyncCheckpointIsValid(checkpoint(), { ...local, noteUpdatedAt: {} }),
       ).toBe(false);
     });
-  });
-
-  it('reads server timestamps in whole ms, rounded down', () => {
-    // A Timestamp as any Firestore SDK hands it over: seconds and nanoseconds.
-    expect(syncedAtMillis({ seconds: 1_700_000_000, nanoseconds: 123_999_999 })).toBe(
-      1_700_000_000_123,
-    );
-    expect(syncedAtMillis({ seconds: 2, nanoseconds: 0 })).toBe(2_000);
-    // A pending serverTimestamp() reads back as null.
-    expect(syncedAtMillis(null)).toBeNull();
-    expect(syncedAtMillis('2026-11-12T10:00:00.000Z')).toBeNull();
-    expect(syncedAtMillis({ seconds: 1.5 })).toBeNull();
-    // Rounded down, a query from the result still includes the record.
-    const exact = { seconds: 1_700_000_000, nanoseconds: 999_999 };
-    expect(syncedAtMillis(exact)! * 1e6 <= exact.seconds * 1e9 + exact.nanoseconds).toBe(
-      true,
-    );
   });
 
   it('parses only what it would save', () => {

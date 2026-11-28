@@ -23,9 +23,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
-    "test:push-rules": "firebase emulators:exec --only firestore --project demo-shane-push --config firebase.emulator.json 'tsx --test scripts/test-push-rules.ts'",
-    "test:sync-emulator": "firebase emulators:exec --only firestore --project demo-shane-sync --config firebase.emulator.json 'tsx --test scripts/test-cloud-sync-incremental.ts'",
-    "test:api-emulator": "firebase emulators:exec --only firestore --project demo-shane-api --config firebase.emulator.json 'tsx --test scripts/test-api-*.ts'",
+    "test:rules": "firebase emulators:exec --only firestore --project demo-shane-rules --config firebase.emulator.json 'tsx --test scripts/test-rules.ts'",
+    "test:api-emulator": "firebase emulators:exec --only firestore --project demo-shane-api --config firebase.emulator.json 'tsx --test scripts/test-api-emulator.ts scripts/test-api-announcements.ts scripts/test-api-discussions.ts scripts/test-api-records.ts scripts/test-api-settings.ts'",
+    "test:api-smoke": "firebase emulators:exec --only firestore,auth --project demo-shane-smoke --config firebase.emulator.json 'tsx scripts/test-api-smoke.ts'",
     "storybook": "storybook dev -p 6006",
     "build-storybook": "storybook build"
   },

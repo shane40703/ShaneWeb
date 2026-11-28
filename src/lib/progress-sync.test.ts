@@ -238,7 +238,7 @@ describe('cross-device unfinished practice', () => {
     const report = vi.fn();
     mount(storage, { ...cloud.transport, write }, 'user', report);
     await settle();
-    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'error' }));
+    expect(report).toHaveBeenLastCalledWith({ status: 'error', error: '未完成作答暫時無法同步，進度仍保存在本機，稍後會自動再試。' });
     expect(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)).not.toBeNull();
     window.dispatchEvent(new Event('focus'));
     await vi.advanceTimersByTimeAsync(59_999);
@@ -269,7 +269,7 @@ describe('cross-device unfinished practice', () => {
     // Tries at 0, 1, 3, 7, 15 and 31 minutes; the next pause is capped at 30 minutes.
     expect(write).toHaveBeenCalledTimes(6);
     expect(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)).not.toBeNull();
-    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'error' }));
+    expect(report).toHaveBeenLastCalledWith({ status: 'error', error: '未完成作答暫時無法同步，進度仍保存在本機，稍後會自動再試。' });
   });
 
   it('retries a write that had no network at once when back online or on 立即同步', async () => {
