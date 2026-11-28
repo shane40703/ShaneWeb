@@ -83,7 +83,7 @@ paper_download 製作出一份紙本練習卷
 
 ### 站內公告
 
-`push_delivered`：公告實際顯示並成功回報 Firestore；`push_read`：按已讀且成功回報。所有公告共用事件名稱，以事件計數加總；每個瀏覽器、文件、test/live 階段去重。不送公告 ID、文字或隨機瀏覽器代碼。
+`push_delivered`：公告實際顯示，並由網站的伺服器成功記入 Firestore 的人次；`push_read`：按已讀且成功記入。所有公告共用事件名稱，以事件計數加總；每個瀏覽器、文件、test/live 階段去重。不送公告 ID、文字或隨機瀏覽器代碼。
 
 測試公告事件單獨帶 `debug_mode: true`，正式公告完全省略此參數。需由管理者另在 GA4 啟用「開發人員流量」排除篩選器，才能排除正式報表；不會由程式自動設定。操作和統計限制見 [PUSH_MESSAGES.md](PUSH_MESSAGES.md)。
 

@@ -160,9 +160,28 @@ describe('cloud router', () => {
     );
   });
 
-  it('serves only GET /sync/marker in this step', () => {
-    expect(announcementRoutes).toEqual([]);
-    expect(discussionRoutes).toEqual([]);
+  it('registers the announcement, discussion and sync routes', () => {
+    expect(
+      announcementRoutes.map(({ path, route }) => `${route.methods.join(',')} ${path}`),
+    ).toEqual([
+      'GET /announcements',
+      'GET /announcements/test',
+      'POST /announcements/receipt',
+    ]);
+    expect(
+      discussionRoutes.map(({ path, route }) => `${route.methods.join(',')} ${path}`),
+    ).toEqual([
+      'GET /discussions/paper/:subject/:year',
+      'GET /discussions/question/:questionId/reactions',
+      'POST /discussions/my-reports',
+      'POST /discussions/posts',
+      'POST /discussions/share',
+      'PATCH,DELETE /discussions/posts/:postId',
+      'POST /discussions/posts/:postId/replies',
+      'DELETE /discussions/posts/:postId/replies/:replyId',
+      'PUT,DELETE /discussions/posts/:postId/like',
+      'PUT /discussions/posts/:postId/report',
+    ]);
     expect(
       syncRoutes.map(({ path, route }) => `${route.methods.join(',')} ${path}`),
     ).toEqual(['GET /sync/marker']);

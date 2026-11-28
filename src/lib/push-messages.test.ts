@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { deferPushReceipt, duePushReceipts, getPushReceipt, hurryTransientPushReceipts, parsePushMessage, pendingPushReceipts, pushBrowserId, pushRetryDelay, pushTestMode, PUSH_RECEIPT_PREFIX, savePushReceipt, type PushMessage } from './push-messages';
+import { deferPushReceipt, duePushReceipts, getPushReceipt, hurryTransientPushReceipts, parsePushMessage, parsePushMessageJson, pendingPushReceipts, pushBrowserId, pushRetryDelay, pushServerWait, pushTestMode, PUSH_RECEIPT_PREFIX, savePushReceipt, type PushMessage } from './push-messages';
 
 const message: PushMessage = { id: 'notice', status: 'test', message: '公告內容', expiresAt: Date.now() + 60_000 };
 beforeEach(() => { localStorage.clear(); });
@@ -11,6 +11,16 @@ describe('push message validation and local journal', () => {
       expect(parsePushMessage('id', { ...data, ...change }, 100)).toBeNull();
     }
     expect(parsePushMessage('id', data, 200)).toBeNull();
+  });
+  it("checks the API's JSON the same way, with expiresAt in epoch ms and nothing else passed on", () => {
+    const json = { id: 'id', status: 'test', message: ' 公告內容 ', expiresAt: 200, delivered: 5 };
+    expect(parsePushMessageJson(json, 100)).toEqual({ id: 'id', status: 'test', message: '公告內容', expiresAt: 200 });
+    for (const change of [{ status: undefined }, { status: 'LIVE' }, { message: '  ' }, { message: 'x'.repeat(2001) }, { expiresAt: '2099-01-01' },
+      { expiresAt: Number.NaN }, { expiresAt: { toMillis: () => 200 } }, { id: '' }, { id: 7 }]) {
+      expect(parsePushMessageJson({ ...json, ...change }, 100)).toBeNull();
+    }
+    expect(parsePushMessageJson(json, 200)).toBeNull();
+    for (const value of [null, undefined, 'notice', 5, []]) expect(parsePushMessageJson(value, 100)).toBeNull();
   });
   it('remembers only the explicit test URL choices', () => {
     expect(pushTestMode('')).toBe(false);
@@ -129,5 +139,22 @@ describe('receipt backoff', () => {
     expect(deferPushReceipt(flaky, 'unavailable', now + MINUTE)).toMatchObject({ failures: 4, retryAt: now + 9 * MINUTE });
     // A success ends the wait and its kind with it.
     expect(savePushReceipt(flaky, true, false)).toEqual({ ...flaky, message: '', read: true, pending: false });
+  });
+  it("waits for the server's retry time as well, but never longer than the code's longest wait", () => {
+    const spent = { ...notice, id: 'spent' };
+    const denied = { ...notice, id: 'denied-later' };
+    savePushReceipt(spent, false);
+    savePushReceipt(denied, false);
+    // Budget spent until the reset hours away: the hour such a failure may wait at most, not a minute.
+    expect(deferPushReceipt(spent, 'resource-exhausted', now, { retryAt: now + 8 * HOUR })).toMatchObject({ failures: 1, retryAt: now + HOUR, network: false });
+    // Rate limited for 30 s more: the 2-minute wait is longer anyway.
+    expect(deferPushReceipt(spent, 'resource-exhausted', now, { retryAt: now + 30_000 })).toMatchObject({ failures: 2, retryAt: now + 2 * MINUTE });
+    expect(deferPushReceipt(denied, 'permission-denied', now, { retryAt: now + 3 * HOUR })).toMatchObject({ retryAt: now + 3 * HOUR });
+    expect(deferPushReceipt(denied, 'permission-denied', now, { retryAt: now + 72 * HOUR })).toMatchObject({ failures: 2, retryAt: now + 24 * HOUR });
+    // No time, a past one, or nonsense: the code's own wait.
+    for (const cause of [undefined, null, new Error('x'), { retryAt: now - 1 }, { retryAt: 'soon' }, { retryAt: Number.POSITIVE_INFINITY }]) {
+      expect(pushServerWait(cause, HOUR, now)).toBe(0);
+    }
+    expect(pushServerWait({ retryAt: now + 5 * MINUTE }, HOUR, now)).toBe(5 * MINUTE);
   });
 });

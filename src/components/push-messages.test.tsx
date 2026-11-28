@@ -2,10 +2,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PushMessages } from './push-messages';
 import { type PushMessage, deferPushReceipt, getPushReceipt, savePushReceipt, pushKey, PUSH_MODE_KEY, PUSH_RECEIPT_PREFIX } from '@/lib/push-messages';
-import type { PushTransport } from '@/lib/push-messages-firestore';
+import type { PushTransport } from '@/lib/push-transport';
 import { useQuizBodyShortcuts } from '@/features/practice/quiz-keyboard';
 
-vi.mock('@/lib/firebase-client', () => ({ getFirebaseServices: () => null }));
+// Null: Firebase does not run here (no configuration, or a crawler).
+const firebase = vi.hoisted(() => ({ services: null as null | { auth: { currentUser: null } } }));
+vi.mock('@/lib/firebase-client', () => ({ getFirebaseServices: () => firebase.services, firestoreDebugRequested: () => false }));
 vi.mock('@/lib/analytics', () => ({ trackPush: vi.fn() }));
 import { trackPush } from '@/lib/analytics';
 
@@ -16,10 +18,11 @@ let emit: (messages: PushMessage[], fromCache?: boolean) => void;
 let fail: (reason?: unknown) => void;
 let transport: PushTransport;
 let message: PushMessage;
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
+  firebase.services = null;
   message = { id: crypto.randomUUID(), status: 'live', message: '新的網站公告', expiresAt: Date.now() + 60_000 };
   const seen = new Map<string, boolean>();
   transport = {
@@ -302,7 +305,7 @@ describe('Firestore traffic guards', () => {
     failThenWait(30_000);
     failThenWait(60_000);
   });
-  it('stops re-subscribing after a missing index or undeployed rules until going online', () => {
+  it('stops re-subscribing after a failure no timer can fix (no server key, a refusal) until going online', () => {
     vi.useFakeTimers();
     render(<PushMessages transport={transport} />);
     const subscribe = vi.mocked(transport.subscribe);
@@ -325,6 +328,19 @@ describe('Firestore traffic guards', () => {
     act(() => { vi.advanceTimersByTime(1); });
     expect(subscribe).toHaveBeenCalledTimes(calls + 1);
   });
+  it('keeps the notice through a passing failure and its retry, and takes it down for one no timer can fix', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(<PushMessages transport={transport} />);
+    act(() => emit([message]));
+    await screen.findByText(message.message);
+    act(() => fail(Object.assign(new Error('timeout'), { code: 'deadline-exceeded' })));
+    expect(screen.getByText(message.message)).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(transport.subscribe).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(message.message)).toBeInTheDocument();
+    act(() => fail(Object.assign(new Error('refused'), { code: 'permission-denied' })));
+    expect(screen.queryByText(message.message)).not.toBeInTheDocument();
+  });
   it('re-subscribes on going online only while the listener is failing', () => {
     render(<PushMessages transport={transport} />);
     const subscribe = vi.mocked(transport.subscribe);
@@ -337,5 +353,71 @@ describe('Firestore traffic guards', () => {
     expect(subscribe).toHaveBeenCalledTimes(2);
     fireEvent(window, new Event('online'));
     expect(subscribe).toHaveBeenCalledTimes(2);
+  });
+  it("waits longer for a rate limit or a spent budget, and for the server's retry time up to 30 minutes", () => {
+    vi.useFakeTimers();
+    render(<PushMessages transport={transport} />);
+    const subscribe = vi.mocked(transport.subscribe);
+    const failThenWait = (reason: unknown, wait: number) => {
+      const calls = subscribe.mock.calls.length;
+      act(() => fail(reason));
+      act(() => { vi.advanceTimersByTime(wait - 1); });
+      expect(subscribe).toHaveBeenCalledTimes(calls);
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(subscribe).toHaveBeenCalledTimes(calls + 1);
+    };
+    // Rate limited for the rest of a minute: 5 minutes, doubling.
+    failThenWait({ code: 'resource-exhausted', reason: 'rate-limited', retryAt: Date.now() + 40_000 }, 5 * MINUTE);
+    failThenWait({ code: 'resource-exhausted', reason: 'rate-limited', retryAt: Date.now() + 40_000 }, 10 * MINUTE);
+    // Spent until the reset at Pacific midnight: the longest wait at once, so a raised limit still shows within it.
+    failThenWait({ code: 'resource-exhausted', reason: 'daily-budget', retryAt: Date.now() + 8 * HOUR }, 30 * MINUTE);
+    failThenWait({ code: 'resource-exhausted', reason: 'daily-budget', retryAt: Date.now() + 8 * HOUR }, 30 * MINUTE);
+  });
+  it("reports a receipt again no sooner than the server's retry time, within its longest wait", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    message = { ...message, expiresAt: Date.now() + DAY };
+    vi.mocked(transport.record).mockRejectedValueOnce(Object.assign(new Error('spent'), { code: 'resource-exhausted', reason: 'daily-budget', retryAt: Date.now() + 8 * HOUR }));
+    render(<PushMessages transport={transport} />);
+    act(() => emit([message]));
+    await screen.findByText(message.message);
+    await waitFor(() => expect(getPushReceipt(message)).toMatchObject({ pending: true, failures: 1, network: false }));
+    // An exhausted budget alone would wait a minute; the server asked for longer, so the hour it may wait at most.
+    expect(getPushReceipt(message)!.retryAt! - Date.now()).toBeGreaterThan(HOUR - MINUTE);
+    await act(() => vi.advanceTimersByTimeAsync(HOUR - 2 * MINUTE));
+    expect(transport.record).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(2 * MINUTE));
+    await waitFor(() => expect(trackPush).toHaveBeenCalledWith('push_delivered', 'live'));
+    expect(transport.record).toHaveBeenCalledTimes(2);
+  });
+});
+describe('announcements through the site API', () => {
+  let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
+  beforeEach(() => {
+    fetchMock = vi.fn<typeof fetch>(async (url) => new Response(JSON.stringify(String(url).endsWith('/receipt')
+      ? { delivered: true, read: false, alreadyRead: false } : { messages: [message] }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  });
+  it('asks nothing where Firebase does not run, and test mode says the announcements are unavailable', async () => {
+    render(<PushMessages search="push_test=1" />);
+    expect(screen.getByText('測試模式 · 公告連線失敗，將重試')).toBeInTheDocument();
+    await act(async () => {});
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it('polls the live list where Firebase runs, shows the notice and reports it once', async () => {
+    firebase.services = { auth: { currentUser: null } };
+    render(<PushMessages />);
+    expect(await screen.findByText(message.message)).toBeInTheDocument();
+    await waitFor(() => expect(trackPush).toHaveBeenCalledWith('push_delivered', 'live'));
+    expect(fetchMock.mock.calls.map(([url, init]) => `${init?.method} ${String(url)}`))
+      .toEqual(['GET /api/cloud/announcements', 'POST /api/cloud/announcements/receipt']);
+    expect(getPushReceipt(message)).toEqual({ ...message, message: '', read: false, pending: false });
+  });
+  it('polls the test list in test mode', async () => {
+    firebase.services = { auth: { currentUser: null } };
+    render(<PushMessages search="push_test=1" />);
+    await screen.findByText(message.message);
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/cloud/announcements/test');
+    expect(screen.getByText('測試模式')).toBeInTheDocument();
   });
 });

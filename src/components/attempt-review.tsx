@@ -23,6 +23,7 @@ import {
   formatCorrectAnswer,
   isQuestionCorrect,
 } from '@/lib/study';
+import { discussionPausedMessage } from '@/lib/discussion-posts';
 import {
   useDiscussionPublisher,
   useSharedDiscussions,
@@ -193,9 +194,9 @@ function ReviewOptions({ question, selected }: { question: ReviewQuestion; selec
 }
 
 function ReviewDiscussion({ question }: { question: ReviewQuestion }) {
-  // A listener per row made every result view cost a read per question, so a row starts
-  // reading on its first open while the built-in explanation shows at once. It stays
-  // subscribed when collapsed, as ReviewOptions keeps its editor, so reopening is free.
+  // Reading per row made every result view cost a read per question, so a row starts
+  // reading on its first open while the built-in explanation shows at once. It keeps its read
+  // when collapsed, as ReviewOptions keeps its editor, so reopening is free.
   const [open, setOpen] = useState(false);
   const [opened, setOpened] = useState(false);
 
@@ -221,7 +222,8 @@ function ReviewDiscussionContent({
   open: boolean;
 }) {
   // Only post text and images show here, so replies, likes and reports are not read.
-  // Reads start on open, when the cache may answer first, so "none" waits for the server.
+  // Reads start on open, when an earlier read of the paper may show first, so "none" waits
+  // for a new one.
   const shared = useSharedDiscussions(question.id, {
     reactions: false,
     waitForServer: true,
@@ -347,8 +349,11 @@ export function ReviewNoteEditor({ question }: { question: ReviewQuestion }) {
         onChange={setImages}
         label="上傳筆記圖片"
       />
+      {discussion.paused && discussion.pausedUntil != null ? (
+        <small role="status">{discussionPausedMessage(discussion.pausedUntil)}</small>
+      ) : null}
       <footer>
-        <Button disabled={sharing} onClick={() => void shareNote()}>
+        <Button disabled={sharing || discussion.paused} onClick={() => void shareNote()}>
           <IconMessages size={16} stroke={2} aria-hidden="true" />
           {sharing ? '正在分享…' : '分享到討論版'}
         </Button>

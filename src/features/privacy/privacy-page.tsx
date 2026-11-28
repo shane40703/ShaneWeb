@@ -6,7 +6,7 @@ export function PrivacyPage() {
     <div className={styles.page}>
       <article className={styles.panel}>
         <header className={styles.section}>
-          <p className={styles.updated}>最後更新：115 年 11 月 12 日</p>
+          <p className={styles.updated}>最後更新：115 年 11 月 28 日</p>
           <p>這裡說明本站會保存哪些資料、存在哪裡，以及使用統計怎麼運作。</p>
         </header>
 
@@ -22,7 +22,7 @@ export function PrivacyPage() {
           <p>
             使用 Google 登入後，作答紀錄、文字筆記、難題標記以及字體大小和配色設定會同步到
             Firebase（Google
-            的雲端服務），讓你在其他裝置繼續使用。其他使用者看不到這些資料。筆記裡的圖片平常只存在瀏覽器，不會同步；把筆記分享到討論版時，圖片會一起上傳並公開顯示。
+            的雲端服務），讓你在其他裝置繼續使用。其他使用者看不到這些資料。筆記裡的圖片只存在瀏覽器，不會同步；把筆記分享到討論版時也只分享文字，圖片不會上傳。
           </p>
           <p>
             登入時，Firebase 會保存你 Google 帳號的
@@ -41,8 +41,8 @@ export function PrivacyPage() {
         <section className={styles.section}>
           <h2>網站公告</h2>
           <p>
-            網站開啟時會接收即時公告。本機保存公告已讀狀態與隨機產生的瀏覽器代碼；Firebase
-            保存該代碼對應的公告顯示、已讀紀錄及總人次，不連結你的 Google 帳號。這些紀錄用於避免重複計數。
+            網站開啟時會定期檢查公告。本機保存公告已讀狀態與隨機產生的瀏覽器代碼；網站的伺服器把該代碼對應的公告顯示、已讀紀錄及總人次存在
+            Firebase，不連結你的 Google 帳號。這些紀錄用於避免重複計數。
             換裝置或清除瀏覽器資料可能重新計數。公告與總數可公開讀取，個別紀錄無法列出清單。
           </p>
         </section>

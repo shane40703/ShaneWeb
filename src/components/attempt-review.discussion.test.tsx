@@ -2,22 +2,13 @@ import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AttemptReview } from '@/components/attempt-review';
 import { ToastProvider } from '@/components/ui/ui';
+import type { DiscussionPostDto } from '@/lib/discussion-posts';
+import { forgetSharedDiscussions } from '@/lib/shared-discussions';
 import type { QuizAttempt } from '@/lib/types';
 import { AppStateProvider } from '@/state/app-state';
+import { settleCloud, stubCloudFetch, type CloudFetchStub } from '@/test/cloud-fetch';
 
-type Constraint = { field: string; op: string; value: unknown };
-type Listener = {
-  path: string;
-  constraints: Constraint[];
-  options?: { includeMetadataChanges?: boolean };
-  next: (snapshot: unknown) => void;
-  error: (reason: unknown) => void;
-  active: boolean;
-};
-
-// Every onSnapshot is recorded with its target, and the test decides when the server answers.
-const firestore = vi.hoisted(() => ({ listeners: [] as Listener[] }));
-// Signed in, so reading reactions would also open a report listener per post.
+// Signed in, so reading reactions would also ask for this reader's reports.
 const cloud = vi.hoisted(() => ({
   value: { user: { uid: 'reader-1' }, signIn: async () => {} },
 }));
@@ -25,58 +16,14 @@ const cloud = vi.hoisted(() => ({
 vi.mock('@/lib/firebase-client', () => ({
   firebaseConfigurationAvailable: () => true,
   firebaseRunsHere: () => true,
-  getFirebaseServices: () => ({ db: {}, auth: {} }),
+  getFirebaseServices: () => ({
+    auth: { currentUser: { uid: 'reader-1', getIdToken: async () => 'token-reader-1' } },
+  }),
+  firestoreDebugRequested: () => false,
 }));
 vi.mock('@/components/cloud-sync-provider', () => ({
   useOptionalCloudSync: () => cloud.value,
 }));
-vi.mock('firebase/storage', () => ({
-  getDownloadURL: vi.fn(),
-  ref: vi.fn(),
-  uploadString: vi.fn(),
-}));
-vi.mock('firebase/firestore', () => {
-  const target = (_db: unknown, ...path: string[]) => ({
-    path: path.join('/'),
-    constraints: [] as Constraint[],
-  });
-  return {
-    collection: target,
-    doc: target,
-    where: (field: string, op: string, value: unknown) => ({ field, op, value }),
-    query: (base: { path: string }, ...constraints: Constraint[]) => ({
-      path: base.path,
-      constraints,
-    }),
-    onSnapshot: (
-      { path, constraints }: { path: string; constraints: Constraint[] },
-      ...args: unknown[]
-    ) => {
-      // As in the SDK, the options object before the callbacks is optional.
-      const options =
-        typeof args[0] === 'function' ? undefined : (args.shift() as Listener['options']);
-      const [next, error] = args as [Listener['next'], Listener['error']];
-      const listener: Listener = {
-        path,
-        constraints,
-        options,
-        next,
-        error,
-        active: true,
-      };
-      firestore.listeners.push(listener);
-      return () => {
-        listener.active = false;
-      };
-    },
-    addDoc: vi.fn(),
-    deleteDoc: vi.fn(),
-    getDocs: vi.fn(),
-    serverTimestamp: vi.fn(),
-    setDoc: vi.fn(),
-    updateDoc: vi.fn(),
-  };
-});
 
 const options = ['選項 A', '選項 B', '選項 C', '選項 D'];
 const questions = [
@@ -123,7 +70,9 @@ const attempt: QuizAttempt = {
   unansweredCount: 0,
 };
 
-const readFailure = '無法讀取共享投稿，請確認 Firestore 規則與網路連線。';
+const readFailure = '無法讀取共享投稿，請檢查網路連線後重試。';
+const PAPER = '/discussions/paper/law/114';
+let api: CloudFetchStub;
 
 function renderReview() {
   const view = render(
@@ -133,70 +82,72 @@ function renderReview() {
       </AppStateProvider>
     </ToastProvider>,
   );
-  return (questionId: string) =>
+  const row = (questionId: string) =>
     within(
       view.container.querySelector<HTMLElement>(`[data-question-id="${questionId}"]`)!,
     );
+  return { row, unmount: view.unmount };
 }
 
-const discussionListeners = () =>
-  firestore.listeners.filter((listener) => listener.path.startsWith('discussionPosts'));
+function post(id: string, questionId: string, content: string): DiscussionPostDto {
+  return {
+    id,
+    questionId,
+    type: 'explanation',
+    content,
+    images: [],
+    createdAt: '2026-11-01T00:00:00.000Z',
+    // One author per post: a second explanation by the same author is folded away.
+    authorId: `author-of-${id}`,
+    authorName: '匿名使用者',
+  };
+}
 
-const postsTarget = (questionId: string) => ({
-  path: 'discussionPosts',
-  constraints: [{ field: 'questionId', op: '==', value: questionId }],
-});
-
-const postsListener = (questionId: string) =>
-  discussionListeners().find(
-    (listener) =>
-      listener.path === 'discussionPosts' &&
-      listener.constraints.some((constraint) => constraint.value === questionId),
-  );
-
-// The server answers unless `fromCache` says the device's cache answered on its own.
-function answerPosts(
-  questionId: string,
-  posts: Array<{ id: string; content: string }>,
-  { fromCache = false } = {},
-) {
+const answerPaper = (posts: DiscussionPostDto[]) =>
   act(() =>
-    postsListener(questionId)!.next({
-      size: posts.length,
-      metadata: { fromCache, hasPendingWrites: false },
-      docs: posts.map((post) => ({
-        id: post.id,
-        data: () => ({
-          questionId,
-          type: 'explanation',
-          content: post.content,
-          // One author per post: a second explanation by the same author is folded away.
-          authorId: `author-of-${post.id}`,
-          createdAt: { toDate: () => new Date('2026-11-01T00:00:00.000Z') },
-        }),
-      })),
+    api.answer('GET', PAPER, {
+      prefix: 'law-114-',
+      questionIds: [...new Set(posts.map((item) => item.questionId))],
+      posts,
     }),
   );
+
+const open = (row: ReturnType<typeof renderReview>['row'], questionId: string) =>
+  fireEvent.click(row(questionId).getByRole('button', { name: '顯示詳解與討論' }));
+
+/** Opens the first row and reads its paper, then leaves the page, as an earlier view would. */
+async function readPaperEarlier(posts: DiscussionPostDto[]) {
+  const earlier = renderReview();
+  open(earlier.row, 'law-114-01');
+  await answerPaper(posts);
+  earlier.unmount();
 }
 
 describe('AttemptReview discussion reads', () => {
   beforeEach(() => {
-    firestore.listeners.length = 0;
+    forgetSharedDiscussions();
+    window.sessionStorage.clear();
+    api = stubCloudFetch();
   });
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    forgetSharedDiscussions();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
-  it('lists every question without opening a discussion listener', () => {
-    const row = renderReview();
+  it('lists every question without reading any discussion', () => {
+    const { row } = renderReview();
 
     expect(
       row('law-114-03').getByRole('button', { name: '顯示詳解與討論' }),
     ).toBeVisible();
-    expect(discussionListeners()).toEqual([]);
+    expect(api.calls).toEqual([]);
   });
 
   it('shows the built-in explanation and a loading status as soon as a row opens', () => {
-    const row = renderReview();
-    fireEvent.click(row('law-114-01').getByRole('button', { name: '顯示詳解與討論' }));
+    const { row } = renderReview();
+    open(row, 'law-114-01');
 
     expect(row('law-114-01').getByText('官方題目詳解')).toBeInTheDocument();
     expect(row('law-114-01').getByRole('status')).toHaveTextContent(
@@ -205,107 +156,129 @@ describe('AttemptReview discussion reads', () => {
     expect(row('law-114-01').queryByText('尚未有詳解或討論。')).not.toBeInTheDocument();
   });
 
-  it('opens exactly one posts listener, for the opened question', () => {
-    const row = renderReview();
-    fireEvent.click(row('law-114-01').getByRole('button', { name: '顯示詳解與討論' }));
+  it("reads the opened question's paper, once, and no reactions", async () => {
+    const { row } = renderReview();
+    open(row, 'law-114-01');
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
 
-    expect(discussionListeners()).toEqual([
-      expect.objectContaining({ ...postsTarget('law-114-01'), active: true }),
-    ]);
-  });
-
-  it('shows shared posts once read, without reading replies, likes or reports', () => {
-    const row = renderReview();
-    fireEvent.click(row('law-114-01').getByRole('button', { name: '顯示詳解與討論' }));
-    answerPosts('law-114-01', [{ id: 'post-1', content: '共享的解題筆記' }]);
-
+    await answerPaper([post('post-1', 'law-114-01', '共享的解題筆記')]);
     expect(row('law-114-01').getByText('共享的解題筆記')).toBeInTheDocument();
     expect(row('law-114-01').getByText('官方題目詳解')).toBeInTheDocument();
     expect(row('law-114-01').queryByRole('status')).not.toBeInTheDocument();
-    expect(
-      firestore.listeners.filter((listener) =>
-        /\/(replies|likes|reports)(\/|$)/.test(listener.path),
-      ),
-    ).toEqual([]);
-    expect(discussionListeners()).toHaveLength(1);
+    expect(api.calls.map((call) => call.path)).toEqual([PAPER]);
   });
 
-  it('keeps the opened listener while collapsed, so reopening opens no new one', () => {
-    const row = renderReview();
-    fireEvent.click(row('law-114-01').getByRole('button', { name: '顯示詳解與討論' }));
-    answerPosts('law-114-01', [{ id: 'post-1', content: '共享的解題筆記' }]);
+  it('keeps the read while collapsed, so reopening reads nothing', async () => {
+    const { row } = renderReview();
+    open(row, 'law-114-01');
+    await answerPaper([post('post-1', 'law-114-01', '共享的解題筆記')]);
 
     fireEvent.click(row('law-114-01').getByRole('button', { name: '收合詳解與討論' }));
     expect(row('law-114-01').queryByText('共享的解題筆記')).not.toBeInTheDocument();
     expect(row('law-114-01').queryByText('官方題目詳解')).not.toBeInTheDocument();
 
-    fireEvent.click(row('law-114-01').getByRole('button', { name: '顯示詳解與討論' }));
+    open(row, 'law-114-01');
+    await act(() => settleCloud());
     expect(row('law-114-01').getByText('共享的解題筆記')).toBeInTheDocument();
     expect(row('law-114-01').queryByRole('status')).not.toBeInTheDocument();
-    expect(discussionListeners()).toEqual([
-      expect.objectContaining({ ...postsTarget('law-114-01'), active: true }),
+    expect(api.calls).toHaveLength(1);
+  });
+
+  it('opens another row of the same paper from the same read', async () => {
+    const { row } = renderReview();
+    open(row, 'law-114-01');
+    await answerPaper([
+      post('post-1', 'law-114-01', '第一題的筆記'),
+      post('post-3', 'law-114-03', '第三題的筆記'),
     ]);
+
+    open(row, 'law-114-03');
+    await act(() => settleCloud());
+    expect(row('law-114-03').getByText('第三題的筆記')).toBeInTheDocument();
+    expect(row('law-114-03').queryByRole('status')).not.toBeInTheDocument();
+    expect(api.calls).toHaveLength(1);
   });
 
-  it('says a row without explanation has no discussion only after its empty answer', () => {
-    const row = renderReview();
-    expect(postsListener('law-114-02')).toBeUndefined();
+  it('says a row without explanation has no discussion only after its read answers', async () => {
+    const { row } = renderReview();
+    expect(api.calls).toEqual([]);
 
-    fireEvent.click(row('law-114-02').getByRole('button', { name: '顯示詳解與討論' }));
-    expect(postsListener('law-114-02')).toMatchObject(postsTarget('law-114-02'));
+    open(row, 'law-114-02');
     expect(row('law-114-02').getByRole('status')).toHaveTextContent(
       '正在載入詳解與討論…',
     );
     expect(row('law-114-02').queryByText('尚未有詳解或討論。')).not.toBeInTheDocument();
 
-    answerPosts('law-114-02', []);
+    await answerPaper([]);
     expect(row('law-114-02').getByText('尚未有詳解或討論。')).toBeInTheDocument();
     expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
   });
 
-  it('does not take an empty answer from the cache as no discussion', () => {
-    const row = renderReview();
-    fireEvent.click(row('law-114-02').getByRole('button', { name: '顯示詳解與討論' }));
-    // Without metadata changes, a server answer that matches the cache never arrives.
-    expect(postsListener('law-114-02')!.options).toEqual({
-      includeMetadataChanges: true,
-    });
+  it("does not take an earlier read's none for no discussion", async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') });
+    await readPaperEarlier([]);
+    vi.setSystemTime(new Date('2026-11-28T12:02:00Z'));
 
-    // Read earlier in this tab, or offline: the cache answers first, perhaps out of date.
-    answerPosts('law-114-02', [], { fromCache: true });
+    const { row } = renderReview();
+    open(row, 'law-114-02');
+    // Read minutes ago, perhaps out of date: a new read is asked for and waited for.
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
     expect(row('law-114-02').getByRole('status')).toHaveTextContent(
       '正在載入詳解與討論…',
     );
     expect(row('law-114-02').queryByText('尚未有詳解或討論。')).not.toBeInTheDocument();
 
-    answerPosts('law-114-02', []);
+    await answerPaper([]);
     expect(row('law-114-02').getByText('尚未有詳解或討論。')).toBeInTheDocument();
     expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
   });
 
-  it('shows cached posts at once and keeps loading until the server answers', () => {
-    const row = renderReview();
-    fireEvent.click(row('law-114-02').getByRole('button', { name: '顯示詳解與討論' }));
+  it("shows an earlier read's posts at once and keeps loading until the new read answers", async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') });
+    await readPaperEarlier([post('post-1', 'law-114-02', '先前讀到的筆記')]);
+    vi.setSystemTime(new Date('2026-11-28T12:02:00Z'));
 
-    answerPosts('law-114-02', [{ id: 'post-1', content: '先前讀到的筆記' }], {
-      fromCache: true,
-    });
+    const { row } = renderReview();
+    open(row, 'law-114-02');
     expect(row('law-114-02').getByText('先前讀到的筆記')).toBeInTheDocument();
     expect(row('law-114-02').getByRole('status')).toBeInTheDocument();
 
-    answerPosts('law-114-02', [
-      { id: 'post-1', content: '先前讀到的筆記' },
-      { id: 'post-2', content: '後來分享的筆記' },
+    await answerPaper([
+      post('post-1', 'law-114-02', '先前讀到的筆記'),
+      post('post-2', 'law-114-02', '後來分享的筆記'),
     ]);
     expect(row('law-114-02').getByText('先前讀到的筆記')).toBeInTheDocument();
     expect(row('law-114-02').getByText('後來分享的筆記')).toBeInTheDocument();
     expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
   });
 
-  it('keeps the built-in explanation beside a read failure', () => {
-    const row = renderReview();
-    fireEvent.click(row('law-114-03').getByRole('button', { name: '顯示詳解與討論' }));
-    act(() => postsListener('law-114-03')!.error(new Error('permission-denied')));
+  it("says a failed read instead of an earlier read's none", async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') });
+    await readPaperEarlier([post('post-1', 'law-114-01', '第一題的筆記')]);
+    vi.setSystemTime(new Date('2026-11-28T12:02:00Z'));
+
+    const { row } = renderReview();
+    open(row, 'law-114-02');
+    await act(() => api.drop('GET', PAPER));
+
+    // That read has nothing for this row, but it may be out of date.
+    expect(row('law-114-02').getByRole('alert')).toHaveTextContent(readFailure);
+    expect(row('law-114-02').queryByText('尚未有詳解或討論。')).not.toBeInTheDocument();
+    expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
+
+    // A row it has posts of shows them, without the failure.
+    open(row, 'law-114-01');
+    await act(() => settleCloud());
+    expect(row('law-114-01').getByText('第一題的筆記')).toBeInTheDocument();
+    expect(row('law-114-01').queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps the built-in explanation beside a read failure', async () => {
+    const { row } = renderReview();
+    open(row, 'law-114-03');
+    await act(() =>
+      api.fail('GET', PAPER, 403, { code: 'permission-denied', message: 'Denied' }),
+    );
 
     expect(row('law-114-03').getByRole('alert')).toHaveTextContent(readFailure);
     expect(row('law-114-03').getByText('第三題內建詳解')).toBeInTheDocument();

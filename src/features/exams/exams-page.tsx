@@ -80,6 +80,7 @@ import {
   getQuestionDisplayCategories,
   isQuestionCorrect,
 } from '@/lib/study';
+import { discussionPausedMessage } from '@/lib/discussion-posts';
 import { usePaperDiscussions, useSharedDiscussions } from '@/lib/shared-discussions';
 import { useClientReady } from '@/lib/use-client-ready';
 import { useAppState } from '@/state/app-state';
@@ -219,23 +220,31 @@ export function ExamsPage({
   const [loadedAt] = useState(placeKey);
   const [moved, setMoved] = useState(false);
   if (!moved && placeKey !== loadedAt) setMoved(true);
-  // The paper's listener reads every post of the paper, for its tiles, so the question on
-  // screen takes its posts from that read, with no read of its own.
+  // The paper's read holds every post of the paper, for its tiles, so the question on screen
+  // takes its posts from that read, with no read of its own. While 討論區 is open it is read
+  // again every minute the page is visible.
   const paperDiscussions = usePaperDiscussions(
     currentEntry ? `${currentEntry.subject}-${currentEntry.year}-` : null,
+    { poll: tab === 'discussion' },
   );
   // Replies, likes and reports show on the 討論區 tab alone, so they are read once it opens,
-  // until another question is shown: each listener opened again costs a read.
+  // until another question is shown, and kept across tab flips instead of read again.
   const [reactionsFor, setReactionsFor] = useState<string | null>(null);
   const reactionsQuestionId = tab === 'discussion'
     ? currentQuestionId ?? null
     : reactionsFor === currentQuestionId ? reactionsFor : null;
   if (reactionsQuestionId !== reactionsFor) setReactionsFor(reactionsQuestionId);
-  // An overview has no question, so it listens to no discussion.
+  // An overview has no question, so it reads no discussion.
   const shared = useSharedDiscussions(currentQuestionId ?? null, {
     paper: paperDiscussions,
     reactions: reactionsQuestionId !== null,
+    poll: tab === 'discussion',
   });
+  // A spent daily budget: 送出共享投稿, 回覆, 讚 and 檢舉 wait, and say until when.
+  const pausedMessage =
+    shared.paused && shared.pausedUntil !== null
+      ? discussionPausedMessage(shared.pausedUntil)
+      : null;
   const currentPractice = currentQuestionId ? practice[currentQuestionId] : undefined;
   const revealed = currentPractice?.revealed ?? false;
 
@@ -516,7 +525,7 @@ export function ExamsPage({
       setPostContent('');
       notify(
         '投稿完成',
-        shared.enabled ? '所有使用者現在都能看到這則內容。' : '內容已保存在目前瀏覽器。',
+        shared.enabled ? '其他使用者約 1 分鐘內就會看到這則內容。' : '內容已保存在目前瀏覽器。',
       );
     } catch (reason) {
       notify(
@@ -847,6 +856,7 @@ export function ExamsPage({
                 </header>
                 {shared.error ? <p role="alert">{shared.error}</p> : null}
                 {shared.loading ? <p role="status">正在載入共享投稿…</p> : null}
+                {pausedMessage ? <p role="status">{pausedMessage}</p> : null}
                 {posts.length ? (
                   <div className={styles.postList}>
                     {posts.map((post) => (
@@ -916,6 +926,7 @@ export function ExamsPage({
                           <Button
                             variant="ghost"
                             aria-pressed={isLiked(post)}
+                            disabled={shared.paused}
                             onClick={() =>
                               void runPostAction(
                                 () => shared.toggleLike(post.id, isLiked(post)),
@@ -940,7 +951,9 @@ export function ExamsPage({
                               <Button
                                 variant="ghost"
                                 disabled={
-                                  post.reported || (shared.enabled && !shared.user)
+                                  post.reported ||
+                                  (shared.enabled && !shared.user) ||
+                                  shared.paused
                                 }
                               >
                                 {post.reported ? '已檢舉' : '檢舉'}
@@ -1007,7 +1020,7 @@ export function ExamsPage({
                             />
                             <Button
                               type="submit"
-                              disabled={shared.enabled && !shared.user}
+                              disabled={(shared.enabled && !shared.user) || shared.paused}
                             >
                               回覆
                             </Button>
@@ -1059,13 +1072,14 @@ export function ExamsPage({
                   type="submit"
                   variant="primary"
                   fullWidth
-                  disabled={shared.enabled && !shared.user}
+                  disabled={(shared.enabled && !shared.user) || shared.paused}
                 >
                   送出共享投稿
                 </Button>
+                {pausedMessage ? <p>{pausedMessage}</p> : null}
                 <p>
                   {shared.enabled
-                    ? '共享投稿會公開顯示給所有使用者；免費方案僅共享文字，圖片保存在本機筆記。'
+                    ? '共享投稿會公開顯示給所有使用者；目前僅共享文字，圖片保存在本機筆記。'
                     : 'Firebase 尚未設定，投稿內容僅儲存在這台裝置。'}
                 </p>
               </form>
