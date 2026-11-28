@@ -7,7 +7,7 @@ import { firestoreErrorCode } from './firestore-error-code';
 import { PROGRESS_CHANGED_EVENT, PROGRESS_RESOLVE_EVENT, PROGRESS_SYNC_NOW_EVENT, REMOTE_PROGRESS_URL } from './progress-events';
 
 export interface ProgressConflict { id: string; localUpdatedAt: number; remoteUpdatedAt: number }
-export interface ProgressSyncState { status: 'idle' | 'pending' | 'syncing' | 'synced' | 'error' | 'conflict'; error: string; conflicts?: ProgressConflict[] }
+export interface ProgressSyncState { status: 'idle' | 'pending' | 'syncing' | 'synced' | 'error' | 'conflict' | 'paused'; error: string; conflicts?: ProgressConflict[]; /** With status 'paused': when the day's cloud budget comes back (epoch ms). */ pausedUntil?: number }
 export const PROGRESS_SYNC_INTERVAL_MS = 60_000;
 export const PROGRESS_BASELINE_KEY = 'shaneweb:progress-baseline:';
 const QUOTA_RETRY_MS = 5 * 60_000;
@@ -15,6 +15,12 @@ const RETRY_MS = 60_000;
 const MAX_RETRY_MS = 30 * 60_000;
 /** A write that failed for these had no network; it is not a refusal. */
 const NETWORK_ERRORS = new Set(['unavailable', 'deadline-exceeded']);
+/** A failure that names when trying again can work (a spent daily budget) waits until then, a day or so at most. */
+const MAX_RETRY_AT_MS = 26 * 60 * 60_000;
+function retryAtOf(cause: unknown) {
+  const at = cause && typeof cause === 'object' ? (cause as { retryAt?: unknown }).retryAt : undefined;
+  return typeof at === 'number' && Number.isFinite(at) ? Math.min(at, Date.now() + MAX_RETRY_AT_MS) : 0;
+}
 export interface ProgressTransport {
   listen(receive: (records: Record<string, unknown>) => void, error: (cause?: unknown) => void): () => void;
   /** Atomically writes only if newer, and returns the accepted server version. */
@@ -70,7 +76,7 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
     if (!active) return;
     failed = true;
     const quota = quotaError(cause);
-    if (quota) retryAfter = Date.now() + QUOTA_RETRY_MS;
+    if (quota) retryAfter = Math.max(Date.now() + QUOTA_RETRY_MS, retryAtOf(cause));
     report({ status: 'error', error: quota
       ? '雲端用量暫時達上限，進度保留在本機，稍後會再嘗試同步。'
       : '未完成作答暫時無法同步，進度仍保存在本機。請檢查連線與 Firestore 進度規則。' });
@@ -179,7 +185,7 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
       if (active) {
         networkFailure = NETWORK_ERRORS.has(firestoreErrorCode(cause));
         const base = quotaError(cause) ? QUOTA_RETRY_MS : 0;
-        retryAfter = Date.now() + Math.min(MAX_RETRY_MS, Math.max(base, RETRY_MS * 2 ** writeFailures++));
+        retryAfter = Math.max(retryAtOf(cause), Date.now() + Math.min(MAX_RETRY_MS, Math.max(base, RETRY_MS * 2 ** writeFailures++)));
         clearTimeout(timeout);
         timeout = setTimeout(() => { timeout = undefined; void flush(); }, retryAfter - Date.now());
       }

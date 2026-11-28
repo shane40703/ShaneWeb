@@ -1,125 +1,255 @@
-import { act, cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { settleCloud, stubCloudFetch, type CloudFetchStub } from '@/test/cloud-fetch';
 import { ProgressSyncBridge } from './progress-sync-bridge';
-import { PROGRESS_JOURNAL_KEY } from '@/lib/progress-sync';
+import { PROGRESS_JOURNAL_KEY, type ProgressRecord } from '@/lib/progress-sync';
 import { notifyProgressChanged, PROGRESS_SYNC_NOW_EVENT } from '@/lib/progress-events';
+import type { ProgressSyncState } from '@/lib/progress-sync-client';
 
-const mocks = vi.hoisted(() => ({
-  receive: null as null | ((value: unknown) => void),
-  fail: null as null | (() => void),
-  unsubscribe: vi.fn(), set: vi.fn(), get: vi.fn(), listen: vi.fn(),
+type User = { uid: string; getIdToken: () => Promise<string> };
+const firebase = vi.hoisted(() => ({
+  services: null as null | { auth: { currentUser: User | null } },
 }));
-vi.mock('@/lib/firebase-client', () => ({ getFirebaseServices: () => ({ db: {} }) }));
-vi.mock('firebase/firestore', () => ({
-  collection: (_db: unknown, ...path: string[]) => ({ path: path.join('/') }),
-  doc: (ref: { path: string }, id: string) => ({ path: `${ref.path}/${id}` }),
-  serverTimestamp: () => 'SERVER_TIME',
-  onSnapshot: (ref: unknown, options: unknown, receive: (value: unknown) => void, fail: () => void) => {
-    mocks.listen(ref, options); mocks.receive = receive; mocks.fail = fail; return mocks.unsubscribe;
-  },
-  runTransaction: async (_db: unknown, callback: (tx: unknown) => Promise<unknown>) => callback({ get: mocks.get, set: mocks.set }),
+const marker = vi.hoisted(() => ({
+  subscribers: new Set<{ uid: string; onChange(kinds: string[]): void }>(),
+  /** One call per listen(): each subscribes to the marker once. */
+  subscribe: vi.fn(),
+  unsubscribe: vi.fn(),
+  pollSoon: vi.fn(),
 }));
-beforeEach(() => {
-  localStorage.clear(); vi.clearAllMocks(); mocks.receive = null;
-  mocks.get.mockResolvedValue({ exists: () => false });
-});
-afterEach(cleanup);
-const draft = JSON.stringify({ version: 2, scopes: { 'paper:law:114': {
-  'law-114-01': { selected: 2, eliminatedOptions: [1], elapsedSeconds: 20, startedAt: '2026-11-07', visitedAt: 123 },
-} } });
-
-it('waits for a server snapshot, writes private progress atomically, and stops when signed out', async () => {
-  localStorage.setItem('shaneweb:quiz-progress', draft);
-  const onStatus = vi.fn();
-  const view = render(<ProgressSyncBridge userId="alice" onStatus={onStatus} />);
-  expect(mocks.listen).toHaveBeenCalledWith({ path: 'users/alice/progress' }, { includeMetadataChanges: true });
-  await act(async () => mocks.receive!({ metadata: { fromCache: true }, docs: [] }));
-  expect(mocks.set).not.toHaveBeenCalled();
-  await act(async () => mocks.receive!({ metadata: { fromCache: false, hasPendingWrites: true }, docs: [] }));
-  expect(mocks.set).not.toHaveBeenCalled();
-  await act(async () => mocks.receive!({ metadata: { fromCache: false, hasPendingWrites: false }, docs: [] }));
-  await waitFor(() => expect(mocks.set).toHaveBeenCalledWith({ path: 'users/alice/progress/paper-law-114' }, expect.objectContaining({ version: 1, syncedAt: 'SERVER_TIME' })));
-  expect(onStatus).toHaveBeenLastCalledWith({ status: 'synced', error: '' });
-  view.rerender(<ProgressSyncBridge userId={null} onStatus={onStatus} />);
-  expect(mocks.unsubscribe).toHaveBeenCalledTimes(1);
-  expect(onStatus).toHaveBeenLastCalledWith({ status: 'idle', error: '' });
-});
-
-it('does not overwrite either version when a newer transaction result conflicts with a local draft', async () => {
-  localStorage.setItem('shaneweb:quiz-progress', draft);
-  const newer = { version: 1, payload: null, updatedAt: Date.now() + 1000, writer: 'phone' };
-  mocks.get.mockResolvedValue({ exists: () => true, data: () => newer });
-  const onStatus = vi.fn();
-  render(<ProgressSyncBridge userId="alice" onStatus={onStatus} />);
-  await act(async () => mocks.receive!({ metadata: { fromCache: false, hasPendingWrites: false }, docs: [] }));
-  expect(mocks.set).not.toHaveBeenCalled();
-  expect(JSON.parse(localStorage.getItem('shaneweb:quiz-progress')!).scopes['paper:law:114']).toBeDefined();
-  expect(JSON.parse(localStorage.getItem(PROGRESS_JOURNAL_KEY + 'alice')!)['paper-law-114'].payload).not.toBeNull();
-  expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'conflict' }));
-});
-
-it('reports denied rules without dropping the local draft and reconnects on online', async () => {
-  localStorage.setItem('shaneweb:quiz-progress', draft);
-  const onStatus = vi.fn();
-  render(<ProgressSyncBridge userId="alice" onStatus={onStatus} />);
-  await act(async () => mocks.fail!());
-  expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'error', error: expect.stringContaining('Firestore') }));
-  expect(localStorage.getItem('shaneweb:quiz-progress')).toBe(draft);
-  await act(async () => window.dispatchEvent(new Event('online')));
-  expect(mocks.unsubscribe).toHaveBeenCalledTimes(1);
-  expect(mocks.listen).toHaveBeenCalledTimes(2);
-});
-
-it('reconnects a failed quota-limited listener only after a pause', async () => {
-  vi.useFakeTimers();
-  try {
-    const onStatus = vi.fn();
-    render(<ProgressSyncBridge userId="alice" onStatus={onStatus} />);
-    await act(async () => (mocks.fail as unknown as (cause: unknown) => void)({ code: 'resource-exhausted' }));
-    expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ error: expect.stringContaining('用量') }));
-    await act(async () => vi.advanceTimersByTimeAsync(299_999));
-    expect(mocks.listen).toHaveBeenCalledTimes(1);
-    await act(async () => vi.advanceTimersByTimeAsync(1));
-    expect(mocks.listen).toHaveBeenCalledTimes(2);
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-it('waits for 立即同步, online or another user after the rules deny the listener', async () => {
-  vi.useFakeTimers();
-  try {
-    const fail = (code: string) => act(async () => (mocks.fail as unknown as (cause: unknown) => void)({ code }));
-    // Minute by minute, and the rules deny every new listener again.
-    const passHour = async (code: string) => {
-      for (let minute = 0, seen = mocks.listen.mock.calls.length; minute < 60; minute++) {
-        await act(async () => vi.advanceTimersByTimeAsync(60_000));
-        if (mocks.listen.mock.calls.length > seen) { seen = mocks.listen.mock.calls.length; await fail(code); }
-      }
+vi.mock('@/lib/firebase-client', () => ({
+  getFirebaseServices: () => firebase.services,
+  firestoreDebugRequested: () => false,
+}));
+vi.mock('@/lib/cloud-sync-marker', () => ({
+  subscribeSyncMarker: (uid: string, handlers: { onChange(kinds: string[]): void }) => {
+    const entry = { uid, onChange: handlers.onChange };
+    marker.subscribe(uid);
+    marker.subscribers.add(entry);
+    return {
+      baseline: Promise.resolve(),
+      unsubscribe: () => {
+        if (marker.subscribers.delete(entry)) marker.unsubscribe();
+      },
     };
-    const view = render(<ProgressSyncBridge userId="alice" onStatus={vi.fn()} />);
-    await fail('permission-denied');
-    await passHour('permission-denied');
-    expect(mocks.listen).toHaveBeenCalledTimes(1);
-    await act(async () => window.dispatchEvent(new Event('online')));
-    expect(mocks.listen).toHaveBeenCalledTimes(2);
-    // A listener that has not failed reconnects by itself; re-subscribing would re-read everything.
-    await act(async () => window.dispatchEvent(new Event('online')));
-    expect(mocks.listen).toHaveBeenCalledTimes(2);
-    await fail('firestore/permission-denied');
-    await passHour('firestore/permission-denied');
-    expect(mocks.listen).toHaveBeenCalledTimes(2);
-    await act(async () => window.dispatchEvent(new Event(PROGRESS_SYNC_NOW_EVENT)));
-    expect(mocks.listen).toHaveBeenCalledTimes(3);
-    await fail('unauthenticated');
-    view.rerender(<ProgressSyncBridge userId="bob" onStatus={vi.fn()} />);
-    expect(mocks.listen).toHaveBeenCalledTimes(4);
-  } finally {
-    vi.useRealTimers();
-  }
+  },
+  pollSyncMarkerSoon: () => marker.pollSoon(),
+}));
+
+const PROGRESS = '/sync/progress';
+let cloud: CloudFetchStub;
+
+function signIn(uid: string) {
+  firebase.services = {
+    auth: { currentUser: { uid, getIdToken: async () => `token-${uid}` } },
+  };
+}
+const listens = () => marker.subscribe.mock.calls.length;
+const reads = () => cloud.callsTo('GET', PROGRESS).length;
+const uploads = () => cloud.callsTo('POST', PROGRESS);
+const settle = () => act(() => settleCloud());
+const advance = async (ms: number) => {
+  await act(() => vi.advanceTimersByTimeAsync(ms));
+  await settle();
+};
+const dispatch = async (event: Event) => {
+  await act(async () => {
+    window.dispatchEvent(event);
+    await settleCloud();
+  });
+};
+const answerRead = (records: unknown[] = [], nextCursor: string | null = null) =>
+  act(() => cloud.answer('GET', PROGRESS, { records, nextCursor }));
+const failRead = (
+  status: number,
+  error: { code: string; reason?: string; retryAt?: number },
+) => act(() => cloud.fail('GET', PROGRESS, status, error));
+const dropRead = () => act(() => cloud.drop('GET', PROGRESS));
+const markerChanged = (kinds: string[]) =>
+  act(async () => {
+    for (const subscriber of [...marker.subscribers]) subscriber.onChange(kinds);
+    await settleCloud();
+  });
+async function mount(userId: string | null, onStatus = vi.fn()) {
+  const view = render(<ProgressSyncBridge userId={userId} onStatus={onStatus} />);
+  await settle();
+  return { ...view, onStatus };
+}
+const lastStatus = (onStatus: ReturnType<typeof vi.fn>) =>
+  onStatus.mock.calls.at(-1)?.[0] as ProgressSyncState;
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.clearAllMocks();
+  marker.subscribers.clear();
+  signIn('alice');
+  cloud = stubCloudFetch();
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+const draft = JSON.stringify({
+  version: 2,
+  scopes: {
+    'paper:law:114': {
+      'law-114-01': {
+        selected: 2,
+        eliminatedOptions: [1],
+        elapsedSeconds: 20,
+        startedAt: '2026-11-07',
+        visitedAt: 123,
+      },
+    },
+  },
+});
+const uploaded = (index = -1) =>
+  uploads().at(index)!.body as { id: string; record: ProgressRecord };
+
+it('waits for the server’s answer, uploads private progress as a compare-and-set, and stops when signed out', async () => {
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  const { rerender, onStatus } = await mount('alice');
+  expect(cloud.waiting()).toEqual(['GET /sync/progress']);
+  expect(cloud.calls[0].authorization).toBe('Bearer token-alice');
+  // Nothing goes up before the server has answered.
+  expect(uploads()).toHaveLength(0);
+  await answerRead();
+  expect(cloud.waiting()).toEqual(['POST /sync/progress']);
+  expect(uploaded()).toEqual({
+    id: 'paper-law-114',
+    record: {
+      version: 1,
+      payload: expect.any(String),
+      updatedAt: expect.any(Number),
+      writer: expect.any(String),
+    },
+  });
+  await act(() =>
+    cloud.answer('POST', PROGRESS, { record: uploaded().record, written: true }),
+  );
+  expect(onStatus).toHaveBeenLastCalledWith({ status: 'synced', error: '' });
+  rerender(<ProgressSyncBridge userId={null} onStatus={onStatus} />);
+  expect(marker.unsubscribe).toHaveBeenCalledTimes(1);
+  expect(onStatus).toHaveBeenLastCalledWith({ status: 'idle', error: '' });
+  expect(cloud.waiting()).toEqual([]);
 });
 
-it('sets up again on online or 立即同步 after the local journal could not be saved', async () => {
+it('stops a read in flight when the account signs out', async () => {
+  const { rerender, onStatus } = await mount('alice');
+  expect(cloud.waiting()).toEqual(['GET /sync/progress']);
+  rerender(<ProgressSyncBridge userId={null} onStatus={onStatus} />);
+  await settle();
+  expect(cloud.waiting()).toEqual([]);
+  expect(onStatus).toHaveBeenLastCalledWith({ status: 'idle', error: '' });
+  expect(onStatus).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }));
+});
+
+it('does not overwrite either version when the server answers with a newer one that conflicts with a local draft', async () => {
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  const newer = {
+    version: 1,
+    payload: null,
+    updatedAt: Date.now() + 1000,
+    writer: 'phone',
+  };
+  const { onStatus } = await mount('alice');
+  await answerRead();
+  await act(() => cloud.answer('POST', PROGRESS, { record: newer, written: false }));
+  expect(uploads()).toHaveLength(1);
+  expect(
+    JSON.parse(localStorage.getItem('shaneweb:quiz-progress')!).scopes['paper:law:114'],
+  ).toBeDefined();
+  expect(
+    JSON.parse(localStorage.getItem(PROGRESS_JOURNAL_KEY + 'alice')!)['paper-law-114']
+      .payload,
+  ).not.toBeNull();
+  expect(onStatus).toHaveBeenLastCalledWith(
+    expect.objectContaining({ status: 'conflict' }),
+  );
+});
+
+it('reports a refused read without dropping the local draft and reads again on online', async () => {
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  const { onStatus } = await mount('alice');
+  await failRead(403, { code: 'permission-denied' });
+  expect(onStatus).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      status: 'error',
+      error: expect.stringContaining('Firestore'),
+    }),
+  );
+  expect(localStorage.getItem('shaneweb:quiz-progress')).toBe(draft);
+  await dispatch(new Event('online'));
+  expect(marker.unsubscribe).toHaveBeenCalledTimes(1);
+  expect(listens()).toBe(2);
+  expect(reads()).toBe(2);
+});
+
+it('reads again after a throttled read only after a pause', async () => {
+  vi.useFakeTimers();
+  const { onStatus } = await mount('alice');
+  await failRead(429, {
+    code: 'resource-exhausted',
+    reason: 'rate-limited',
+    retryAt: Date.now() + 30_000,
+  });
+  expect(onStatus).toHaveBeenLastCalledWith(
+    expect.objectContaining({ error: expect.stringContaining('用量') }),
+  );
+  // Neither going online nor 立即同步 ends it early.
+  await dispatch(new Event('online'));
+  await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
+  await advance(299_999);
+  expect(listens()).toBe(1);
+  await advance(1);
+  expect(listens()).toBe(2);
+});
+
+it('waits for 立即同步, online or another user after a read is refused', async () => {
+  vi.useFakeTimers();
+  // Minute by minute, and every new read is refused again.
+  const passHour = async (refuse: () => Promise<void>) => {
+    for (let minute = 0, seen = listens(); minute < 60; minute++) {
+      await advance(60_000);
+      if (listens() > seen) {
+        seen = listens();
+        await refuse();
+      }
+    }
+  };
+  const denied = () => failRead(403, { code: 'permission-denied' });
+  // A 403 without the API's error body: a platform page, refused all the same.
+  const forbidden = () => act(() => cloud.answer('GET', PROGRESS, undefined, 403));
+  const { rerender } = await mount('alice');
+  await denied();
+  await passHour(denied);
+  expect(listens()).toBe(1);
+  await dispatch(new Event('online'));
+  expect(listens()).toBe(2);
+  // A listener that has not failed needs nothing; reading again would re-read everything.
+  await dispatch(new Event('online'));
+  expect(listens()).toBe(2);
+  await forbidden();
+  await passHour(forbidden);
+  expect(listens()).toBe(2);
+  await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
+  expect(listens()).toBe(3);
+  // Refused once more after the token is refreshed.
+  await failRead(401, { code: 'unauthenticated' });
+  await failRead(401, { code: 'unauthenticated' });
+  await passHour(denied);
+  expect(listens()).toBe(3);
+  signIn('bob');
+  rerender(<ProgressSyncBridge userId="bob" onStatus={vi.fn()} />);
+  await settle();
+  expect(listens()).toBe(4);
+  expect(marker.subscribe).toHaveBeenLastCalledWith('bob');
+  expect(cloud.calls.at(-1)?.authorization).toBe('Bearer token-bob');
+});
+
+it('sets up again on online or 立即同步 after the local journal could not be saved, with no network', async () => {
   localStorage.setItem('shaneweb:quiz-progress', draft);
   const setItem = Storage.prototype.setItem;
   const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
@@ -127,41 +257,230 @@ it('sets up again on online or 立即同步 after the local journal could not be
     setItem.call(this, key, value);
   });
   try {
-    const onStatus = vi.fn();
-    render(<ProgressSyncBridge userId="alice" onStatus={onStatus} />);
-    const failures = () => onStatus.mock.calls.filter(([state]) => state.error.includes('儲存空間')).length;
+    const { onStatus } = await mount('alice');
+    const failures = () =>
+      onStatus.mock.calls.filter(([state]) => state.error.includes('儲存空間')).length;
     expect(failures()).toBe(1);
-    expect(mocks.listen).not.toHaveBeenCalled();
-    await act(async () => window.dispatchEvent(new Event('online')));
+    expect(listens()).toBe(0);
+    await dispatch(new Event('online'));
     expect(failures()).toBe(2);
+    expect(cloud.calls).toEqual([]);
     // Room again: the next change is journaled, and 立即同步 connects.
     full.mockRestore();
     notifyProgressChanged('shaneweb:quiz-progress');
-    await act(async () => window.dispatchEvent(new Event(PROGRESS_SYNC_NOW_EVENT)));
-    expect(mocks.listen).toHaveBeenCalledTimes(1);
+    await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
+    expect(listens()).toBe(1);
+    expect(cloud.waiting()).toEqual(['GET /sync/progress']);
   } finally {
     full.mockRestore();
   }
 });
 
-it('reconnects a listener that keeps failing with growing pauses until a server snapshot arrives', async () => {
+it('reads again with growing pauses while reads keep failing, from the start once one succeeds', async () => {
   vi.useFakeTimers();
-  try {
-    const fail = () => act(async () => (mocks.fail as unknown as (cause: unknown) => void)({ code: 'unavailable' }));
-    render(<ProgressSyncBridge userId="alice" onStatus={vi.fn()} />);
-    let listens = 1;
-    for (const pause of [60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000]) {
-      await fail();
-      await act(async () => vi.advanceTimersByTimeAsync(pause - 1));
-      expect(mocks.listen).toHaveBeenCalledTimes(listens);
-      await act(async () => vi.advanceTimersByTimeAsync(1));
-      expect(mocks.listen).toHaveBeenCalledTimes(++listens);
-    }
-    await act(async () => mocks.receive!({ metadata: { fromCache: false, hasPendingWrites: false }, docs: [] }));
-    await fail();
-    await act(async () => vi.advanceTimersByTimeAsync(60_000));
-    expect(mocks.listen).toHaveBeenCalledTimes(++listens);
-  } finally {
-    vi.useRealTimers();
+  const { onStatus } = await mount('alice');
+  let listened = 1;
+  for (const [index, pause] of [
+    60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000,
+  ].entries()) {
+    await dropRead();
+    // Passing failures stay off the card twice; the third in a row shows.
+    expect(lastStatus(onStatus).status).toBe(index < 2 ? 'syncing' : 'error');
+    await advance(pause - 1);
+    expect(listens()).toBe(listened);
+    await advance(1);
+    expect(listens()).toBe(++listened);
   }
+  await answerRead();
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+  await markerChanged(['progress']);
+  await dropRead();
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+  await advance(60_000);
+  expect(listens()).toBe(++listened);
+});
+
+it('treats a 404 from a deployment without the route as a passing failure', async () => {
+  vi.useFakeTimers();
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  const { onStatus } = await mount('alice');
+  await failRead(404, { code: 'not-found', reason: 'no-route' });
+  expect(onStatus).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }));
+  await advance(60_000);
+  expect(listens()).toBe(2);
+  await failRead(404, { code: 'not-found', reason: 'no-route' });
+  await advance(120_000);
+  await failRead(404, { code: 'not-found', reason: 'no-route' });
+  expect(lastStatus(onStatus)).toMatchObject({
+    status: 'error',
+    error: expect.stringContaining('進度仍保存在本機'),
+  });
+  expect(localStorage.getItem('shaneweb:quiz-progress')).toBe(draft);
+  await advance(240_000);
+  expect(listens()).toBe(4);
+});
+
+it('reads every record again when the marker says progress changed, once more for a change during a read', async () => {
+  const { onStatus } = await mount('alice');
+  await answerRead();
+  await markerChanged(['attempts', 'notes']);
+  expect(reads()).toBe(1);
+  await markerChanged(['progress']);
+  await markerChanged(['progress', 'interface']);
+  expect(cloud.waiting()).toEqual(['GET /sync/progress']);
+  const phone = {
+    version: 1,
+    payload: JSON.stringify({
+      'law-114-01': { selected: 3, elapsedSeconds: 9, startedAt: '2026-11-08' },
+    }),
+    updatedAt: Date.now(),
+    writer: 'phone',
+  };
+  await answerRead([{ id: 'paper-law-114', data: phone, syncedAt: Date.now() }]);
+  expect(
+    JSON.parse(localStorage.getItem('shaneweb:quiz-progress')!).scopes['paper:law:114'][
+      'law-114-01'
+    ].selected,
+  ).toBe(3);
+  // The change reported during that read gets a read of its own.
+  expect(cloud.waiting()).toEqual(['GET /sync/progress']);
+  await answerRead([{ id: 'paper-law-114', data: phone, syncedAt: Date.now() }]);
+  expect(reads()).toBe(3);
+  expect(cloud.waiting()).toEqual([]);
+  expect(listens()).toBe(1);
+  expect(uploads()).toHaveLength(0);
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+});
+
+it('asks the marker at once on 立即同步 while the reads are healthy', async () => {
+  await mount('alice');
+  await answerRead();
+  await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
+  expect(marker.pollSoon).toHaveBeenCalledTimes(1);
+  expect(listens()).toBe(1);
+  expect(reads()).toBe(1);
+});
+
+it('shows a spent daily budget as paused until it resets, and reads again only then', async () => {
+  vi.useFakeTimers({ now: new Date('2026-11-28T05:00:00Z') });
+  const resetAt = Date.parse('2026-11-28T08:00:00Z');
+  const { onStatus } = await mount('alice');
+  await failRead(503, {
+    code: 'resource-exhausted',
+    reason: 'daily-budget',
+    retryAt: resetAt,
+  });
+  expect(lastStatus(onStatus)).toEqual({
+    status: 'paused',
+    error: '',
+    pausedUntil: resetAt,
+  });
+  await dispatch(new Event('online'));
+  await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
+  await advance(resetAt - Date.now() - 1);
+  expect(listens()).toBe(1);
+  expect(lastStatus(onStatus).status).toBe('paused');
+  await advance(1);
+  expect(listens()).toBe(2);
+  expect(lastStatus(onStatus)).toEqual({ status: 'syncing', error: '' });
+  await answerRead();
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+  await advance(10_000);
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+});
+
+it('keeps an upload refused for the budget paused until its time, whatever reads succeed', async () => {
+  vi.useFakeTimers({ now: new Date('2026-11-28T05:00:00Z') });
+  const resetAt = Date.parse('2026-11-28T08:00:00Z');
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  const { onStatus } = await mount('alice');
+  await answerRead();
+  await act(() =>
+    cloud.fail('POST', PROGRESS, 429, {
+      code: 'resource-exhausted',
+      reason: 'account-daily-limit',
+      retryAt: resetAt,
+    }),
+  );
+  expect(lastStatus(onStatus)).toEqual({
+    status: 'paused',
+    error: '',
+    pausedUntil: resetAt,
+  });
+  // A read proves nothing about the write budget, and 立即同步 waits too.
+  await markerChanged(['progress']);
+  await answerRead();
+  await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
+  await dispatch(new Event('focus'));
+  expect(lastStatus(onStatus).status).toBe('paused');
+  await advance(resetAt - Date.now() - 1);
+  expect(uploads()).toHaveLength(1);
+  expect(lastStatus(onStatus).status).toBe('paused');
+  // At the reset the upload goes again; a failure of another kind then shows as itself.
+  await advance(1);
+  expect(uploads()).toHaveLength(2);
+  expect(lastStatus(onStatus)).toEqual({ status: 'syncing', error: '' });
+  await act(() => cloud.drop('POST', PROGRESS));
+  expect(lastStatus(onStatus)).toMatchObject({ status: 'error' });
+  await dispatch(new Event('online'));
+  await act(() =>
+    cloud.answer('POST', PROGRESS, { record: uploaded().record, written: true }),
+  );
+  expect(lastStatus(onStatus)).toEqual({ status: 'synced', error: '' });
+});
+
+it('lets an upload outlive a page that goes away, while its body is small', async () => {
+  vi.useFakeTimers();
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  await mount('alice');
+  await answerRead();
+  const keepalive = () =>
+    (vi.mocked(fetch).mock.calls.at(-1)?.[1] as RequestInit | undefined)?.keepalive;
+  expect(keepalive()).toBe(false);
+  await act(() =>
+    cloud.answer('POST', PROGRESS, { record: uploaded().record, written: true }),
+  );
+  const change = async (startedAt: string) => {
+    localStorage.setItem(
+      'shaneweb:quiz-progress',
+      JSON.stringify({
+        version: 2,
+        scopes: {
+          'paper:law:114': {
+            'law-114-01': { selected: 1, elapsedSeconds: 30, startedAt },
+          },
+        },
+      }),
+    );
+    await act(async () => {
+      notifyProgressChanged('shaneweb:quiz-progress');
+      await settleCloud();
+    });
+  };
+  await change('2026-11-08');
+  await dispatch(new Event('pagehide'));
+  expect(uploads()).toHaveLength(2);
+  expect(keepalive()).toBe(true);
+  await act(() =>
+    cloud.answer('POST', PROGRESS, { record: uploaded().record, written: true }),
+  );
+  await dispatch(new Event('pageshow'));
+  await change('x'.repeat(70_000));
+  await dispatch(new Event('pagehide'));
+  expect(uploads()).toHaveLength(3);
+  expect(keepalive()).toBe(false);
+});
+
+it('never calls the cloud without Firebase, or for an account that is not the one signed in', async () => {
+  firebase.services = null;
+  const signedOut = await mount('alice');
+  expect(signedOut.onStatus).toHaveBeenLastCalledWith({ status: 'idle', error: '' });
+  expect(listens()).toBe(0);
+  signedOut.unmount();
+  signIn('bob');
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  const { onStatus } = await mount('alice');
+  expect(listens()).toBe(1);
+  expect(lastStatus(onStatus)).toEqual({ status: 'syncing', error: '' });
+  expect(cloud.calls).toEqual([]);
 });

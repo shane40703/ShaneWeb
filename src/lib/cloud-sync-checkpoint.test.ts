@@ -1,4 +1,3 @@
-import { Timestamp } from 'firebase/firestore';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attemptsGoneFromServer,
@@ -442,7 +441,8 @@ describe('cloud sync checkpoint', () => {
   });
 
   it('reads server timestamps in whole ms, rounded down', () => {
-    expect(syncedAtMillis(new Timestamp(1_700_000_000, 123_999_999))).toBe(
+    // A Timestamp as any Firestore SDK hands it over: seconds and nanoseconds.
+    expect(syncedAtMillis({ seconds: 1_700_000_000, nanoseconds: 123_999_999 })).toBe(
       1_700_000_000_123,
     );
     expect(syncedAtMillis({ seconds: 2, nanoseconds: 0 })).toBe(2_000);
@@ -451,10 +451,10 @@ describe('cloud sync checkpoint', () => {
     expect(syncedAtMillis('2026-11-12T10:00:00.000Z')).toBeNull();
     expect(syncedAtMillis({ seconds: 1.5 })).toBeNull();
     // Rounded down, a query from the result still includes the record.
-    const exact = new Timestamp(1_700_000_000, 999_999);
-    expect(
-      Timestamp.fromMillis(syncedAtMillis(exact)!).toMillis() <= exact.toMillis(),
-    ).toBe(true);
+    const exact = { seconds: 1_700_000_000, nanoseconds: 999_999 };
+    expect(syncedAtMillis(exact)! * 1e6 <= exact.seconds * 1e9 + exact.nanoseconds).toBe(
+      true,
+    );
   });
 
   it('parses only what it would save', () => {

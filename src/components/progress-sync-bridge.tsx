@@ -1,13 +1,46 @@
 import { useEffect, useRef, useState } from 'react';
-import { collection, doc, onSnapshot, runTransaction, serverTimestamp } from 'firebase/firestore';
+import { isCloudPaused } from '@/lib/cloud-api';
+import { pollSyncMarkerSoon } from '@/lib/cloud-sync-marker';
 import { getFirebaseServices } from '@/lib/firebase-client';
+import { firestoreErrorCode } from '@/lib/firestore-error-code';
 import { listenRetryDelay } from '@/lib/listen-retry';
-import { compareProgress, parseProgressRecord } from '@/lib/progress-sync';
-import { connectProgressSync, trackLocalProgress, type ProgressSyncState } from '@/lib/progress-sync-client';
 import { PROGRESS_SYNC_NOW_EVENT } from '@/lib/progress-events';
+import { listenCloudProgress, writeCloudProgress } from '@/lib/progress-sync-api';
+import { connectProgressSync, trackLocalProgress, type ProgressSyncState } from '@/lib/progress-sync-client';
 
 // Each reconnect re-reads every progress record: wait 1 min (5 min over quota), doubling up to 30 min.
 const RECONNECT = { base: 60_000, quota: 5 * 60_000, max: 30 * 60_000 };
+/** Passing read failures stay off the card until this many came in a row. */
+const SHOWN_AFTER_FAILURES = 3;
+/** A spent budget that names no reset time is tried again after the quota pause. */
+const DEFAULT_PAUSE_MS = 5 * 60_000;
+/** The budgets reset every Pacific midnight: a later time is not believed. */
+const MAX_PAUSE_MS = 26 * 60 * 60_000;
+/** A pause's end starts the retry it waited for; this long after, the card shows what that retry said. */
+const PAUSE_GRACE_MS = 2_000;
+const STORAGE_FAILURE = '無法同步未完成作答，請確認瀏覽器儲存空間與 Firebase 設定。';
+
+interface Pauses {
+  /** Until when reading progress was refused for a spent daily budget (epoch ms), 0 for not. */
+  reads: number;
+  writes: number;
+}
+
+function pauseEnd(cause: { retryAt?: number }) {
+  const now = Date.now();
+  const at = cause.retryAt;
+  return typeof at === 'number' && Number.isFinite(at) && at > now
+    ? Math.min(at, now + MAX_PAUSE_MS)
+    : now + DEFAULT_PAUSE_MS;
+}
+
+/**
+ * The route never answers 404 on purpose: any 404 (a deployment without it, during a rollback)
+ * is a passing failure that a timer may fix, not a missing setup.
+ */
+function backoffCause(cause: unknown) {
+  return firestoreErrorCode(cause) === 'not-found' ? { code: 'unavailable' } : cause;
+}
 
 export function ProgressSyncBridge({ userId, onStatus }: {
   userId: string | null;
@@ -17,6 +50,12 @@ export function ProgressSyncBridge({ userId, onStatus }: {
   // Kept across re-subscribes: each one re-reads every progress record.
   const listenerFailed = useRef(false);
   const listenFailures = useRef(0);
+  /** A spent budget or a throttle: going online or 立即同步 does not read again before this. */
+  const holdUntil = useRef(0);
+  // Each kind of call ends only its own pause: the budget counts reads and writes apart.
+  const pauses = useRef<Pauses>({ reads: 0, writes: 0 });
+  /** What the sync last reported, shown whenever no pause covers it. */
+  const lastState = useRef<ProgressSyncState>({ status: 'idle', error: '' });
   useEffect(() => {
     try {
       let writer = localStorage.getItem('shaneweb:progress-writer');
@@ -28,58 +67,141 @@ export function ProgressSyncBridge({ userId, onStatus }: {
     } catch { /* Local storage failures are reported by the practice pages. */ }
   }, []);
   useEffect(() => {
-    // A healthy listener reconnects by itself after going offline.
-    const online = () => { if (listenerFailed.current) setRetry(value => value + 1); };
+    // A healthy listener needs nothing on going online; a failed one reads again unless held.
+    const online = () => {
+      if (listenerFailed.current && Date.now() >= holdUntil.current)
+        setRetry((value) => value + 1);
+    };
     window.addEventListener('online', online);
     return () => window.removeEventListener('online', online);
   }, []);
-  useEffect(() => { listenFailures.current = 0; }, [userId]);
+  useEffect(() => {
+    listenFailures.current = 0;
+    holdUntil.current = 0;
+    pauses.current = { reads: 0, writes: 0 };
+  }, [userId]);
   useEffect(() => {
     listenerFailed.current = false;
-    const firebase = getFirebaseServices();
-    if (!firebase || !userId) {
-      onStatus({ status: 'idle', error: '' });
+    if (!getFirebaseServices() || !userId) {
+      lastState.current = { status: 'idle', error: '' };
+      onStatus(lastState.current);
       return;
     }
-    const reconnect = () => { if (listenerFailed.current) setRetry(value => value + 1); };
+    const uid = userId;
+    let active = true;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let pauseTimer: ReturnType<typeof setTimeout> | undefined;
+    // Set by pagehide before the sync's own pagehide flush runs (listeners run in order).
+    let leaving = false;
+    const publish = () => {
+      if (!active) return;
+      clearTimeout(pauseTimer);
+      const until = Math.max(pauses.current.reads, pauses.current.writes);
+      // A conflict needs a choice whatever the budget.
+      if (until > Date.now() && lastState.current.status !== 'conflict') {
+        onStatus({ status: 'paused', error: '', pausedUntil: until });
+        pauseTimer = setTimeout(publish, until - Date.now() + PAUSE_GRACE_MS);
+      } else {
+        onStatus(lastState.current);
+      }
+    };
+    const report = (state: ProgressSyncState) => {
+      if (!active) return;
+      lastState.current = state;
+      publish();
+    };
+    const resume = (kind: keyof Pauses) => {
+      if (!pauses.current[kind]) return;
+      pauses.current = { ...pauses.current, [kind]: 0 };
+      publish();
+    };
+    const reconnect = () => {
+      // Healthy: ask the marker now, so another device's progress arrives without waiting.
+      if (!listenerFailed.current) pollSyncMarkerSoon();
+      else if (Date.now() >= holdUntil.current) setRetry((value) => value + 1);
+    };
+    const hide = () => {
+      leaving = true;
+    };
+    const show = () => {
+      leaving = false;
+    };
+    window.addEventListener('pagehide', hide);
+    window.addEventListener('pageshow', show);
     window.addEventListener(PROGRESS_SYNC_NOW_EVENT, reconnect);
+    const removeListeners = () => {
+      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pageshow', show);
+      window.removeEventListener(PROGRESS_SYNC_NOW_EVENT, reconnect);
+    };
     try {
-      let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-      const progress = collection(firebase.db, 'users', userId, 'progress');
-      const disconnect = connectProgressSync(localStorage, userId, {
-        listen(receive, failed) {
-          return onSnapshot(progress, { includeMetadataChanges: true }, snapshot => {
-            if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
-            listenFailures.current = 0;
-            receive(Object.fromEntries(snapshot.docs.map(item => [item.id, item.data()])));
-          }, (cause) => {
-            listenerFailed.current = true;
-            failed(cause);
-            const pause = listenRetryDelay(cause, listenFailures.current, RECONNECT);
-            // Rules, account or setup problems wait for 立即同步, going online or another account.
-            if (pause === null) return;
-            listenFailures.current++;
-            reconnectTimer = setTimeout(() => setRetry(value => value + 1), pause);
-          });
+      const disconnect = connectProgressSync(
+        localStorage,
+        uid,
+        {
+          listen(receive, failed) {
+            return listenCloudProgress(uid, {
+              receive(records) {
+                listenFailures.current = 0;
+                holdUntil.current = 0;
+                resume('reads');
+                receive(records);
+              },
+              fail(cause) {
+                listenerFailed.current = true;
+                const paused = isCloudPaused(cause);
+                if (paused)
+                  pauses.current = { ...pauses.current, reads: pauseEnd(cause) };
+                const backoff = backoffCause(cause);
+                const failures = listenFailures.current;
+                let pause = listenRetryDelay(backoff, failures, RECONNECT);
+                if (paused && pause !== null)
+                  pause = Math.max(pause, pauses.current.reads - Date.now());
+                const throttled = firestoreErrorCode(backoff) === 'resource-exhausted';
+                // A passing failure stays quiet twice; a refusal, a spent budget or a third in a row shows.
+                if (pause === null || throttled || failures + 1 >= SHOWN_AFTER_FAILURES)
+                  failed(cause);
+                holdUntil.current = pause !== null && throttled ? Date.now() + pause : 0;
+                // Rules, account or setup problems wait for 立即同步, going online or another account.
+                if (pause === null) return;
+                listenFailures.current = failures + 1;
+                reconnectTimer = setTimeout(() => setRetry((value) => value + 1), pause);
+              },
+            });
+          },
+          async write(id, record) {
+            try {
+              const accepted = await writeCloudProgress(uid, id, record, {
+                leaving: leaving || document.visibilityState === 'hidden',
+              });
+              resume('writes');
+              return accepted;
+            } catch (cause) {
+              if (isCloudPaused(cause))
+                pauses.current = { ...pauses.current, writes: pauseEnd(cause) };
+              throw cause;
+            }
+          },
         },
-        write(id, record) {
-          return runTransaction(firebase.db, async transaction => {
-            const ref = doc(progress, id);
-            const snapshot = await transaction.get(ref);
-            const remote = snapshot.exists() ? parseProgressRecord(id, snapshot.data()) : null;
-            if (snapshot.exists() && !remote) throw new Error('Invalid cloud progress');
-            if (remote && compareProgress(remote, record) >= 0) return remote;
-            transaction.set(ref, { ...record, syncedAt: serverTimestamp() });
-            return record;
-          });
-        },
-      }, onStatus);
-      return () => { clearTimeout(reconnectTimer); window.removeEventListener(PROGRESS_SYNC_NOW_EVENT, reconnect); disconnect(); };
+        report,
+      );
+      return () => {
+        active = false;
+        clearTimeout(reconnectTimer);
+        clearTimeout(pauseTimer);
+        removeListeners();
+        disconnect();
+      };
     } catch {
       // Storage may have room again by the next 立即同步 or online event.
       listenerFailed.current = true;
-      onStatus({ status: 'error', error: '無法同步未完成作答，請確認瀏覽器儲存空間與 Firebase 設定。' });
-      return () => window.removeEventListener(PROGRESS_SYNC_NOW_EVENT, reconnect);
+      lastState.current = { status: 'error', error: STORAGE_FAILURE };
+      onStatus(lastState.current);
+      return () => {
+        active = false;
+        clearTimeout(pauseTimer);
+        removeListeners();
+      };
     }
   }, [onStatus, retry, userId]);
   return null;

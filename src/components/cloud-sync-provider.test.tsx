@@ -8,7 +8,6 @@ import {
   parseCloudNote,
   pendingAttemptUploads,
   readAttemptChanges,
-  uploadEach,
   useCloudSync,
 } from '@/components/cloud-sync-provider';
 import { dailyActivityRecord } from '@/features/practice/daily-practice-recording';
@@ -95,21 +94,17 @@ describe('CloudSyncProvider', () => {
       .toContain('檢查網路');
   });
 
-  it('keeps uploading the other records when the server refuses one', async () => {
-    const upload = vi.fn((record: { id: string }) =>
-      record.id === 'practice'
-        ? Promise.reject(new Error('permission-denied'))
-        : Promise.resolve(),
-    );
-
-    await expect(
-      uploadEach([{ id: 'paper' }, { id: 'practice' }, { id: 'later' }], upload),
-    ).resolves.toEqual({ synced: ['paper', 'later'], failed: true });
-    expect(upload).toHaveBeenCalledTimes(3);
-    await expect(uploadEach([{ id: 'paper' }], upload)).resolves.toEqual({
-      synced: ['paper'],
-      failed: false,
-    });
+  it('offers only records neither confirmed, on their way, refused nor deleted', () => {
+    const records = ['confirmed', 'sending', 'refused', 'deleted', 'new'].map((id) => ({ id }));
+    expect(
+      pendingAttemptUploads(
+        records,
+        new Set(['confirmed']),
+        new Set(['sending']),
+        new Set(['refused']),
+        new Set(['deleted']),
+      ),
+    ).toEqual([{ id: 'new' }]);
   });
 
   it('does not re-upload attempts already present on the server', () => {

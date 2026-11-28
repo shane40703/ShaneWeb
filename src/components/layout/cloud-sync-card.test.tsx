@@ -5,13 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QuizAttempt } from '@/lib/types';
 import { CloudSyncCard } from './cloud-sync-card';
 
-type CloudStatus = 'disabled' | 'signed-out' | 'syncing' | 'pending' | 'synced' | 'error';
+type CloudStatus = 'disabled' | 'signed-out' | 'syncing' | 'pending' | 'synced' | 'error' | 'paused';
 
 const mocks = vi.hoisted(() => ({
   cloud: {
     user: null as User | null,
     status: 'signed-out' as CloudStatus,
     error: '',
+    pausedUntil: null as number | null,
     progressConflicts: [] as { id: string; localUpdatedAt: number; remoteUpdatedAt: number }[],
     syncProgressNow: vi.fn(),
     resolveProgressConflict: vi.fn(),
@@ -48,7 +49,7 @@ async function openCard(name: string) {
 }
 
 beforeEach(() => {
-  setCloud({ user: null, status: 'signed-out', error: '', progressConflicts: [] });
+  setCloud({ user: null, status: 'signed-out', error: '', pausedUntil: null, progressConflicts: [] });
   mocks.cloud.signIn.mockClear();
   mocks.cloud.signOut.mockClear();
   mocks.cloud.syncProgressNow.mockClear();
@@ -265,5 +266,33 @@ describe('CloudSyncCard signed in', () => {
     expect(card).toHaveTextContent('已同步');
     expect(card).not.toHaveTextContent('最新作答仍保存在本機');
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says 同步暫停 and when syncing goes on while the day\'s cloud budget is spent', async () => {
+    setCloud({ status: 'paused', pausedUntil: new Date(2026, 10, 28, 16, 5).getTime() });
+    const { card } = await openCard('林建築，同步暫停');
+
+    expect(card).toHaveTextContent('同步暫停');
+    expect(card).toHaveTextContent(
+      '今天的雲端同步額度已用完，紀錄都保存在這台裝置，16:05 後會自動繼續同步。',
+    );
+    // Nothing failed: nothing is read out as an alert.
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('still explains a pause whose end it was not told', async () => {
+    setCloud({ status: 'paused', pausedUntil: null });
+    const { card } = await openCard('林建築，同步暫停');
+
+    expect(card).toHaveTextContent(
+      '今天的雲端同步額度已用完，紀錄都保存在這台裝置，稍後會自動繼續同步。',
+    );
+  });
+
+  it('leaves the pause line out once syncing goes on', async () => {
+    setCloud({ status: 'synced', pausedUntil: null });
+    const { card } = await openCard('林建築，已同步');
+
+    expect(card).not.toHaveTextContent('額度已用完');
   });
 });

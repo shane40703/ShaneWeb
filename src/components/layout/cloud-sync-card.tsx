@@ -4,6 +4,7 @@ import {
   IconChevronDown,
   IconCloud,
   IconCloudCheck,
+  IconCloudPause,
   IconCloudX,
   IconLoader2,
   IconLogout,
@@ -41,6 +42,19 @@ function SyncedContents({ label }: { label: string }) {
   );
 }
 
+/** HH:mm on this device's clock. */
+function clockTime(ms: number) {
+  const time = new Date(ms);
+  return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+}
+
+/** While the day's cloud budget is spent: nothing is lost, and syncing resumes by itself. */
+function pausedLine(until: number | null) {
+  return until === null
+    ? '今天的雲端同步額度已用完，紀錄都保存在這台裝置，稍後會自動繼續同步。'
+    : `今天的雲端同步額度已用完，紀錄都保存在這台裝置，${clockTime(until)} 後會自動繼續同步。`;
+}
+
 function RecordLine() {
   const { state } = useAppState();
   const records = countSavedRecords(state);
@@ -73,8 +87,9 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
   const syncing = cloud.status === 'syncing';
   const pending = cloud.status === 'pending';
   const failed = cloud.status === 'error';
+  const paused = cloud.status === 'paused';
   const name = user?.displayName || '已登入';
-  const statusText = syncing ? '同步中' : pending ? '作答進度待同步' : cloud.progressConflicts.length ? '作答進度衝突' : failed ? '同步失敗' : '已同步';
+  const statusText = syncing ? '同步中' : pending ? '作答進度待同步' : cloud.progressConflicts.length ? '作答進度衝突' : failed ? '同步失敗' : paused ? '同步暫停' : '已同步';
   const triggerLabel = user
     ? `${name}，${statusText}`
     : syncing
@@ -108,6 +123,8 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
             <IconCloud size={16} stroke={2} aria-hidden="true" />
           ) : failed ? (
             <IconCloudX size={16} stroke={2} aria-hidden="true" />
+          ) : paused ? (
+            <IconCloudPause size={16} stroke={2} aria-hidden="true" />
           ) : (
             <IconCloudCheck size={16} stroke={2} aria-hidden="true" />
           )}
@@ -146,6 +163,8 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
                       <IconAlertTriangle size={16} stroke={2} aria-hidden="true" />
                     ) : pending ? (
                       <IconCloud size={16} stroke={2} aria-hidden="true" />
+                    ) : paused ? (
+                      <IconCloudPause size={16} stroke={2} aria-hidden="true" />
                     ) : (
                       <IconCloudCheck size={16} stroke={2} aria-hidden="true" />
                     )}
@@ -154,6 +173,9 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
                       {/* The provider keeps an old error after a later good sync; only a failure shows it. */}
                       {failed && cloud.error ? (
                         <span className={styles.statusError}>{cloud.error}</span>
+                      ) : null}
+                      {paused ? (
+                        <span className={styles.statusDetail}>{pausedLine(cloud.pausedUntil)}</span>
                       ) : null}
                     </p>
                   </div>

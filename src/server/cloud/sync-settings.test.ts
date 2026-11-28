@@ -1,0 +1,429 @@
+// @vitest-environment node
+import { describe, expect, it } from 'vitest';
+import { Timestamp } from 'firebase-admin/firestore';
+import { DEFAULT_THEME_PALETTES } from '@/lib/theme';
+import { MAX_PROGRESS_BYTES } from '@/lib/progress-sync';
+import { fakeRequest, fakeResponse, type FakeRequestInit } from '@/test/cloud-route';
+import { CloudError } from './errors.server';
+import { createCloudRouter } from './router.server';
+import {
+  decodeProgressCursor,
+  encodeProgressCursor,
+  interfaceDocument,
+  progressPage,
+  readPreferencesUpload,
+  readProgressUpload,
+  syncSettingsRoutes,
+} from './sync-settings.server';
+import { fakeCloudDeps, fakeFirestore } from './testing';
+
+const NOW = new Date('2026-11-28T12:00:00Z');
+const signedIn = { authorization: 'Bearer token-user-1' };
+
+const preferences = {
+  mode: 'dark',
+  customPalettes: { dark: DEFAULT_THEME_PALETTES.dark },
+  questionFontSize: 22,
+  optionFontSize: 20,
+};
+
+/** A paper draft as the mock-exam page saves it. */
+const draft = JSON.stringify({
+  'law-114-01': {
+    selected: 2,
+    eliminatedOptions: [1],
+    elapsedSeconds: 20,
+    startedAt: '2026-11-07',
+  },
+});
+const record = (overrides: Record<string, unknown> = {}) => ({
+  version: 1,
+  payload: draft,
+  updatedAt: 1_000,
+  writer: 'desktop',
+  ...overrides,
+});
+
+function refusal(run: () => unknown) {
+  try {
+    run();
+  } catch (error) {
+    expect(error).toBeInstanceOf(CloudError);
+    return error as CloudError;
+  }
+  throw new Error('expected a refusal');
+}
+
+async function send(
+  init: FakeRequestInit,
+  docs: Record<string, Record<string, unknown>> = {},
+) {
+  const { db } = fakeFirestore(docs);
+  const { deps, lease } = fakeCloudDeps({ db, now: () => NOW });
+  const router = createCloudRouter([syncSettingsRoutes], { deps: () => deps });
+  const { res, sent } = fakeResponse();
+  await router(fakeRequest({ headers: signedIn, ...init }), res);
+  return { sent, lease };
+}
+
+describe('sync settings routes', () => {
+  it('registers 介面偏好 and 未完成作答進度, all signed in and never cached', () => {
+    expect(
+      syncSettingsRoutes.map(({ path, route }) => `${route.methods.join(',')} ${path}`),
+    ).toEqual([
+      'GET /sync/interface',
+      'PUT /sync/interface',
+      'GET /sync/progress',
+      'POST /sync/progress',
+      'GET /sync/progress/after/:cursor',
+    ]);
+    for (const { route } of syncSettingsRoutes) {
+      expect(route.auth).toBe('required');
+      expect(route.rate).toBe('authenticated');
+      expect('cache' in route && route.cache).toBeFalsy();
+    }
+  });
+
+  it("reads the signed-in account's interface document as stored, for one read", async () => {
+    const { sent } = await send(
+      { path: '/sync/interface' },
+      {
+        'users/user-1/settings/interface': {
+          ...preferences,
+          questionFontSize: 15,
+          updatedAt: '2026-11-27T10:00:00.000Z',
+          syncedAt: Timestamp.fromMillis(1_764_000_000_123),
+        },
+        'users/user-2/settings/interface': { ...preferences, mode: 'light' },
+      },
+    );
+    expect(sent.statusCode).toBe(200);
+    // Not parsed away: the browser decides what it can apply.
+    expect(sent.body).toEqual({
+      exists: true,
+      data: {
+        ...preferences,
+        questionFontSize: 15,
+        updatedAt: '2026-11-27T10:00:00.000Z',
+      },
+      syncedAt: 1_764_000_000_123,
+    });
+    expect(sent.headers['x-cloud-cost']).toBe('reads=1;writes=0');
+    expect(sent.headers['cache-control']).toBe('private, no-store');
+
+    const missing = await send({ path: '/sync/interface' });
+    expect(missing.sent.body).toEqual({ exists: false, data: null, syncedAt: null });
+  });
+
+  it('needs a signed-in account and answers 405 with the methods each path has', async () => {
+    for (const path of ['/sync/interface', '/sync/progress', '/sync/progress/after/x']) {
+      const { sent } = await send({ path, headers: {} });
+      expect(sent.statusCode, path).toBe(401);
+      expect(sent.body).toMatchObject({ error: { code: 'unauthenticated' } });
+    }
+    let { sent } = await send({ method: 'PATCH', path: '/sync/interface' });
+    expect(sent.statusCode).toBe(405);
+    expect(sent.headers.allow).toBe('GET, PUT');
+    ({ sent } = await send({ method: 'DELETE', path: '/sync/progress' }));
+    expect(sent.headers.allow).toBe('GET, POST');
+  });
+
+  it('refuses bad uploads and cursors before any Firestore use', async () => {
+    const cases: FakeRequestInit[] = [
+      {
+        method: 'PUT',
+        path: '/sync/interface',
+        body: { preferences: { ...preferences, mode: 'sepia' } },
+      },
+      { method: 'PUT', path: '/sync/interface', body: 'not json' },
+      {
+        method: 'POST',
+        path: '/sync/progress',
+        body: { id: 'paper-law-1145', record: record() },
+      },
+      {
+        method: 'POST',
+        path: '/sync/progress',
+        body: { id: 'practice', record: record() },
+      },
+      { method: 'GET', path: '/sync/progress/after/not-a-cursor' },
+    ];
+    for (const init of cases) {
+      const { sent, lease } = await send(init);
+      expect(sent.statusCode, JSON.stringify(init)).toBe(400);
+      expect(sent.body).toMatchObject({ error: { code: 'invalid-argument' } });
+      expect(sent.headers['x-cloud-cost']).toBe('reads=0;writes=0');
+      expect(lease).not.toHaveBeenCalled();
+    }
+    const { sent } = await send({
+      method: 'PUT',
+      path: '/sync/interface',
+      body: { preferences, padding: 'x'.repeat(9 * 1024) },
+    });
+    expect(sent.statusCode).toBe(413);
+  });
+});
+
+describe('interface uploads', () => {
+  it('takes exactly the four preferences a device has, each palette checked', () => {
+    expect(readPreferencesUpload({ preferences })).toEqual(preferences);
+    expect(
+      readPreferencesUpload({
+        preferences: { ...preferences, mode: 'light', customPalettes: {} },
+      }),
+    ).toEqual({ ...preferences, mode: 'light', customPalettes: {} });
+  });
+
+  it('refuses anything the browser would not apply, or what the old rules refused', () => {
+    const { text, ...fivePalette } = DEFAULT_THEME_PALETTES.dark;
+    void text;
+    const unreadable = {
+      ...DEFAULT_THEME_PALETTES.dark,
+      text: DEFAULT_THEME_PALETTES.dark.background,
+    };
+    const bodies = [
+      {},
+      { preferences: null },
+      { preferences: [] },
+      { preferences: { ...preferences, questionFontSize: 15 } },
+      { preferences: { ...preferences, optionFontSize: '18' } },
+      { preferences: { ...preferences, mode: 'system' } },
+      { preferences: { ...preferences, customPalettes: [] } },
+      { preferences: { ...preferences, customPalettes: { dark: fivePalette } } },
+      { preferences: { ...preferences, customPalettes: { dark: unreadable } } },
+      {
+        preferences: {
+          ...preferences,
+          customPalettes: { dark: { ...DEFAULT_THEME_PALETTES.dark, accent: 'blue' } },
+        },
+      },
+      {
+        preferences: {
+          ...preferences,
+          customPalettes: { sepia: DEFAULT_THEME_PALETTES.light },
+        },
+      },
+      { preferences: { ...preferences, updatedAt: '2026-11-28T12:00:00.000Z' } },
+      { preferences: { mode: 'dark', customPalettes: {}, questionFontSize: 18 } },
+    ];
+    for (const body of bodies) {
+      expect(
+        refusal(() => readPreferencesUpload(body)),
+        JSON.stringify(body),
+      ).toMatchObject({
+        code: 'invalid-argument',
+        reason: 'invalid-preferences',
+        httpStatus: 400,
+      });
+    }
+  });
+
+  it('stores the fields the old setDoc stored, with the server clock', () => {
+    expect(interfaceDocument(preferences as never, NOW)).toEqual({
+      mode: 'dark',
+      customPalettes: { dark: DEFAULT_THEME_PALETTES.dark },
+      questionFontSize: 22,
+      optionFontSize: 20,
+      updatedAt: '2026-11-28T12:00:00.000Z',
+    });
+  });
+});
+
+describe('progress uploads', () => {
+  it('takes one record of a draft, a daily set or a tombstone', () => {
+    expect(readProgressUpload({ id: 'paper-law-114', record: record() })).toEqual({
+      id: 'paper-law-114',
+      record: record(),
+    });
+    const practice = JSON.stringify({
+      version: 1,
+      id: 'daily-1',
+      subject: 'law',
+      rangeStart: 113,
+      rangeEnd: 114,
+      category: 'all',
+      questionIds: ['law-114-01'],
+      optionOrders: {},
+      drafts: {},
+      answers: {},
+      eliminated: {},
+      elapsedSeconds: {},
+      currentIndex: 0,
+    });
+    expect(
+      readProgressUpload({ id: 'practice', record: record({ payload: practice }) }).record
+        .payload,
+    ).toBe(practice);
+    expect(
+      readProgressUpload({ id: 'paper-env-099', record: record({ payload: null }) })
+        .record,
+    ).toEqual(record({ payload: null }));
+  });
+
+  it('refuses ids and record shapes the rules refused', () => {
+    for (const id of [
+      'paper-law-1145',
+      'paper-math-114',
+      'practice/../x',
+      '..',
+      'Practice',
+      7,
+    ]) {
+      expect(
+        refusal(() => readProgressUpload({ id, record: record() })).reason,
+        String(id),
+      ).toBe('invalid-progress-id');
+    }
+    const { writer, ...missing } = record();
+    void writer;
+    for (const value of [
+      null,
+      [],
+      'record',
+      missing,
+      { ...record(), syncedAt: 1 },
+      record({ version: 2 }),
+      record({ updatedAt: -1 }),
+      record({ updatedAt: 1.5 }),
+      record({ updatedAt: '1000' }),
+      record({ updatedAt: 2 ** 53 }),
+      record({ writer: '' }),
+      record({ writer: 'w'.repeat(81) }),
+      record({ writer: 42 }),
+      record({ payload: 42 }),
+      record({ payload: { draft } }),
+    ]) {
+      expect(
+        refusal(() => readProgressUpload({ id: 'paper-law-114', record: value })),
+        JSON.stringify(value),
+      ).toMatchObject({ code: 'invalid-argument', reason: 'invalid-progress' });
+    }
+    expect(
+      readProgressUpload({
+        id: 'paper-law-114',
+        record: record({ writer: 'w'.repeat(80) }),
+      }),
+    ).toBeTruthy();
+  });
+
+  it('refuses a payload another device could not read back', () => {
+    for (const [id, payload] of [
+      ['practice', 'garbage'],
+      ['practice', JSON.stringify({ version: 1, subject: 'law', questionIds: [] })],
+      ['paper-law-114', '{}'],
+      ['paper-law-114', '[1, 2]'],
+    ] as const) {
+      expect(
+        refusal(() => readProgressUpload({ id, record: record({ payload }) })),
+        payload,
+      ).toMatchObject({ reason: 'invalid-progress' });
+    }
+  });
+
+  it('measures the payload limit in UTF-8 bytes, as the browser does', () => {
+    const shell = (startedAt: string) =>
+      JSON.stringify({ 'law-114-01': { elapsedSeconds: 1, startedAt } });
+    const room = MAX_PROGRESS_BYTES - shell('').length;
+    const largest = shell('x'.repeat(room));
+    expect(Buffer.byteLength(largest)).toBe(MAX_PROGRESS_BYTES);
+    expect(
+      readProgressUpload({ id: 'paper-law-114', record: record({ payload: largest }) })
+        .record.payload,
+    ).toBe(largest);
+    expect(
+      refusal(() =>
+        readProgressUpload({
+          id: 'paper-law-114',
+          record: record({ payload: shell('x'.repeat(room + 1)) }),
+        }),
+      ).reason,
+    ).toBe('progress-too-large');
+    // Fewer characters than the limit, more bytes: the rules would have let it through.
+    const wide = shell('漢'.repeat(Math.ceil(room / 3) + 1));
+    expect(wide.length).toBeLessThan(MAX_PROGRESS_BYTES);
+    expect(
+      refusal(() =>
+        readProgressUpload({ id: 'paper-law-114', record: record({ payload: wide }) }),
+      ).reason,
+    ).toBe('progress-too-large');
+  });
+});
+
+describe('progress pages', () => {
+  const doc = (id: string, payload: string | null = draft) => ({
+    id,
+    data: () => ({
+      version: 1,
+      payload,
+      updatedAt: 5,
+      writer: 'w',
+      syncedAt: Timestamp.fromMillis(1_764_000_000_000),
+    }),
+  });
+
+  it('carries every record of a short page as stored, with no cursor', () => {
+    expect(
+      progressPage([doc('paper-law-114'), doc('practice', null)], {
+        full: false,
+        budgetBytes: 3_500_000,
+      }),
+    ).toEqual({
+      records: [
+        {
+          id: 'paper-law-114',
+          data: { version: 1, payload: draft, updatedAt: 5, writer: 'w' },
+          syncedAt: 1_764_000_000_000,
+        },
+        {
+          id: 'practice',
+          data: { version: 1, payload: null, updatedAt: 5, writer: 'w' },
+          syncedAt: 1_764_000_000_000,
+        },
+      ],
+      nextCursor: null,
+    });
+    expect(progressPage([], { full: false, budgetBytes: 10 })).toEqual({
+      records: [],
+      nextCursor: null,
+    });
+  });
+
+  it('names where the next page starts when the page was full or went past the budget', () => {
+    const docs = ['paper-env-113', 'paper-law-114', 'practice'].map((id) => doc(id));
+    const full = progressPage(docs, { full: true, budgetBytes: 3_500_000 });
+    expect(full.records).toHaveLength(3);
+    expect(decodeProgressCursor(full.nextCursor!)).toBe('practice');
+
+    const one = JSON.stringify(
+      progressPage([docs[0]], { full: false, budgetBytes: 1e9 }).records[0],
+    ).length;
+    const cut = progressPage(docs, { full: false, budgetBytes: one * 2 + 1 });
+    expect(cut.records.map(({ id }) => id)).toEqual(['paper-env-113', 'paper-law-114']);
+    expect(decodeProgressCursor(cut.nextCursor!)).toBe('paper-law-114');
+    // Never an empty page: one record goes even when it alone is over the budget.
+    const alone = progressPage(docs, { full: false, budgetBytes: 1 });
+    expect(alone.records.map(({ id }) => id)).toEqual(['paper-env-113']);
+    expect(decodeProgressCursor(alone.nextCursor!)).toBe('paper-env-113');
+  });
+
+  it('only takes back cursors it gave', () => {
+    expect(decodeProgressCursor(encodeProgressCursor('paper-law-114'))).toBe(
+      'paper-law-114',
+    );
+    expect(encodeProgressCursor('paper-law-114')).toMatch(/^[A-Za-z0-9_-]+$/);
+    for (const cursor of [
+      '',
+      'paper-law-114',
+      'a/b',
+      Buffer.from(JSON.stringify({ id: 'users/x' })).toString('base64url'),
+      Buffer.from(JSON.stringify({ id: '..' })).toString('base64url'),
+      Buffer.from(JSON.stringify({ id: 7 })).toString('base64url'),
+      Buffer.from(JSON.stringify('practice')).toString('base64url'),
+      'x'.repeat(2101),
+    ]) {
+      expect(refusal(() => decodeProgressCursor(cursor)).reason, cursor).toBe(
+        'invalid-cursor',
+      );
+    }
+  });
+});

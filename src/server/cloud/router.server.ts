@@ -11,6 +11,8 @@ import {
   type CloudDeps,
   type HttpMethod,
 } from './handler.server';
+import { syncRecordRoutes } from './sync-records.server';
+import { syncSettingsRoutes } from './sync-settings.server';
 import { syncRoutes } from './sync.server';
 
 /**
@@ -152,4 +154,6 @@ export const cloudRouter = createCloudRouter([
   announcementRoutes,
   discussionRoutes,
   syncRoutes,
+  syncRecordRoutes,
+  syncSettingsRoutes,
 ]);

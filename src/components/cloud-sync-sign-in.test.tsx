@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   authCallback: null as null | ((user: unknown) => void),
   getRedirectResult: vi.fn(),
   signInWithRedirect: vi.fn(),
+  // Calls that would read or write an account's records: none while nobody is signed in.
+  cloudCalls: [] as string[],
 }));
 
 vi.mock('@/lib/firebase-client', () => ({
@@ -27,16 +29,31 @@ vi.mock('firebase/auth', () => ({
   signInWithRedirect: mocks.signInWithRedirect,
   signOut: vi.fn(),
 }));
-vi.mock('firebase/firestore', () => ({
-  collection: vi.fn(),
-  deleteDoc: vi.fn(),
-  doc: vi.fn(),
-  getDoc: vi.fn(),
-  getDocs: vi.fn(),
-  onSnapshot: vi.fn(),
-  runTransaction: vi.fn(),
-  serverTimestamp: vi.fn(),
-  setDoc: vi.fn(),
+vi.mock('@/lib/sync-api', () => {
+  const record = (name: string) => () => {
+    mocks.cloudCalls.push(name);
+    return new Promise(() => {});
+  };
+  return Object.fromEntries(
+    [
+      'readDeletionLog',
+      'pullAttempts',
+      'pullNotes',
+      'countAttempts',
+      'pushAttempts',
+      'pushNotes',
+      'deleteAttempts',
+      'readDifficult',
+      'applyDifficult',
+    ].map((name) => [name, record(name)]),
+  );
+});
+vi.mock('@/lib/cloud-sync-marker', () => ({
+  SYNC_MARKER_MIN_GAP_MS: 30_000,
+  subscribeSyncMarker: () => {
+    mocks.cloudCalls.push('subscribeSyncMarker');
+    return { baseline: new Promise(() => {}), unsubscribe: () => {} };
+  },
 }));
 vi.mock('@/state/app-state', () => ({
   useAppState: () => ({
@@ -93,6 +110,7 @@ describe('signing in with Google', () => {
     sessionStorage.clear();
     mocks.reportUser = true;
     mocks.authCallback = null;
+    mocks.cloudCalls = [];
     mocks.getRedirectResult.mockReset().mockResolvedValue(null);
     // The page leaves for Google, so the call never comes back.
     mocks.signInWithRedirect.mockReset().mockReturnValue(new Promise(() => {}));
@@ -109,6 +127,8 @@ describe('signing in with Google', () => {
     expect(mocks.signInWithRedirect).toHaveBeenCalledOnce();
     expect(status()).toHaveTextContent('syncing');
     expect(sessionStorage.getItem(PENDING_KEY)).toBe('1');
+    // Nobody is signed in yet: no record is read or written, no marker polled.
+    expect(mocks.cloudCalls).toEqual([]);
   });
 
   it('signs in from an iPhone Home Screen web app too', async () => {

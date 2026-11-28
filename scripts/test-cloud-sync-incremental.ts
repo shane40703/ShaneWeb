@@ -1,6 +1,8 @@
 /**
  * Run only against the local emulator: npm run test:sync-emulator. Checks, with the real SDK
- * and firestore.rules, what the incremental cloud sync of 作答紀錄 and 筆記 relies on.
+ * and firestore.rules, what the incremental cloud sync of 作答紀錄 and 筆記 relied on while
+ * the browser used the SDK, as tabs of the old app still do until the rules deny them; the
+ * same behaviour through /api/cloud is in scripts/test-api-records.ts.
  */
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
@@ -17,6 +19,7 @@ import {
   getFirestore,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -25,11 +28,31 @@ import {
   type Query,
 } from 'firebase/firestore';
 import {
-  deleteAndLogAttempts,
-  deletionLogRef,
   parseDeletionLog,
   syncedAtMillis,
+  withDeletions,
 } from '../src/lib/cloud-sync-checkpoint';
+
+/** The account's deletion log, as the old app addressed it. */
+function deletionLogRef(db: Firestore, uid: string) {
+  return doc(db, 'users', uid, 'deletions', 'attempts');
+}
+
+/** The old app's delete-and-log transaction; the server runs the same one now. */
+function deleteAndLogAttempts(db: Firestore, uid: string, attemptIds: readonly string[]) {
+  const log = deletionLogRef(db, uid);
+  return runTransaction(db, async (transaction) => {
+    const snapshot = await transaction.get(log);
+    const logged = snapshot.exists() ? parseDeletionLog(snapshot.data()) : [];
+    attemptIds.forEach((attemptId) =>
+      transaction.delete(doc(db, 'users', uid, 'attempts', attemptId)),
+    );
+    transaction.set(log, {
+      attemptIds: withDeletions(logged, attemptIds),
+      syncedAt: serverTimestamp(),
+    });
+  });
+}
 
 const host = process.env.FIRESTORE_EMULATOR_HOST;
 if (!host || !/^(127\.0\.0\.1|localhost):\d+$/.test(host)) {
