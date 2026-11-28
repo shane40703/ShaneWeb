@@ -2,19 +2,13 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastProvider } from '@/components/ui/ui';
 import { ExamsPage } from '@/features/exams/exams-page';
+import type { DiscussionPostDto } from '@/lib/discussion-posts';
 import { examsSlug } from '@/lib/question-path';
+import { forgetSharedDiscussions } from '@/lib/shared-discussions';
 import type { Question } from '@/lib/types';
 import { AppStateProvider } from '@/state/app-state';
-
-type Constraint = { field: string; op: string; value: unknown };
-type Listener = {
-  path: string;
-  constraints: Constraint[];
-  options?: { includeMetadataChanges?: boolean; source?: string };
-  next: (snapshot: unknown) => void;
-  error: (reason: unknown) => void;
-  active: boolean;
-};
+import { settleCloud, stubCloudFetch, type CloudFetchStub } from '@/test/cloud-fetch';
+import { fillRichEditor } from '@/test/rich-editor';
 
 const router = vi.hoisted(() => ({
   isReady: true,
@@ -24,9 +18,7 @@ const router = vi.hoisted(() => ({
   // Next's push settles once the new place has rendered.
   push: vi.fn(() => Promise.resolve(true)),
 }));
-// Every onSnapshot is recorded with its target, and the test decides when each one answers.
-const listeners = vi.hoisted(() => [] as Listener[]);
-// Signed in, so reading reactions would also open a report listener per post.
+// Signed in, so reading reactions also asks which posts this reader reported.
 const cloud = vi.hoisted(() => ({
   value: { user: { uid: 'reader-1' }, signIn: async () => {} },
 }));
@@ -35,58 +27,14 @@ vi.mock('next/router', () => ({ useRouter: () => router }));
 vi.mock('@/lib/firebase-client', () => ({
   firebaseConfigurationAvailable: () => true,
   firebaseRunsHere: () => true,
-  getFirebaseServices: () => ({ db: {}, auth: { currentUser: null } }),
+  getFirebaseServices: () => ({
+    auth: { currentUser: { uid: 'reader-1', getIdToken: async () => 'token-reader-1' } },
+  }),
+  firestoreDebugRequested: () => false,
 }));
 vi.mock('@/components/cloud-sync-provider', () => ({
   useOptionalCloudSync: () => cloud.value,
 }));
-vi.mock('firebase/storage', () => ({
-  getDownloadURL: vi.fn(),
-  ref: vi.fn(),
-  uploadString: vi.fn(),
-}));
-vi.mock('firebase/firestore', () => {
-  const target = (_db: unknown, ...path: string[]) => ({
-    path: path.join('/'),
-    constraints: [] as Constraint[],
-  });
-  return {
-    collection: target,
-    doc: target,
-    where: (field: string, op: string, value: unknown) => ({ field, op, value }),
-    query: (base: { path: string }, ...constraints: Constraint[]) => ({
-      path: base.path,
-      constraints,
-    }),
-    onSnapshot: (
-      { path, constraints }: { path: string; constraints: Constraint[] },
-      ...args: unknown[]
-    ) => {
-      // As in the SDK, the options object before the callbacks is optional.
-      const options =
-        typeof args[0] === 'function' ? undefined : (args.shift() as Listener['options']);
-      const [next, error] = args as [Listener['next'], Listener['error']];
-      const listener: Listener = {
-        path,
-        constraints,
-        options,
-        next,
-        error,
-        active: true,
-      };
-      listeners.push(listener);
-      return () => {
-        listener.active = false;
-      };
-    },
-    addDoc: vi.fn(),
-    deleteDoc: vi.fn(),
-    getDocs: vi.fn(),
-    serverTimestamp: vi.fn(),
-    setDoc: vi.fn(),
-    updateDoc: vi.fn(),
-  };
-});
 
 function question(id: string, questionNumber: number): Question {
   return {
@@ -105,12 +53,26 @@ function question(id: string, questionNumber: number): Question {
   };
 }
 
+function post(id: string, questionId: string, content: string): DiscussionPostDto {
+  return {
+    id,
+    questionId,
+    type: 'explanation',
+    content,
+    images: [],
+    createdAt: '2026-11-01T00:00:00.000Z',
+    authorId: `author-of-${id}`,
+    authorName: '匿名使用者',
+  };
+}
+
 const questions = [question('law-114-01', 1), question('law-114-02', 2)];
-const sharedPost = { id: 'post-1', questionId: 'law-114-01', content: '共享的詳解' };
-const secondPost = { id: 'post-2', questionId: 'law-114-02', content: '第二題的詳解' };
-const readFailure = '無法讀取共享投稿，請確認 Firestore 規則與網路連線。';
-// The last character of a paper's range, as the hook writes it.
-const rangeEnd = String.fromCharCode(0xf8ff);
+const sharedPost = post('post-1', 'law-114-01', '共享的詳解');
+const secondPost = post('post-2', 'law-114-02', '第二題的詳解');
+const readFailure = '無法讀取共享投稿，請檢查網路連線後重試。';
+const PAPER = '/discussions/paper/law/114';
+
+let api: CloudFetchStub;
 
 function page() {
   return (
@@ -124,94 +86,60 @@ function page() {
 
 const openTab = (name: RegExp) => fireEvent.click(screen.getByRole('tab', { name }));
 
-// The paper's listener and any listener of a question's own share this path.
-const postListeners = () =>
-  listeners.filter((listener) => listener.path === 'discussionPosts');
+const answerPaper = (posts: DiscussionPostDto[]) =>
+  act(() =>
+    api.answer('GET', PAPER, {
+      prefix: 'law-114-',
+      questionIds: [...new Set(posts.map((item) => item.questionId))],
+      posts,
+    }),
+  );
 
-const paperListener = () =>
-  listeners.findLast(
-    (listener) => listener.active && listener.constraints[0]?.op === '>=',
-  )!;
-
-const activeReactionPaths = () =>
-  listeners
-    .filter(
-      (listener) =>
-        listener.active && /\/(replies|likes|reports)(\/|$)/.test(listener.path),
-    )
-    .map((listener) => listener.path);
-
-function snapshot(posts: (typeof sharedPost)[], { fromCache = false } = {}) {
-  return {
-    size: posts.length,
-    metadata: { fromCache, hasPendingWrites: false },
-    docs: posts.map((post) => ({
-      id: post.id,
-      data: () => ({
-        questionId: post.questionId,
-        type: 'explanation',
-        content: post.content,
-        authorId: `author-of-${post.id}`,
-        createdAt: { toDate: () => new Date('2026-11-01T00:00:00.000Z') },
-      }),
-    })),
-  };
-}
-
-// The server answers unless `fromCache` says the device's cache answered on its own.
-function answerPaper(
-  posts: (typeof sharedPost)[],
-  options: { fromCache?: boolean } = {},
-) {
-  act(() => paperListener().next(snapshot(posts, options)));
-}
+const reactionCalls = () => api.callsTo('GET', /\/reactions$/);
 
 // jsdom does not scroll.
 vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
 
 describe('ExamsPage discussion reads', () => {
   beforeEach(() => {
+    forgetSharedDiscussions();
     window.localStorage.clear();
-    listeners.length = 0;
+    window.sessionStorage.clear();
+    api = stubCloudFetch();
     router.isReady = true;
     router.query = { slug: examsSlug('law-114-01') };
     router.replace.mockReset();
     router.push.mockReset();
   });
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    forgetSharedDiscussions();
+    vi.unstubAllGlobals();
+  });
 
-  it("reads each question from its paper's read, with no listener of its own", () => {
+  it("reads each question from its paper's read, with no read of its own", async () => {
     const view = render(page());
 
-    // One read, the paper's, which its tiles need anyway.
-    expect(postListeners()).toEqual([
-      expect.objectContaining({
-        constraints: [
-          { field: 'questionId', op: '>=', value: 'law-114-' },
-          { field: 'questionId', op: '<', value: `law-114-${rangeEnd}` },
-        ],
-        active: true,
-      }),
-    ]);
+    // One read, the paper's, which its tiles need anyway; nothing signed is sent with it.
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+    expect(api.calls[0].authorization).toBeNull();
 
     // 下一題 stays in the paper, and shows its posts from the same read at once.
-    const paper = paperListener();
-    answerPaper([sharedPost, secondPost]);
+    await answerPaper([sharedPost, secondPost]);
     router.query = { slug: examsSlug('law-114-02'), tab: 'discussion' };
     view.rerender(page());
     expect(screen.getByText('第二題的詳解')).toBeInTheDocument();
     expect(screen.queryByText('正在載入共享投稿…')).not.toBeInTheDocument();
-    expect(postListeners()).toEqual([paper]);
-    expect(paper.active).toBe(true);
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
   });
 
-  it('waits for the paper before saying there is no explanation, then shows and counts its posts', () => {
+  it('waits for the paper before saying there is no explanation, then shows and counts its posts', async () => {
     render(page());
     fireEvent.click(screen.getByRole('button', { name: '看解答' }));
     expect(screen.getByText('正在載入詳解…')).toBeInTheDocument();
     expect(screen.queryByText('目前尚無詳解。')).not.toBeInTheDocument();
 
-    answerPaper([sharedPost]);
+    await answerPaper([sharedPost]);
     expect(screen.getByText('共享的詳解')).toBeInTheDocument();
     expect(screen.queryByText('正在載入詳解…')).not.toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /討論區/ })).toHaveTextContent('討論區1');
@@ -222,61 +150,74 @@ describe('ExamsPage discussion reads', () => {
     ).toBeInTheDocument();
   });
 
-  it("does not take the paper's partial answer from the cache for no explanation", () => {
+  it("does not take the paper's earlier read for no explanation", async () => {
+    const view = render(page());
+    await answerPaper([sharedPost]);
+    // To the paper's overview and on to the second question: the paper is read anew.
+    router.query = { slug: ['law', '114'] };
+    view.rerender(page());
     router.query = { slug: examsSlug('law-114-02') };
-    render(page());
+    view.rerender(page());
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+
+    // The earlier read may be stale, so it cannot say this question has none.
     fireEvent.click(screen.getByRole('button', { name: '看解答' }));
-    // Another view of this tab read the first question's posts, so the cache answers the
-    // paper with those alone before the server does.
-    answerPaper([sharedPost], { fromCache: true });
     expect(screen.getByText('正在載入詳解…')).toBeInTheDocument();
     expect(screen.queryByText('目前尚無詳解。')).not.toBeInTheDocument();
 
-    // The server's answer has none for this question either.
-    answerPaper([sharedPost]);
+    await answerPaper([sharedPost]);
     expect(screen.getByText('目前尚無詳解。')).toBeInTheDocument();
     expect(screen.queryByText('正在載入詳解…')).not.toBeInTheDocument();
   });
 
-  it("shows the question's posts from the paper's cached answer at once", () => {
-    render(page());
-    fireEvent.click(screen.getByRole('button', { name: '看解答' }));
-    answerPaper([sharedPost], { fromCache: true });
+  it("shows the question's posts from the paper's earlier read at once", async () => {
+    const view = render(page());
+    await answerPaper([sharedPost]);
+    router.query = { slug: ['law', '114'] };
+    view.rerender(page());
+    router.query = { slug: examsSlug('law-114-01') };
+    view.rerender(page());
 
+    fireEvent.click(screen.getByRole('button', { name: '看解答' }));
     expect(screen.getByText('共享的詳解')).toBeInTheDocument();
     expect(screen.queryByText('正在載入詳解…')).not.toBeInTheDocument();
   });
 
-  it('reads replies, likes and reports once 討論區 opens, until another question is shown', () => {
+  it('reads replies, likes and reports once 討論區 opens, until another question is shown', async () => {
     const view = render(page());
-    answerPaper([sharedPost, secondPost]);
-    expect(activeReactionPaths()).toEqual([]);
+    await answerPaper([sharedPost, secondPost]);
+    expect(reactionCalls()).toEqual([]);
 
     openTab(/討論區/);
-    expect(activeReactionPaths()).toEqual([
-      'discussionPosts/post-1/replies',
-      'discussionPosts/post-1/likes',
-      'discussionPosts/post-1/reports/reader-1',
-    ]);
-    act(() =>
-      listeners
-        .findLast(
-          (listener) =>
-            listener.active && listener.path === 'discussionPosts/post-1/likes',
-        )!
-        .next({ size: 2, docs: [{ id: 'reader-1' }, { id: 'reader-2' }] }),
+    expect(api.waiting()).toEqual(['GET /discussions/question/law-114-01/reactions']);
+    await act(() =>
+      api.answer('GET', '/discussions/question/law-114-01/reactions', {
+        questionId: 'law-114-01',
+        reactions: { 'post-1': { replies: [], likedBy: ['reader-1', 'reader-2'] } },
+      }),
+    );
+    // Reports are private: asked for with the reader's token, for this question's posts.
+    expect(api.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/discussions/my-reports',
+      body: { postIds: ['post-1'] },
+      authorization: 'Bearer token-reader-1',
+    });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: ['post-1'] }),
     );
     expect(screen.getByRole('button', { name: '讚 2' })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
+    expect(screen.getByRole('button', { name: '已檢舉' })).toBeDisabled();
 
-    // Each listener opened again costs a read, so flipping tabs keeps the same ones.
-    const opened = listeners.length;
+    // Flipping tabs keeps what was read instead of reading it again.
+    const asked = api.calls.length;
     openTab(/^題目$/);
     openTab(/討論區/);
-    expect(listeners).toHaveLength(opened);
-    expect(activeReactionPaths()).toHaveLength(3);
+    await act(() => settleCloud());
+    expect(api.calls).toHaveLength(asked);
     expect(screen.getByRole('button', { name: '讚 2' })).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -286,39 +227,135 @@ describe('ExamsPage discussion reads', () => {
     openTab(/^題目$/);
     router.query = { slug: examsSlug('law-114-02') };
     view.rerender(page());
-    expect(activeReactionPaths()).toEqual([]);
     router.query = { slug: examsSlug('law-114-01') };
     view.rerender(page());
-    expect(activeReactionPaths()).toEqual([]);
-    expect(postListeners()).toEqual([paperListener()]);
+    await act(() => settleCloud());
+    expect(reactionCalls()).toHaveLength(1);
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
   });
 
-  it("shows the paper's read failure in 討論區 instead of an endless wait", () => {
+  it("shows the paper's read failure in 討論區 instead of an endless wait", async () => {
     router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
     render(page());
-    act(() => paperListener().error(new Error('resource-exhausted')));
+    await act(() =>
+      api.fail('GET', PAPER, 503, { code: 'unavailable', message: 'Firestore is down' }),
+    );
 
     expect(screen.getByRole('alert')).toHaveTextContent(readFailure);
     expect(screen.queryByText('正在載入共享投稿…')).not.toBeInTheDocument();
   });
 
-  it("waits for the paper's new read back from its overview, without the old failure", () => {
+  it('says a failed new read for a question the earlier read had no posts of', async () => {
+    const view = render(page());
+    await answerPaper([sharedPost]);
+    // To the paper's overview and on to the second question's 討論區: the new read fails.
+    router.query = { slug: ['law', '114'] };
+    view.rerender(page());
+    router.query = { slug: examsSlug('law-114-02'), tab: 'discussion' };
+    view.rerender(page());
+    await act(() => api.drop('GET', PAPER));
+
+    // The earlier read has nothing for this question, but it may be out of date.
+    expect(screen.getByRole('alert')).toHaveTextContent(readFailure);
+    expect(screen.queryByText('正在載入共享投稿…')).not.toBeInTheDocument();
+
+    // The first question's posts in that read still show, without the failure.
+    router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
+    view.rerender(page());
+    expect(screen.getByText('共享的詳解')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it("waits for the paper's new read back from its overview, without the old failure", async () => {
     router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
     const view = render(page());
-    act(() => paperListener().error(new Error('resource-exhausted')));
+    await act(() => api.drop('GET', PAPER));
     expect(screen.getByRole('alert')).toHaveTextContent(readFailure);
 
     router.query = { slug: ['law', '114'] };
     view.rerender(page());
-    expect(postListeners().filter((listener) => listener.active)).toEqual([]);
+    expect(api.waiting()).toEqual([]);
 
     router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
     view.rerender(page());
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByText('正在載入共享投稿…')).toBeInTheDocument();
 
-    answerPaper([sharedPost]);
+    await answerPaper([sharedPost]);
     expect(screen.queryByText('正在載入共享投稿…')).not.toBeInTheDocument();
+    expect(screen.getByText('共享的詳解')).toBeInTheDocument();
+  });
+
+  it('shows a new post at once, and says others see it within a minute', async () => {
+    router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
+    render(page());
+    await answerPaper([]);
+    // No posts, so no replies or likes to read.
+    expect(reactionCalls()).toEqual([]);
+    expect(
+      screen.getByText(
+        '共享投稿會公開顯示給所有使用者；目前僅共享文字，圖片保存在本機筆記。',
+      ),
+    ).toBeInTheDocument();
+
+    fillRichEditor(screen.getByLabelText('內容'), '我的共享詳解');
+    fireEvent.click(screen.getByRole('button', { name: '送出共享投稿' }));
+    await act(() => settleCloud());
+    const sent = api.calls.at(-1)!;
+    expect(sent).toMatchObject({
+      method: 'POST',
+      path: '/discussions/posts',
+      authorization: 'Bearer token-reader-1',
+    });
+    expect(sent.body).toMatchObject({ questionId: 'law-114-01', type: 'explanation' });
+    await act(() =>
+      api.answer('POST', '/discussions/posts', {
+        post: {
+          ...post('mine', 'law-114-01', (sent.body as { content: string }).content),
+          authorId: 'reader-1',
+        },
+      }),
+    );
+
+    expect(
+      await screen.findByText('其他使用者約 1 分鐘內就會看到這則內容。'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('我的共享詳解')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '編輯' })).toBeInTheDocument();
+  });
+
+  it('holds back posting, replies, likes and reports while the daily budget is spent', async () => {
+    router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
+    render(page());
+    await answerPaper([sharedPost]);
+    await act(() =>
+      api.answer('GET', '/discussions/question/law-114-01/reactions', {
+        questionId: 'law-114-01',
+        reactions: { 'post-1': { replies: [], likedBy: [] } },
+      }),
+    );
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '讚 0' }));
+    await act(() => settleCloud());
+    await act(() =>
+      api.fail('PUT', '/discussions/posts/post-1/like', 503, {
+        code: 'resource-exhausted',
+        reason: 'daily-budget',
+        retryAt: Date.now() + 3_600_000,
+      }),
+    );
+
+    const paused = /^今天的雲端額度已用完，\d{2}:\d{2} 後可以再發文。$/;
+    // Said by the list for its buttons, by the compose form, and by the like's toast.
+    expect(screen.getAllByText(paused)).toHaveLength(3);
+    expect(screen.getByRole('button', { name: '送出共享投稿' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '回覆' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '檢舉' })).toBeDisabled();
+    // The like went back, and the list keeps what it read.
+    expect(screen.getByRole('button', { name: '讚 0' })).toBeDisabled();
     expect(screen.getByText('共享的詳解')).toBeInTheDocument();
   });
 });

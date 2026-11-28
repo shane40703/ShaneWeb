@@ -9,7 +9,7 @@ export interface PushMessage {
 export interface PushReceipt extends PushMessage {
   read: boolean;
   pending: boolean;
-  /** Failed reports in a row, and the time (ms) before which it must not reach Firestore. */
+  /** Failed reports in a row, and the time (ms) before which it must not be reported again. */
   failures?: number;
   retryAt?: number;
   /** Whether the last failure was a lost or timed-out connection; going online hurries only those. */
@@ -20,12 +20,12 @@ export const PUSH_BROWSER_KEY = 'shaneweb:push-browser';
 export const PUSH_RECEIPT_PREFIX = 'shaneweb:push-receipt:';
 /** Begins every key above; other tabs save answers under other keys all the time. */
 export const PUSH_KEY_PREFIX = 'shaneweb:push-';
-// Rules or data problems: an early retry cannot fix them, and a denied try still costs reads.
+// Refusals or data problems: an early retry cannot fix them, and a refused try still costs.
 // Not 'failed-precondition': a transaction ends with it, as with 'aborted', when other visitors'
-// commits kept outdating its reads of the shared stats, and that passes in minutes.
+// commits kept getting in its way, and that passes in minutes.
 const PERMANENT_FAILURES = new Set(['permission-denied', 'invalid-argument', 'not-found', 'unauthenticated']);
 // A lost or timed-out connection, or an error without a code: reconnecting is what fixes these.
-// Contention on the shared stats and an exhausted quota are not, and wait out their time.
+// Contention and an exhausted budget are not, and wait out their time.
 const NETWORK_FAILURES = new Set(['unavailable', 'deadline-exceeded', '']);
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -64,6 +64,13 @@ export function parsePushMessage(id: string, data: Record<string, unknown>, now 
   if (!Number.isFinite(expiresAt) || expiresAt <= now) return null;
   return { id, status: data.status, message: data.message.trim(), expiresAt };
 }
+/** The same check for the API's JSON, whose expiresAt is already epoch ms (a string still fails). */
+export function parsePushMessageJson(value: unknown, now = Date.now()): PushMessage | null {
+  if (!value || typeof value !== 'object') return null;
+  const { id, expiresAt, ...data } = value as Record<string, unknown>;
+  if (typeof id !== 'string' || !id || typeof expiresAt !== 'number') return null;
+  return parsePushMessage(id, { ...data, expiresAt: { toMillis: () => expiresAt } }, now);
+}
 export function getPushReceipt(message: Pick<PushMessage, 'id' | 'status'>): PushReceipt | null {
   try {
     const value = JSON.parse(get(PUSH_RECEIPT_PREFIX + pushKey(message)) ?? 'null') as PushReceipt | null;
@@ -99,7 +106,7 @@ export function pendingPushReceipts(now = Date.now()): PushReceipt[] {
   }
   return receipts;
 }
-/** Pending receipts whose wait is over: the only ones allowed to reach Firestore. */
+/** Pending receipts whose wait is over: the only ones allowed to be reported. */
 export function duePushReceipts(now = Date.now()): PushReceipt[] {
   return pendingPushReceipts(now).filter((receipt) => typeof receipt.retryAt !== 'number' || receipt.retryAt <= now);
 }
@@ -108,15 +115,26 @@ export function pushRetryDelay(code: string, failures: number) {
   const permanent = PERMANENT_FAILURES.has(code);
   return Math.min(permanent ? 24 * HOUR : HOUR, (permanent ? HOUR : MINUTE) * 2 ** (failures - 1));
 }
-/** After a failed report the receipt stays pending, but off Firestore until its retryAt. */
-export function deferPushReceipt(message: Pick<PushMessage, 'id' | 'status'>, code: string, now = Date.now()) {
+/** How long a failed call's server asked to wait (a rate limit, a spent budget), at most `max`; 0 when it did not say. */
+export function pushServerWait(cause: unknown, max: number, now = Date.now()) {
+  const retryAt = cause && typeof cause === 'object' ? (cause as { retryAt?: unknown }).retryAt : undefined;
+  return typeof retryAt === 'number' && Number.isFinite(retryAt) ? Math.min(max, Math.max(0, retryAt - now)) : 0;
+}
+/**
+ * After a failed report the receipt stays pending, but is not reported again until its retryAt.
+ * When `cause` came with the server's own retry time, it waits for that too, up to the longest
+ * wait of its code.
+ */
+export function deferPushReceipt(message: Pick<PushMessage, 'id' | 'status'>, code: string, now = Date.now(), cause?: unknown) {
   const latest = getPushReceipt(message);
   // Already reported by another tab, or gone: there is nothing left to wait for.
   if (!latest?.pending) return latest;
   const previous = latest.failures;
   const failures = (typeof previous === 'number' && previous > 0 ? previous : 0) + 1;
   const network = NETWORK_FAILURES.has(code);
-  const receipt: PushReceipt = { ...latest, message: '', failures, retryAt: now + pushRetryDelay(code, failures), network };
+  // pushRetryDelay(code, Infinity) is the longest wait of the code.
+  const wait = Math.max(pushRetryDelay(code, failures), pushServerWait(cause, pushRetryDelay(code, Infinity), now));
+  const receipt: PushReceipt = { ...latest, message: '', failures, retryAt: now + wait, network };
   set(PUSH_RECEIPT_PREFIX + pushKey(message), JSON.stringify(receipt));
   return receipt;
 }

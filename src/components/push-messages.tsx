@@ -3,14 +3,17 @@ import { PushMessageToast, PushTestBadge } from '@/components/push-message-toast
 import { getFirebaseServices } from '@/lib/firebase-client';
 import { firestoreErrorCode } from '@/lib/firestore-error-code';
 import { listenRetryDelay } from '@/lib/listen-retry';
-import { firestorePushTransport, type PushTransport } from '@/lib/push-messages-firestore';
-import { deferPushReceipt, duePushReceipts, getPushReceipt, hurryTransientPushReceipts, PUSH_KEY_PREFIX, pushBrowserId, pushKey, pushTestMode, savePushReceipt, type PushMessage } from '@/lib/push-messages';
+import { apiPushTransport } from '@/lib/push-messages-api';
+import type { PushTransport } from '@/lib/push-transport';
+import { deferPushReceipt, duePushReceipts, getPushReceipt, hurryTransientPushReceipts, PUSH_KEY_PREFIX, pushBrowserId, pushKey, pushServerWait, pushTestMode, savePushReceipt, type PushMessage } from '@/lib/push-messages';
 import { trackPush } from '@/lib/analytics';
 
 /** Held by the one tab of this browser that is reporting receipts. */
 const FLUSH_LOCK = 'shaneweb:push-flush';
-// Each new subscription is a new target, read in full: wait 30 s, doubling up to 30 min.
-const RESUBSCRIBE = { base: 30_000, max: 30 * 60_000 };
+// A failed poll ends its subscription. Subscribe again after 30 s, doubling up to 30 min. A rate
+// limit or a spent budget starts at 5 min and waits for the server's retry time, at most 30 min,
+// so a raised limit still shows within half an hour.
+const RESUBSCRIBE = { base: 30_000, quota: 5 * 60_000, max: 30 * 60_000 };
 
 export function PushMessages({ search = '', transport }: { search?: string; transport?: PushTransport }) {
   const [test, setTest] = useState<boolean | null>(null);
@@ -28,15 +31,15 @@ export function PushMessages({ search = '', transport }: { search?: string; tran
   const service = useMemo(() => {
     if (transport) return transport;
     if (typeof window === 'undefined') return null;
-    const firebase = getFirebaseServices();
-    return firebase ? firestorePushTransport(firebase.db) : null;
+    // Without Firebase configuration (tests, Storybook, a copy without .env.local) or for a crawler: no polls.
+    return getFirebaseServices() ? apiPushTransport() : null;
   }, [transport]);
 
   // Browser-owned URL/storage state cannot be read during server rendering.
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { setTest(pushTestMode(search)); }, [search]);
   const flush = useCallback(async () => {
-    // A receipt reaches Firestore only while it is pending and its retryAt has passed. Offline, a
+    // A receipt is reported only while it is pending and its retryAt has passed. Offline, a
     // try could only fail and lengthen the wait; going online reports at once instead.
     if (!service || inFlight.current || navigator.onLine === false || !duePushReceipts().length) return;
     inFlight.current = true;
@@ -54,7 +57,7 @@ export function PushMessages({ search = '', transport }: { search?: string; tran
           if (result.read) trackPush('push_read', receipt.status);
         } catch (reason) {
           // One withdrawn/denied message must not block the others; it waits out its own backoff.
-          deferPushReceipt(receipt, firestoreErrorCode(reason));
+          deferPushReceipt(receipt, firestoreErrorCode(reason), Date.now(), reason);
         }
       }
     };
@@ -92,7 +95,7 @@ export function PushMessages({ search = '', transport }: { search?: string; tran
     // only for display: reporting from here made each write in one tab report in all the others.
     const storage = ({ key }: StorageEvent) => { if (key === null || key?.startsWith(PUSH_KEY_PREFIX)) refresh(); };
     const visibility = () => { if (document.visibilityState === 'hidden') refresh(); else refreshAndFlush(); };
-    // A healthy listener reconnects by itself; a new subscription would be read in full again.
+    // A healthy subscription polls on going online by itself; subscribing again would ask twice.
     const online = () => {
       hurryTransientPushReceipts();
       refreshAndFlush();
@@ -111,18 +114,21 @@ export function PushMessages({ search = '', transport }: { search?: string; tran
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [flush]);
+  // Invalidate results belonging to a previous external subscription immediately. Subscribing
+  // again to the same list after a failure keeps them until its answer comes.
+  // eslint-disable-next-line react-hooks/set-state-in-effect
+  useEffect(() => { setMessages((current) => current.length ? [] : current); }, [service, test]);
   useEffect(() => {
     if (test === null || !service) return;
-    // Invalidate results belonging to a previous external subscription immediately.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setMessages([]);
     setError(false);
     listenFailed.current = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const unsubscribe = service.subscribe(test, (next, fromCache) => {
       // Only the server's answer shows the query works: a cached one can come before the same error.
       if (!fromCache) listenFailures.current = 0;
-      // Counter-only snapshots must not re-announce the same text to screen readers.
+      // Every poll brings a new list: unchanged items keep their object, so screen readers do not
+      // hear the same text again.
       setMessages((current) => {
         const stable = next.map((item) => current.find((old) => pushKey(old) === pushKey(item)
           && old.message === item.message && old.expiresAt === item.expiresAt) ?? item);
@@ -131,16 +137,20 @@ export function PushMessages({ search = '', transport }: { search?: string; tran
       setNow(Date.now());
       setError(false);
     }, (reason) => {
-      setMessages([]);
       setError(true);
       listenFailed.current = true;
-      // The query is public: a denial means rules not deployed, failed-precondition a missing
-      // index. Every visitor's tab would retry those for nothing until a deploy; this one waits
-      // for going online or a reload, as progress sync does.
+      // The list is public: a refusal or a deployment without the server key (failed-precondition)
+      // fails every visitor's tab the same way until a deploy, so retrying on a timer is for
+      // nothing; this one waits for going online or a reload, as progress sync does.
       const wait = listenRetryDelay(reason, listenFailures.current, RESUBSCRIBE);
-      if (wait === null) return;
+      // A passing failure (a timeout, a busy server, a spent budget) keeps what the last answer
+      // showed, as the realtime listener's cache did; one no timer can fix takes it down.
+      if (wait === null) {
+        setMessages([]);
+        return;
+      }
       listenFailures.current++;
-      retryTimer = setTimeout(() => setRetry((value) => value + 1), wait);
+      retryTimer = setTimeout(() => setRetry((value) => value + 1), Math.max(wait, pushServerWait(reason, RESUBSCRIBE.max)));
     });
     return () => { unsubscribe(); clearTimeout(retryTimer); };
   }, [service, test, retry]);

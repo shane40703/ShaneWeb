@@ -17,6 +17,7 @@ import {
 import { RichTextEditor } from '@/components/rich-text-editor-lazy';
 import { Button, ConfirmDialog, useToast } from '@/components/ui/ui';
 import { getSubject } from '@/question-bank/catalog';
+import { discussionPausedMessage } from '@/lib/discussion-posts';
 import { useDiscussionPublisher } from '@/lib/shared-discussions';
 import { formatQuestionNumberLabel, getQuestionDisplayCategories } from '@/lib/study';
 import { stripTextFormatting } from '@/lib/text-formatting';
@@ -179,6 +180,9 @@ export function QuestionNoteEditor({
           <AttachmentGallery images={images} />
         </section>
       )}
+      {discussion.paused && discussion.pausedUntil != null ? (
+        <small role="status">{discussionPausedMessage(discussion.pausedUntil)}</small>
+      ) : null}
       <div className={styles.editorFooter}>
         <span>{stripTextFormatting(content).length} 字</span>
         <div>
@@ -207,7 +211,10 @@ export function QuestionNoteEditor({
               onConfirm={deleteNote}
             />
           ) : null}
-          <Button disabled={sharing} onClick={() => void shareNote()}>
+          <Button
+            disabled={sharing || discussion.paused}
+            onClick={() => void shareNote()}
+          >
             {sharing ? '正在分享…' : '分享到討論版'}
           </Button>
           {editing ? (

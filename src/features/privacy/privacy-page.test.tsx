@@ -59,12 +59,23 @@ describe('PrivacyPage', () => {
   it('says what leaves the browser beyond the synced study data', () => {
     render(<PrivacyPage />);
 
+    // Shared posts are text only: a note's images never leave the browser.
     expect(document.body).toHaveTextContent(
-      '把筆記分享到討論版時，圖片會一起上傳並公開顯示。',
+      '筆記裡的圖片只存在瀏覽器，不會同步；把筆記分享到討論版時也只分享文字，圖片不會上傳。',
     );
+    expect(document.body).not.toHaveTextContent('圖片會一起上傳');
     expect(document.body).toHaveTextContent(
       'Firebase 會保存你 Google 帳號的 Email、名稱和大頭貼',
     );
     expect(document.body).toHaveTextContent('能看出哪些投稿、回覆和按讚來自同一個帳號。');
+  });
+
+  it('says announcements are checked from time to time and receipts go through the site server', () => {
+    render(<PrivacyPage />);
+
+    expect(document.body).toHaveTextContent('網站開啟時會定期檢查公告。');
+    expect(document.body).toHaveTextContent(
+      '網站的伺服器把該代碼對應的公告顯示、已讀紀錄及總人次存在 Firebase，不連結你的 Google 帳號。',
+    );
   });
 });

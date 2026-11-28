@@ -1,87 +1,33 @@
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { usePaperDiscussions, useSharedDiscussions } from '@/lib/shared-discussions';
+import type { DiscussionPostDto } from '@/lib/discussion-posts';
+import {
+  forgetSharedDiscussions,
+  useDiscussionPublisher,
+  usePaperDiscussions,
+  useSharedDiscussions,
+} from '@/lib/shared-discussions';
+import { settleCloud, stubCloudFetch, type CloudFetchStub } from '@/test/cloud-fetch';
 
-type Constraint = { field: string; op: string; value: unknown };
-type Listener = {
-  path: string;
-  constraints: Constraint[];
-  options?: { includeMetadataChanges?: boolean; source?: string };
-  next: (snapshot: unknown) => void;
-  error: (reason: unknown) => void;
-  active: boolean;
+type Services = {
+  auth: { currentUser: { uid: string; getIdToken: () => Promise<string> } | null };
 };
 
-const listeners = vi.hoisted(() => [] as Listener[]);
 const cloud = vi.hoisted(() => ({ user: null as { uid: string } | null }));
 // Configured and running, unless a test holds Firebase back as the crawler guard does.
 const firebase = vi.hoisted(() => {
   const setup = {
     configured: true,
-    services: { db: {} } as { db: object } | null,
+    services: { auth: { currentUser: null } } as Services | null,
   };
   return { ...setup, getServices: vi.fn(() => firebase.services) };
 });
 
-const firestore = vi.hoisted(() => {
-  const target = (_db: unknown, ...path: string[]) => ({
-    path: path.join('/'),
-    constraints: [] as Constraint[],
-  });
-  return {
-    onSnapshot: vi.fn(
-      (
-        { path, constraints }: { path: string; constraints: Constraint[] },
-        ...args: unknown[]
-      ) => {
-        // As in the SDK, the options object before the callbacks is optional.
-        const options =
-          typeof args[0] === 'function'
-            ? undefined
-            : (args.shift() as Listener['options']);
-        const [next, error] = args as [Listener['next'], Listener['error']];
-        const listener: Listener = {
-          path,
-          constraints,
-          options,
-          next,
-          error,
-          active: true,
-        };
-        listeners.push(listener);
-        return () => {
-          listener.active = false;
-        };
-      },
-    ),
-    query: vi.fn((base: { path: string }, ...constraints: Constraint[]) => ({
-      path: base.path,
-      constraints,
-    })),
-    collection: vi.fn(target),
-    doc: vi.fn(target),
-    where: vi.fn((field: string, op: string, value: unknown) => ({ field, op, value })),
-  };
-});
-
-vi.mock('firebase/firestore', () => ({
-  ...firestore,
-  addDoc: vi.fn(),
-  deleteDoc: vi.fn(),
-  getDocs: vi.fn(),
-  serverTimestamp: vi.fn(),
-  setDoc: vi.fn(),
-  updateDoc: vi.fn(),
-}));
-vi.mock('firebase/storage', () => ({
-  getDownloadURL: vi.fn(),
-  ref: vi.fn(),
-  uploadString: vi.fn(),
-}));
 vi.mock('@/lib/firebase-client', () => ({
   firebaseConfigurationAvailable: () => firebase.configured,
   firebaseRunsHere: () => firebase.configured && firebase.services !== null,
   getFirebaseServices: () => firebase.getServices(),
+  firestoreDebugRequested: () => false,
 }));
 vi.mock('@/components/cloud-sync-provider', () => ({
   useOptionalCloudSync: () =>
@@ -89,126 +35,116 @@ vi.mock('@/components/cloud-sync-provider', () => ({
 }));
 // The same state every render, as the app's store keeps it until something changes.
 const appState = vi.hoisted(() => ({
-  state: { discussionPosts: [] },
-  dispatch: () => {},
+  state: { discussionPosts: [] as unknown[] },
+  dispatch: vi.fn(),
 }));
 vi.mock('@/state/app-state', () => ({ useAppState: () => appState }));
 
-const readFailure = '無法讀取共享投稿，請確認 Firestore 規則與網路連線。';
-// The last character of a paper's range, as the hook writes it.
-const rangeEnd = String.fromCharCode(0xf8ff);
+const readFailure = '無法讀取共享投稿，請檢查網路連線後重試。';
+const PAPER = '/discussions/paper/law/114';
+const REACTIONS = '/discussions/question/law-114-01/reactions';
+const MINUTE = 60_000;
 
-const activePaths = () =>
-  listeners.filter((listener) => listener.active).map((listener) => listener.path);
+let api: CloudFetchStub;
+let visibility: DocumentVisibilityState = 'visible';
 
-const listenerAt = (path: string) =>
-  listeners.findLast((listener) => listener.active && listener.path === path)!;
-
-// A question's listener and a paper's share a path; their first filter tells them apart.
-const listenerFiltering = (op: string) =>
-  listeners.findLast(
-    (listener) =>
-      listener.active &&
-      listener.path === 'discussionPosts' &&
-      listener.constraints[0]?.op === op,
-  )!;
-
-const reactionListeners = () =>
-  listeners.filter((listener) => /\/(replies|likes|reports)(\/|$)/.test(listener.path));
-
-type PostDoc = {
-  id: string;
-  questionId?: string;
-  content?: string;
-  createdAt?: string;
-  authorId?: string;
-  deleted?: boolean;
-};
-
-// A post as Firestore holds it; one author per post unless it says otherwise, since a second
-// explanation by the same author is folded away.
-function postSnapshot(
-  defaultQuestionId: string,
-  posts: Array<string | PostDoc>,
-  { fromCache = false, hasPendingWrites = false } = {},
-) {
-  return {
-    size: posts.length,
-    metadata: { fromCache, hasPendingWrites },
-    docs: posts.map((post) => {
-      const {
-        id,
-        questionId = defaultQuestionId,
-        content = `${id} 的內容`,
-        createdAt = '2026-11-01T00:00:00.000Z',
-        authorId = `author-of-${id}`,
-        deleted = false,
-      } = typeof post === 'string' ? { id: post } : post;
-      return {
-        id,
-        data: () => ({
-          questionId,
-          type: 'explanation',
-          content,
-          authorId,
-          deleted,
-          createdAt: { toDate: () => new Date(createdAt) },
-        }),
-      };
-    }),
+function signIn(uid = 'reader-1') {
+  cloud.user = { uid };
+  firebase.services = {
+    auth: { currentUser: { uid, getIdToken: async () => `token-${uid}` } },
   };
 }
 
-// The server answers unless `fromCache` says the device's cache answered on its own.
-function answerPosts(
-  questionId: string,
-  posts: Array<string | PostDoc>,
-  { fromCache = false } = {},
-) {
-  act(() => listenerFiltering('==').next(postSnapshot(questionId, posts, { fromCache })));
+function setVisibility(next: DocumentVisibilityState) {
+  visibility = next;
+  act(() => document.dispatchEvent(new Event('visibilitychange')));
 }
 
-// Each post names its question; a bare question id stands for one post on it.
-function answerPaper(
-  posts: Array<string | (PostDoc & { questionId: string })>,
-  metadata: { fromCache?: boolean; hasPendingWrites?: boolean } = {},
-) {
+// A post as the API sends it; one author per post unless it says otherwise, since a second
+// explanation by the same author is folded away.
+function post(id: string, fields: Partial<DiscussionPostDto> = {}): DiscussionPostDto {
+  return {
+    id,
+    questionId: 'law-114-01',
+    type: 'explanation',
+    content: `${id} 的內容`,
+    images: [],
+    createdAt: '2026-11-01T00:00:00.000Z',
+    authorId: `author-of-${id}`,
+    authorName: '匿名使用者',
+    ...fields,
+  };
+}
+
+function paperAnswer(posts: DiscussionPostDto[], questionIds?: string[]) {
+  return {
+    prefix: 'law-114-',
+    questionIds: questionIds ?? [...new Set(posts.map((item) => item.questionId))],
+    posts,
+  };
+}
+
+const answerPaper = (posts: DiscussionPostDto[], questionIds?: string[]) =>
+  act(() => api.answer('GET', PAPER, paperAnswer(posts, questionIds)));
+
+const answerReactions = (
+  reactions: Record<string, { replies?: unknown[]; likedBy?: string[] }>,
+) =>
   act(() =>
-    listenerFiltering('>=').next(
-      postSnapshot(
-        '',
-        posts.map((post, index) =>
-          typeof post === 'string' ? { id: `post-${index + 1}`, questionId: post } : post,
-        ),
-        metadata,
+    api.answer('GET', REACTIONS, {
+      questionId: 'law-114-01',
+      reactions: Object.fromEntries(
+        Object.entries(reactions).map(([id, value]) => [
+          id,
+          { replies: value.replies ?? [], likedBy: value.likedBy ?? [] },
+        ]),
       ),
-    ),
+    }),
   );
+
+const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+/** Reads the paper once and leaves its read behind, as an earlier view of the page would. */
+async function readPaperEarlier(posts: DiscussionPostDto[]) {
+  const earlier = renderHook(() => usePaperDiscussions('law-114-'));
+  await answerPaper(posts);
+  earlier.unmount();
 }
 
 beforeEach(() => {
-  firestore.onSnapshot.mockClear();
-  listeners.length = 0;
+  forgetSharedDiscussions();
+  window.sessionStorage.clear();
+  api = stubCloudFetch();
   cloud.user = null;
   firebase.configured = true;
-  firebase.services = { db: {} };
+  firebase.services = { auth: { currentUser: null } };
   firebase.getServices.mockClear();
+  appState.dispatch.mockClear();
+  visibility = 'visible';
+  vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+  vi.spyOn(Math, 'random').mockReturnValue(0.5); // no jitter in the pollers
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  forgetSharedDiscussions();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('useSharedDiscussions', () => {
-  it('listens to the posts of the question on screen', () => {
+  it("reads the question's paper, once, after rendering", () => {
     const { result } = renderHook(() => useSharedDiscussions('law-114-01'));
 
-    expect(firestore.onSnapshot).toHaveBeenCalledOnce();
-    expect(firestore.where).toHaveBeenLastCalledWith('questionId', '==', 'law-114-01');
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+    expect(api.calls[0].authorization).toBeNull();
     expect(result.current.loading).toBe(true);
   });
 
-  it('opens no listener when no question is on screen, and waits for nothing', () => {
+  it('reads nothing when no question is on screen, and waits for nothing', () => {
     const { result } = renderHook(() => useSharedDiscussions(null));
 
-    expect(firestore.onSnapshot).not.toHaveBeenCalled();
+    expect(api.calls).toEqual([]);
     expect(result.current.loading).toBe(false);
     expect(result.current.posts).toEqual([]);
   });
@@ -220,47 +156,97 @@ describe('useSharedDiscussions', () => {
     }));
     expect(firebase.getServices).not.toHaveBeenCalled();
 
-    // Firebase starts for a listener alone, in an effect, and not to learn it may run.
+    // Firebase starts for a read alone, in an effect, and not to learn it may run.
     renderHook(() => useSharedDiscussions('law-114-01'));
-    expect(firebase.getServices).toHaveBeenCalledOnce();
+    expect(firebase.getServices).toHaveBeenCalled();
   });
 
-  it("reads each post's replies, likes and the reader's report by default", () => {
-    cloud.user = { uid: 'reader-1' };
+  it("reads each post's replies and likes, and the reader's reports, by default", async () => {
+    signIn();
     const { result } = renderHook(() => useSharedDiscussions('law-114-01'));
-    answerPosts('law-114-01', ['post-1', 'post-2']);
+    await answerPaper([post('post-1'), post('post-2')]);
 
-    expect(activePaths()).toEqual([
-      'discussionPosts',
-      'discussionPosts/post-1/replies',
-      'discussionPosts/post-1/likes',
-      'discussionPosts/post-1/reports/reader-1',
-      'discussionPosts/post-2/replies',
-      'discussionPosts/post-2/likes',
-      'discussionPosts/post-2/reports/reader-1',
-    ]);
-    act(() =>
-      listenerAt('discussionPosts/post-1/likes').next({
-        size: 2,
-        docs: [{ id: 'reader-1' }, { id: 'reader-2' }],
-      }),
-    );
-    expect(result.current.posts.find((post) => post.id === 'post-1')).toMatchObject({
-      likes: 2,
-      likedByCurrentUser: true,
+    expect(api.waiting()).toEqual([`GET ${REACTIONS}`]);
+    await answerReactions({
+      'post-1': {
+        likedBy: ['reader-1', 'reader-2'],
+        replies: [
+          {
+            id: 'reply-2',
+            content: '後來的回覆',
+            createdAt: '2026-11-02T00:00:00.000Z',
+            authorId: 'u2',
+          },
+          {
+            id: 'reply-1',
+            content: '先來的回覆',
+            createdAt: '2026-11-01T12:00:00.000Z',
+            authorId: 'u1',
+          },
+        ],
+      },
+      'post-2': {},
     });
+    // Signed in: which of these posts the reader reported, privately.
+    expect(api.waiting()).toEqual(['POST /discussions/my-reports']);
+    expect(api.calls.at(-1)).toMatchObject({
+      body: { postIds: ['post-1', 'post-2'] },
+      authorization: 'Bearer token-reader-1',
+    });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: ['post-2'] }),
+    );
+
+    expect(result.current.posts).toEqual([
+      expect.objectContaining({
+        id: 'post-1',
+        likes: 2,
+        likedByCurrentUser: true,
+        reported: false,
+        replies: [
+          expect.objectContaining({ id: 'reply-1' }),
+          expect.objectContaining({ id: 'reply-2' }),
+        ],
+      }),
+      expect.objectContaining({ id: 'post-2', likes: 0, reported: true }),
+    ]);
   });
 
-  it('reads the posts alone with reactions off', () => {
-    cloud.user = { uid: 'reader-1' };
+  it('asks for the reports at once when the reader signs in with 討論區 open', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    const { result, rerender } = renderHook(() =>
+      useSharedDiscussions('law-114-01', { poll: true }),
+    );
+    await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': {} });
+    // Signed out, there are no reports to ask about.
+    expect(api.waiting()).toEqual([]);
+
+    signIn();
+    rerender();
+    await act(() => settleCloud());
+    expect(api.waiting()).toEqual([`GET ${REACTIONS}`]);
+    await answerReactions({ 'post-1': {} });
+    expect(api.calls.at(-1)).toMatchObject({
+      path: '/discussions/my-reports',
+      body: { postIds: ['post-1'] },
+      authorization: 'Bearer token-reader-1',
+    });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: ['post-1'] }),
+    );
+    expect(result.current.posts[0].reported).toBe(true);
+  });
+
+  it('reads the posts alone with reactions off', async () => {
+    signIn();
     const { result } = renderHook(() =>
       useSharedDiscussions('law-114-01', { reactions: false }),
     );
     expect(result.current.loading).toBe(true);
-    answerPosts('law-114-01', ['post-1']);
+    await answerPaper([post('post-1')]);
 
-    expect(activePaths()).toEqual(['discussionPosts']);
-    expect(firestore.onSnapshot).toHaveBeenCalledOnce();
+    expect(api.calls.map((call) => call.path)).toEqual([PAPER]);
     expect(result.current.loading).toBe(false);
     expect(result.current.posts).toEqual([
       expect.objectContaining({
@@ -274,111 +260,79 @@ describe('useSharedDiscussions', () => {
     ]);
   });
 
-  it('leaves no listener behind when reactions are turned off or the question changes', () => {
-    cloud.user = { uid: 'reader-1' };
+  it('stops reading reactions once they are turned off or another question shows', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     const { result, rerender } = renderHook(
-      ({ questionId, reactions }) => useSharedDiscussions(questionId, { reactions }),
+      ({ questionId, reactions }) =>
+        useSharedDiscussions(questionId, { reactions, poll: true }),
       { initialProps: { questionId: 'law-114-01', reactions: true } },
     );
-    answerPosts('law-114-01', ['post-1']);
-    act(() =>
-      listenerAt('discussionPosts/post-1/likes').next({
-        size: 1,
-        docs: [{ id: 'reader-1' }],
-      }),
-    );
-    expect(result.current.posts[0]).toMatchObject({ likes: 1, likedByCurrentUser: true });
+    await answerPaper([post('post-1'), post('post-2', { questionId: 'law-114-02' })]);
+    await answerReactions({ 'post-1': { likedBy: ['someone'] } });
+    expect(result.current.posts[0]).toMatchObject({ likes: 1 });
+
+    // Read again every minute while it shows.
+    await advance(MINUTE);
+    expect(api.callsTo('GET', REACTIONS)).toHaveLength(2);
+    await answerReactions({ 'post-1': { likedBy: ['someone'] } });
 
     rerender({ questionId: 'law-114-01', reactions: false });
-    expect(activePaths()).toEqual(['discussionPosts']);
     expect(result.current.posts[0]).toMatchObject({
       likes: 0,
       likedByCurrentUser: false,
     });
+    await advance(3 * MINUTE);
+    expect(api.callsTo('GET', REACTIONS)).toHaveLength(2);
 
     rerender({ questionId: 'law-114-02', reactions: false });
-    expect(listeners.filter((listener) => listener.active)).toEqual([
-      expect.objectContaining({
-        path: 'discussionPosts',
-        constraints: [{ field: 'questionId', op: '==', value: 'law-114-02' }],
-      }),
-    ]);
+    await advance(3 * MINUTE);
+    expect(api.callsTo('GET', /reactions$/)).toHaveLength(2);
   });
 
-  it('keeps every reaction listener through an edit or a new order, until the posts change', () => {
-    cloud.user = { uid: 'reader-1' };
-    const { result } = renderHook(() => useSharedDiscussions('law-114-01'));
-    answerPosts('law-114-01', ['post-1', 'post-2']);
-    const opened = reactionListeners();
-    expect(opened).toHaveLength(6);
-    act(() =>
-      listenerAt('discussionPosts/post-1/likes').next({
-        size: 2,
-        docs: [{ id: 'reader-1' }, { id: 'reader-2' }],
-      }),
-    );
-    const calls = firestore.onSnapshot.mock.calls.length;
+  it("ends loading at once on an earlier read's posts, but not on its none", async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    await readPaperEarlier([post('post-1')]);
+    await advance(2 * MINUTE);
 
-    // The author edits post-1, and then post-2 turns out to be the newer one.
-    answerPosts('law-114-01', [{ id: 'post-1', content: '修改後的內容' }, 'post-2']);
-    answerPosts('law-114-01', [
-      { id: 'post-1', content: '修改後的內容' },
-      { id: 'post-2', createdAt: '2026-11-02T00:00:00.000Z' },
-    ]);
-    expect(result.current.posts).toEqual([
-      expect.objectContaining({ id: 'post-2' }),
-      expect.objectContaining({ id: 'post-1', content: '修改後的內容', likes: 2 }),
-    ]);
-    expect(firestore.onSnapshot).toHaveBeenCalledTimes(calls);
-    expect(opened.every((listener) => listener.active)).toBe(true);
+    const { result } = renderHook(() => ({
+      shown: useSharedDiscussions('law-114-01', { reactions: false }),
+      none: useSharedDiscussions('law-114-02', { reactions: false }),
+    }));
+    // The earlier read's posts show at once; a new read is on its way, and it alone may say
+    // a question has none: the earlier one may be out of date.
+    expect(result.current.shown).toMatchObject({
+      loading: false,
+      posts: [expect.objectContaining({ id: 'post-1' })],
+    });
+    expect(result.current.none).toMatchObject({ loading: true, posts: [] });
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
 
-    // A new post makes a new set of posts, which is read again.
-    answerPosts('law-114-01', ['post-1', 'post-2', 'post-3']);
-    expect(opened.some((listener) => listener.active)).toBe(false);
-    expect(activePaths()).toEqual([
-      'discussionPosts',
-      'discussionPosts/post-1/replies',
-      'discussionPosts/post-1/likes',
-      'discussionPosts/post-1/reports/reader-1',
-      'discussionPosts/post-2/replies',
-      'discussionPosts/post-2/likes',
-      'discussionPosts/post-2/reports/reader-1',
-      'discussionPosts/post-3/replies',
-      'discussionPosts/post-3/likes',
-      'discussionPosts/post-3/reports/reader-1',
-    ]);
+    await answerPaper([post('post-1')]);
+    expect(result.current.none).toMatchObject({ loading: false, posts: [], error: '' });
   });
 
-  it('ends loading on any answer by default, cached or not, without metadata changes', () => {
-    const { result } = renderHook(() => useSharedDiscussions('law-114-01'));
-    expect(listenerAt('discussionPosts').options?.includeMetadataChanges ?? false).toBe(
-      false,
-    );
+  it('with waitForServer, keeps loading on an earlier read until a new one answers', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    await readPaperEarlier([post('post-1')]);
+    await advance(2 * MINUTE);
 
-    answerPosts('law-114-01', [], { fromCache: true });
-    expect(result.current.loading).toBe(false);
-  });
-
-  it('with waitForServer, keeps loading through cached answers until the server answers', () => {
     const { result } = renderHook(() =>
       useSharedDiscussions('law-114-01', { reactions: false, waitForServer: true }),
     );
-    // A server answer that matches the cached one arrives only as a metadata change.
-    expect(listenerAt('discussionPosts').options).toEqual({
-      includeMetadataChanges: true,
-    });
-
-    answerPosts('law-114-01', [], { fromCache: true });
-    expect(result.current).toMatchObject({ loading: true, posts: [] });
-    answerPosts('law-114-01', ['post-1'], { fromCache: true });
     expect(result.current.loading).toBe(true);
     expect(result.current.posts).toEqual([expect.objectContaining({ id: 'post-1' })]);
 
-    answerPosts('law-114-01', ['post-1']);
+    await answerPaper([post('post-1'), post('post-2')]);
     expect(result.current.loading).toBe(false);
-    // Going offline later raises a cached answer again; the server has answered by then.
-    answerPosts('law-114-01', ['post-1'], { fromCache: true });
-    expect(result.current.loading).toBe(false);
+    expect(result.current.posts.map((item) => item.id)).toEqual(['post-1', 'post-2']);
+
+    // Within a minute of that read, another view of the paper takes it without asking again.
+    const other = renderHook(() =>
+      useSharedDiscussions('law-114-02', { reactions: false, waitForServer: true }),
+    );
+    await act(async () => {});
+    expect(other.result.current).toMatchObject({ loading: false, posts: [] });
+    expect(api.calls).toHaveLength(2);
   });
 
   it('settles on no posts when Firebase is configured but held back', () => {
@@ -392,7 +346,7 @@ describe('useSharedDiscussions', () => {
       };
     });
 
-    expect(firestore.onSnapshot).not.toHaveBeenCalled();
+    expect(api.calls).toEqual([]);
     expect(result.current.question).toMatchObject({
       enabled: true,
       loading: false,
@@ -407,136 +361,236 @@ describe('useSharedDiscussions', () => {
     expect(result.current.paper).toMatchObject({ ready: true, settled: true, error: '' });
     expect([...result.current.paper.questionIds]).toEqual([]);
   });
-});
 
-describe("useSharedDiscussions with its paper's posts", () => {
-  function renderQuestion(questionId: string, { reactions = false } = {}) {
-    return renderHook(
-      ({ questionId: shown }) => {
-        const paper = usePaperDiscussions('law-114-');
-        return { paper, question: useSharedDiscussions(shown, { paper, reactions }) };
-      },
-      { initialProps: { questionId } },
+  it("claims a read failure unless an earlier read still has the question's posts", async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    const first = renderHook(() =>
+      useSharedDiscussions('law-114-01', { reactions: false, waitForServer: true }),
     );
-  }
-
-  it('opens no listener for its posts, and takes them from the paper', () => {
-    const { result, rerender } = renderQuestion('law-114-01');
-    const paper = listenerFiltering('>=');
-    expect(listeners).toEqual([paper]);
-    expect(result.current.question).toMatchObject({ loading: true, posts: [] });
-
-    answerPaper([
-      { id: 'post-1', questionId: 'law-114-01' },
-      { id: 'post-2', questionId: 'law-114-02' },
-    ]);
-    expect(result.current.question).toMatchObject({
+    await act(() =>
+      api.fail('GET', PAPER, 503, { code: 'unavailable', message: 'Firestore is down' }),
+    );
+    expect(first.result.current).toMatchObject({
       loading: false,
-      posts: [expect.objectContaining({ id: 'post-1', content: 'post-1 的內容' })],
+      posts: [],
+      error: readFailure,
     });
+    first.unmount();
 
-    // The next question of the paper shows at once, from the same read.
-    rerender({ questionId: 'law-114-02' });
-    expect(result.current.question).toMatchObject({
-      loading: false,
-      posts: [expect.objectContaining({ id: 'post-2' })],
-    });
-    rerender({ questionId: 'law-114-03' });
-    expect(result.current.question).toMatchObject({ loading: false, posts: [] });
-    expect(listeners).toEqual([paper]);
-    expect(paper.active).toBe(true);
-  });
-
-  it('reads the posts as its own listener would: newest first, one explanation per author', () => {
-    const { result } = renderQuestion('law-114-01');
-    answerPaper([
-      { id: 'old', questionId: 'law-114-01', createdAt: '2026-11-01T00:00:00.000Z' },
-      { id: 'new', questionId: 'law-114-01', createdAt: '2026-11-03T00:00:00.000Z' },
-      { id: 'gone', questionId: 'law-114-01', deleted: true },
-      {
-        id: 'first-copy',
-        questionId: 'law-114-01',
-        authorId: 'author-1',
-        createdAt: '2026-11-01T12:00:00.000Z',
-      },
-      {
-        id: 'latest-copy',
-        questionId: 'law-114-01',
-        authorId: 'author-1',
-        createdAt: '2026-11-02T00:00:00.000Z',
-      },
-      // The same author on another question is another explanation.
-      { id: 'elsewhere', questionId: 'law-114-02', authorId: 'author-1' },
+    await readPaperEarlier([post('post-1')]);
+    await advance(2 * MINUTE);
+    const second = renderHook(() => ({
+      shown: useSharedDiscussions('law-114-01', {
+        reactions: false,
+        waitForServer: true,
+      }),
+      none: useSharedDiscussions('law-114-02', { reactions: false, waitForServer: true }),
+    }));
+    await act(() => api.drop('GET', PAPER));
+    // The earlier read's posts stay, possibly stale, without an error.
+    expect(second.result.current.shown).toMatchObject({ loading: false, error: '' });
+    expect(second.result.current.shown.posts).toEqual([
+      expect.objectContaining({ id: 'post-1' }),
     ]);
-
-    expect(result.current.question.posts.map((post) => post.id)).toEqual([
-      'new',
-      'latest-copy',
-      'old',
-    ]);
-    expect(result.current.paper.posts.get('law-114-02')?.map((post) => post.id)).toEqual([
-      'elsewhere',
-    ]);
-    expect([...result.current.paper.questionIds]).toEqual(['law-114-01', 'law-114-02']);
-  });
-
-  it('waits for the paper, and until it settles only posts end the wait', () => {
-    const { result, rerender } = renderQuestion('law-114-02');
-    // Another view of this tab read the first question's posts, so the cache answers the
-    // paper with those alone before the server does.
-    answerPaper(['law-114-01'], { fromCache: true });
-    expect(result.current.paper).toMatchObject({ ready: true, settled: false });
-    expect(result.current.question).toMatchObject({ loading: true, posts: [] });
-
-    // The first question has posts in that answer, so it waits no longer.
-    rerender({ questionId: 'law-114-01' });
-    expect(result.current.question.loading).toBe(false);
-
-    // The server has none for the second question either.
-    rerender({ questionId: 'law-114-02' });
-    answerPaper(['law-114-01']);
-    expect(result.current.question).toMatchObject({ loading: false, posts: [] });
-  });
-
-  it("takes the paper's failure for its own", () => {
-    const { result } = renderQuestion('law-114-01');
-    act(() => listenerFiltering('>=').error(new Error('resource-exhausted')));
-
-    expect(result.current.question).toMatchObject({
+    // Its "none" may be out of date, so the failure is said instead.
+    expect(second.result.current.none).toMatchObject({
       loading: false,
       posts: [],
       error: readFailure,
     });
   });
 
-  it("reads reactions for the question's posts alone, by their ids", () => {
-    cloud.user = { uid: 'reader-1' };
-    const { result } = renderQuestion('law-114-01', { reactions: true });
-    answerPaper([
-      { id: 'post-1', questionId: 'law-114-01' },
-      { id: 'post-2', questionId: 'law-114-02' },
+  it('keeps the local fallback without Firebase configuration, and fetches nothing', async () => {
+    firebase.configured = false;
+    const { result } = renderHook(() => useSharedDiscussions('law-114-01'));
+    expect(result.current).toMatchObject({ enabled: false, loading: false, posts: [] });
+
+    await act(() => result.current.addPost('question', '  本機提問\n'));
+    await act(() => result.current.toggleLike('post-1', false));
+    await act(() => result.current.reportPost('post-1'));
+    expect(appState.dispatch.mock.calls.map(([action]) => action.type)).toEqual([
+      'add-discussion-post',
+      'like-discussion-post',
+      'report-discussion-post',
     ]);
-    expect(activePaths()).toEqual([
-      'discussionPosts',
-      'discussionPosts/post-1/replies',
-      'discussionPosts/post-1/likes',
-      'discussionPosts/post-1/reports/reader-1',
+    expect(appState.dispatch.mock.calls[0][0].post).toMatchObject({
+      questionId: 'law-114-01',
+      type: 'question',
+      content: '  本機提問\n',
+      images: [],
+    });
+    expect(appState.dispatch.mock.calls[0][0].post.id).toMatch(/^post-\d{4}-/);
+    expect(api.calls).toEqual([]);
+  });
+});
+
+describe("useSharedDiscussions with its paper's posts", () => {
+  function renderQuestion(
+    questionId: string | null,
+    { reactions = false, prefix = 'law-114-' as string | null } = {},
+  ) {
+    return renderHook(
+      ({ questionId: shown, prefix: paperPrefix }) => {
+        const paper = usePaperDiscussions(paperPrefix);
+        return { paper, question: useSharedDiscussions(shown, { paper, reactions }) };
+      },
+      { initialProps: { questionId, prefix } },
+    );
+  }
+
+  it('reads no posts of its own, and takes them from the paper', async () => {
+    const { result, rerender } = renderQuestion('law-114-01');
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+    expect(result.current.question).toMatchObject({ loading: true, posts: [] });
+
+    await answerPaper([post('post-1'), post('post-2', { questionId: 'law-114-02' })]);
+    expect(result.current.question).toMatchObject({
+      loading: false,
+      posts: [expect.objectContaining({ id: 'post-1', content: 'post-1 的內容' })],
+    });
+
+    // The next question of the paper shows at once, from the same read.
+    rerender({ questionId: 'law-114-02', prefix: 'law-114-' });
+    expect(result.current.question).toMatchObject({
+      loading: false,
+      posts: [expect.objectContaining({ id: 'post-2' })],
+    });
+    rerender({ questionId: 'law-114-03', prefix: 'law-114-' });
+    expect(result.current.question).toMatchObject({ loading: false, posts: [] });
+    expect(api.calls).toHaveLength(1);
+  });
+
+  it('lists the posts as every reader does: newest first, one explanation per author', async () => {
+    const { result } = renderQuestion('law-114-01');
+    await answerPaper(
+      [
+        post('old', { createdAt: '2026-11-01T00:00:00.000Z' }),
+        post('new', { createdAt: '2026-11-03T00:00:00.000Z' }),
+        post('first-copy', {
+          authorId: 'author-1',
+          createdAt: '2026-11-01T12:00:00.000Z',
+        }),
+        post('latest-copy', {
+          authorId: 'author-1',
+          createdAt: '2026-11-02T00:00:00.000Z',
+        }),
+        // The same author on another question is another explanation.
+        post('elsewhere', { questionId: 'law-114-02', authorId: 'author-1' }),
+      ],
+      // 提問 or malformed posts the server could not list still mark their question.
+      ['law-114-01', 'law-114-02', 'law-114-05'],
+    );
+
+    expect(result.current.question.posts.map((item) => item.id)).toEqual([
+      'new',
+      'latest-copy',
+      'old',
     ]);
-    act(() =>
-      listenerAt('discussionPosts/post-1/likes').next({
-        size: 1,
-        docs: [{ id: 'reader-1' }],
+    expect(result.current.paper.posts.get('law-114-02')?.map((item) => item.id)).toEqual([
+      'elsewhere',
+    ]);
+    expect([...result.current.paper.questionIds]).toEqual([
+      'law-114-01',
+      'law-114-02',
+      'law-114-05',
+    ]);
+  });
+
+  it('shows an earlier read at once, but until the new one answers only posts end the wait', async () => {
+    const { result, rerender } = renderQuestion('law-114-02');
+    await answerPaper([post('post-1')]);
+    // To the paper's overview and back: the paper is read anew.
+    rerender({ questionId: null, prefix: null });
+    rerender({ questionId: 'law-114-02', prefix: 'law-114-' });
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+    expect(result.current.paper).toMatchObject({ ready: true, settled: false });
+    // The earlier read may be stale: it cannot say this question has none.
+    expect(result.current.question).toMatchObject({ loading: true, posts: [] });
+
+    // The first question has posts in that read, so it waits no longer.
+    rerender({ questionId: 'law-114-01', prefix: 'law-114-' });
+    expect(result.current.question.loading).toBe(false);
+
+    // The new read has none for the second question either.
+    rerender({ questionId: 'law-114-02', prefix: 'law-114-' });
+    await answerPaper([post('post-1')]);
+    expect(result.current.question).toMatchObject({ loading: false, posts: [] });
+  });
+
+  it("takes the paper's failure for its own", async () => {
+    const { result } = renderQuestion('law-114-01');
+    await act(() =>
+      api.fail('GET', PAPER, 503, {
+        code: 'resource-exhausted',
+        reason: 'daily-budget',
+        retryAt: Date.now() + 3_600_000,
       }),
     );
 
-    // An edit, or a new post on another question, keeps every listener.
-    const calls = firestore.onSnapshot.mock.calls.length;
-    answerPaper([
-      { id: 'post-1', questionId: 'law-114-01', content: '修改後的內容' },
-      { id: 'post-2', questionId: 'law-114-02' },
-      { id: 'post-3', questionId: 'law-114-02' },
+    expect(result.current.question).toMatchObject({
+      loading: false,
+      posts: [],
+      error: readFailure,
+      paused: true,
+    });
+  });
+
+  it("says the paper's failure for a question its earlier read has no posts of", async () => {
+    const { result, rerender } = renderQuestion('law-114-02');
+    await answerPaper([post('post-1')]);
+    // To the paper's overview and back: the new read fails.
+    rerender({ questionId: null, prefix: null });
+    rerender({ questionId: 'law-114-02', prefix: 'law-114-' });
+    await act(() => api.drop('GET', PAPER));
+
+    expect(result.current.paper).toMatchObject({
+      ready: true,
+      settled: true,
+      failed: true,
+      error: '',
+    });
+    // The earlier read may be out of date: its "none" is no answer.
+    expect(result.current.question).toMatchObject({
+      loading: false,
+      posts: [],
+      error: readFailure,
+    });
+
+    // A question it has posts of shows them, possibly stale, without the failure.
+    rerender({ questionId: 'law-114-01', prefix: 'law-114-' });
+    expect(result.current.question).toMatchObject({
+      loading: false,
+      posts: [expect.objectContaining({ id: 'post-1' })],
+      error: '',
+    });
+  });
+
+  it("reads reactions for the question's posts alone, by their ids", async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderHook(() => {
+      const paper = usePaperDiscussions('law-114-', { poll: true });
+      return { question: useSharedDiscussions('law-114-01', { paper }) };
+    });
+    await answerPaper([post('post-1'), post('post-2', { questionId: 'law-114-02' })]);
+    expect(api.waiting()).toEqual([`GET ${REACTIONS}`]);
+    await answerReactions({ 'post-1': { likedBy: ['reader-1'] } });
+    expect(api.calls.at(-1)).toMatchObject({
+      path: '/discussions/my-reports',
+      body: { postIds: ['post-1'] },
+    });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+    );
+
+    // An edit, a new order, or a new post on another question reads no reactions again.
+    await advance(MINUTE);
+    await answerPaper([
+      post('post-1', { content: '修改後的內容' }),
+      post('post-2', { questionId: 'law-114-02' }),
+      post('post-3', { questionId: 'law-114-02' }),
     ]);
-    expect(firestore.onSnapshot).toHaveBeenCalledTimes(calls);
+    expect(api.callsTo('GET', REACTIONS)).toHaveLength(1);
     expect(result.current.question.posts).toEqual([
       expect.objectContaining({
         id: 'post-1',
@@ -545,169 +599,566 @@ describe("useSharedDiscussions with its paper's posts", () => {
         likedByCurrentUser: true,
       }),
     ]);
+
+    // A new post of this question is a new set of posts: read at once, and only its report.
+    await advance(MINUTE);
+    await answerPaper([
+      post('post-1'),
+      post('post-4', { createdAt: '2026-11-05T00:00:00.000Z' }),
+    ]);
+    expect(api.callsTo('GET', REACTIONS)).toHaveLength(2);
+    await answerReactions({ 'post-1': { likedBy: ['reader-1'] }, 'post-4': {} });
+    expect(api.calls.at(-1)).toMatchObject({
+      path: '/discussions/my-reports',
+      body: { postIds: ['post-4'] },
+    });
   });
 });
 
 describe('usePaperDiscussions', () => {
-  it("is ready once the paper's listener answers, from the server or the cache", () => {
+  it('is ready once its paper is read, and reads another paper anew', async () => {
     const { result, rerender } = renderHook(({ prefix }) => usePaperDiscussions(prefix), {
       initialProps: { prefix: 'law-114-' },
     });
-    expect(listeners).toEqual([
-      expect.objectContaining({
-        path: 'discussionPosts',
-        constraints: [
-          { field: 'questionId', op: '>=', value: 'law-114-' },
-          { field: 'questionId', op: '<', value: `law-114-${rangeEnd}` },
-        ],
-        // It answers from the cache when the cache holds any of the paper; the server's answer
-        // can then change the metadata alone.
-        options: { includeMetadataChanges: true },
-      }),
-    ]);
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
     expect(result.current).toMatchObject({ ready: false, settled: false, error: '' });
 
-    answerPaper(['law-114-03'], { fromCache: true });
+    await answerPaper([post('post-3', { questionId: 'law-114-03' })]);
+    expect(result.current).toMatchObject({ ready: true, settled: true });
+    expect([...result.current.questionIds]).toEqual(['law-114-03']);
+
+    rerender({ prefix: 'law-113-' });
+    expect(result.current).toMatchObject({ ready: false, settled: false });
+    expect(api.waiting()).toEqual(['GET /discussions/paper/law/113']);
+    await act(() =>
+      api.answer('GET', '/discussions/paper/law/113', {
+        prefix: 'law-113-',
+        questionIds: [],
+        posts: [],
+      }),
+    );
+    expect(result.current).toMatchObject({ ready: true, settled: true, error: '' });
+  });
+
+  it('reads the paper anew back from its overview, showing the earlier read until then', async () => {
+    const { result, rerender } = renderHook(
+      ({ prefix }: { prefix: string | null }) => usePaperDiscussions(prefix),
+      { initialProps: { prefix: 'law-114-' as string | null } },
+    );
+    await answerPaper([post('post-3', { questionId: 'law-114-03' })]);
+
+    // The paper's overview reads nothing; back on the paper, a new read starts.
+    rerender({ prefix: null });
+    expect(api.waiting()).toEqual([]);
+    rerender({ prefix: 'law-114-' });
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
     expect(result.current).toMatchObject({ ready: true, settled: false });
     expect([...result.current.questionIds]).toEqual(['law-114-03']);
-    // The cache may have held only some of the paper; the server's answer settles it.
-    answerPaper(['law-114-03']);
-    expect(result.current).toMatchObject({ ready: true, settled: true });
 
-    // Another paper waits for its own answer.
-    rerender({ prefix: 'law-113-' });
-    expect(result.current).toMatchObject({ ready: false, settled: false });
-    answerPaper([]);
-    expect(result.current).toMatchObject({ ready: true, settled: true, error: '' });
+    await answerPaper([post('post-3', { questionId: 'law-114-03' })]);
+    expect(result.current).toMatchObject({ ready: true, settled: true });
   });
 
-  it('waits again for a paper read anew, back from its overview or another paper', () => {
+  it('drops an earlier failure once the paper is read anew', async () => {
     const { result, rerender } = renderHook(
       ({ prefix }: { prefix: string | null }) => usePaperDiscussions(prefix),
       { initialProps: { prefix: 'law-114-' as string | null } },
     );
-    answerPaper(['law-114-03']);
-    expect(result.current).toMatchObject({ ready: true, settled: true });
-
-    // The paper's overview reads nothing; back on the paper, a new listener reads it.
-    rerender({ prefix: null });
-    rerender({ prefix: 'law-114-' });
-    expect(result.current).toMatchObject({ ready: false, settled: false });
-    answerPaper(['law-114-03'], { fromCache: true });
-    expect(result.current).toMatchObject({ ready: true, settled: false });
-    answerPaper(['law-114-03']);
-
-    // Another paper, left before it answered, and back.
-    rerender({ prefix: 'law-113-' });
-    rerender({ prefix: 'law-114-' });
-    expect(result.current).toMatchObject({ ready: false, settled: false });
-    answerPaper(['law-114-03']);
-    expect(result.current).toMatchObject({ ready: true, settled: true });
-  });
-
-  it('drops an earlier failure once the paper is read anew', () => {
-    const { result, rerender } = renderHook(
-      ({ prefix }: { prefix: string | null }) => usePaperDiscussions(prefix),
-      { initialProps: { prefix: 'law-114-' as string | null } },
-    );
-    act(() => listenerFiltering('>=').error(new Error('unavailable')));
-    expect(result.current.error).toBe(readFailure);
-
-    rerender({ prefix: null });
-    rerender({ prefix: 'law-114-' });
-    expect(result.current).toMatchObject({ ready: false, settled: false, error: '' });
-    answerPaper(['law-114-03']);
-    expect(result.current).toMatchObject({ ready: true, settled: true, error: '' });
-  });
-
-  it('keeps its read, and renders nothing, for an answer that changes no post', () => {
-    let renders = 0;
-    const { result } = renderHook(() => {
-      renders += 1;
-      return usePaperDiscussions('law-114-');
-    });
-    const posts = [
-      { id: 'post-1', questionId: 'law-114-01' },
-      { id: 'post-2', questionId: 'law-114-02' },
-    ];
-    answerPaper(posts, { fromCache: true });
-    const { questionIds, posts: byQuestion } = result.current;
-
-    // The server confirms the cache: the metadata alone changes, and the paper settles.
-    answerPaper(posts);
-    expect(result.current.settled).toBe(true);
-    expect(result.current.questionIds).toBe(questionIds);
-    expect(result.current.posts).toBe(byQuestion);
-
-    // A write on its way and confirmed, then a spell offline and back, change no post either:
-    // React may call the hook once to find its state unchanged, and renders nothing after.
-    const settledRenders = renders;
-    answerPaper(posts, { hasPendingWrites: true });
-    answerPaper(posts);
-    answerPaper(posts, { fromCache: true });
-    answerPaper(posts);
-    expect(renders - settledRenders).toBeLessThanOrEqual(1);
-    expect(result.current.questionIds).toBe(questionIds);
-    expect(result.current.posts).toBe(byQuestion);
-
-    answerPaper([{ id: 'post-1', questionId: 'law-114-01', content: '修改後的內容' }]);
-    expect(result.current.questionIds).not.toBe(questionIds);
-    expect(result.current.posts.get('law-114-01')).toEqual([
-      expect.objectContaining({ content: '修改後的內容' }),
-    ]);
-  });
-
-  it('settles for the cached answer offline, at once or after 10 s', () => {
-    vi.useFakeTimers();
-    try {
-      const { result, rerender } = renderHook(
-        ({ prefix }) => usePaperDiscussions(prefix),
-        {
-          initialProps: { prefix: 'law-114-' },
-        },
-      );
-      answerPaper([], { fromCache: true });
-      expect(result.current.settled).toBe(false);
-      act(() => window.dispatchEvent(new Event('offline')));
-      expect(result.current.settled).toBe(true);
-
-      // No word from the browser: as long as the SDK itself waits before going offline.
-      rerender({ prefix: 'law-113-' });
-      answerPaper([], { fromCache: true });
-      act(() => vi.advanceTimersByTime(9_999));
-      expect(result.current.settled).toBe(false);
-      act(() => vi.advanceTimersByTime(1));
-      expect(result.current.settled).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("is ready, with an error, when the paper's listener fails", () => {
-    const { result, rerender } = renderHook(({ prefix }) => usePaperDiscussions(prefix), {
-      initialProps: { prefix: 'law-114-' },
-    });
-
-    act(() => listenerFiltering('>=').error(new Error('resource-exhausted')));
+    await act(() => api.drop('GET', PAPER));
     expect(result.current).toMatchObject({
       ready: true,
       settled: true,
       error: readFailure,
     });
 
-    rerender({ prefix: 'law-113-' });
-    expect(result.current).toMatchObject({ ready: false, error: '' });
-    answerPaper([]);
-    expect(result.current).toMatchObject({ ready: true, error: '' });
+    rerender({ prefix: null });
+    rerender({ prefix: 'law-114-' });
+    expect(result.current).toMatchObject({ ready: false, settled: false, error: '' });
+    await answerPaper([post('post-3', { questionId: 'law-114-03' })]);
+    expect(result.current).toMatchObject({ ready: true, settled: true, error: '' });
   });
 
-  it('waits for nothing without a paper or without Firebase', () => {
+  it('keeps its read, and renders nothing, for a read that changes no post', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    let renders = 0;
+    const { result } = renderHook(() => {
+      renders += 1;
+      return usePaperDiscussions('law-114-', { poll: true });
+    });
+    const posts = [post('post-1'), post('post-2', { questionId: 'law-114-02' })];
+    await answerPaper(posts);
+    const { questionIds, posts: byQuestion } = result.current;
+
+    // A minute later the same posts: React may call the hook once to find nothing changed.
+    const settledRenders = renders;
+    await advance(MINUTE);
+    await answerPaper(posts);
+    await advance(MINUTE);
+    await answerPaper(posts);
+    expect(renders - settledRenders).toBeLessThanOrEqual(1);
+    expect(result.current.questionIds).toBe(questionIds);
+    expect(result.current.posts).toBe(byQuestion);
+
+    await advance(MINUTE);
+    await answerPaper([post('post-1', { content: '修改後的內容' })]);
+    expect(result.current.questionIds).not.toBe(questionIds);
+    expect(result.current.posts.get('law-114-01')).toEqual([
+      expect.objectContaining({ content: '修改後的內容' }),
+    ]);
+  });
+
+  it('reads every minute only while 討論區 is open and the page visible, and when it comes back', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    const { rerender } = renderHook(
+      ({ poll }) => usePaperDiscussions('law-114-', { poll }),
+      {
+        initialProps: { poll: true },
+      },
+    );
+    await answerPaper([]);
+    const reads = () => api.callsTo('GET', PAPER).length;
+
+    await advance(MINUTE);
+    expect(reads()).toBe(2);
+    await answerPaper([]);
+
+    // Hidden tabs never ask; coming back asks for what came due.
+    setVisibility('hidden');
+    await advance(3 * MINUTE);
+    expect(reads()).toBe(2);
+    setVisibility('visible');
+    await act(async () => {});
+    expect(reads()).toBe(3);
+    await answerPaper([]);
+
+    // 討論區 closed: no minute reads, only a tab coming back after half a minute.
+    rerender({ poll: false });
+    await advance(3 * MINUTE);
+    expect(reads()).toBe(3);
+    setVisibility('hidden');
+    setVisibility('visible');
+    expect(reads()).toBe(4);
+    await answerPaper([]);
+    setVisibility('hidden');
+    setVisibility('visible');
+    expect(reads()).toBe(4);
+  });
+
+  it('keeps the last read through failed reads, quietly', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    const { result } = renderHook(() => usePaperDiscussions('law-114-', { poll: true }));
+    await answerPaper([post('post-1')]);
+
+    await advance(MINUTE);
+    await act(() =>
+      api.fail('GET', PAPER, 503, { code: 'unavailable', message: 'Firestore is down' }),
+    );
+    expect(result.current).toMatchObject({
+      ready: true,
+      settled: true,
+      failed: false,
+      error: '',
+    });
+    expect(result.current.posts.get('law-114-01')).toEqual([
+      expect.objectContaining({ id: 'post-1' }),
+    ]);
+  });
+
+  it("is ready, with an error, when the paper's read fails with nothing read before", async () => {
+    const { result, rerender } = renderHook(({ prefix }) => usePaperDiscussions(prefix), {
+      initialProps: { prefix: 'law-114-' },
+    });
+    await act(() =>
+      api.fail('GET', PAPER, 503, {
+        code: 'resource-exhausted',
+        reason: 'firestore-quota',
+      }),
+    );
+    expect(result.current).toMatchObject({
+      ready: true,
+      settled: true,
+      failed: true,
+      error: readFailure,
+    });
+
+    rerender({ prefix: 'law-113-' });
+    expect(result.current).toMatchObject({ ready: false, error: '' });
+  });
+
+  it('waits for nothing without a paper, without Firebase, or outside the catalog', () => {
     const overview = renderHook(() => usePaperDiscussions(null));
     expect(overview.result.current).toMatchObject({ ready: true, settled: true });
+
+    const unknown = renderHook(() => usePaperDiscussions('law-099-'));
+    expect(unknown.result.current).toMatchObject({
+      ready: true,
+      settled: true,
+      error: '',
+    });
 
     firebase.configured = false;
     const local = renderHook(() => usePaperDiscussions('law-114-'));
     expect(local.result.current).toMatchObject({ ready: true, settled: true });
-    expect(firestore.onSnapshot).not.toHaveBeenCalled();
+    expect(api.calls).toEqual([]);
+  });
+});
+
+describe('discussion writes', () => {
+  function renderPage(questionId = 'law-114-01') {
+    return renderHook(() => {
+      const paper = usePaperDiscussions('law-114-', { poll: true });
+      return {
+        paper,
+        question: useSharedDiscussions(questionId, {
+          paper,
+          reactions: true,
+          poll: true,
+        }),
+      };
+    });
+  }
+
+  it('posts through the API and shows the stored post until a read of the paper has it', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([]);
+
+    let done: Promise<void> = Promise.resolve();
+    act(() => {
+      done = result.current.question.addPost('explanation', '\n  新的詳解\n');
+    });
+    // The request leaves once the ID token is ready.
+    await act(() => settleCloud());
+    expect(api.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/discussions/posts',
+      body: { questionId: 'law-114-01', type: 'explanation', content: '\n  新的詳解\n' },
+      authorization: 'Bearer token-reader-1',
+    });
+    const stored = post('mine', { content: '\n  新的詳解\n', authorId: 'reader-1' });
+    await act(() => api.answer('POST', '/discussions/posts', { post: stored }));
+    await act(() => done);
+
+    expect(result.current.question.posts).toEqual([
+      expect.objectContaining({ id: 'mine', ownedByCurrentUser: true }),
+    ]);
+    expect(result.current.paper.questionIds.has('law-114-01')).toBe(true);
+    expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toContain(
+      'mine',
+    );
+
+    // The CDN's copy is still the one from before the post: it stays on top of it.
+    await advance(MINUTE);
+    await answerPaper([]);
+    expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
+
+    // A read that has it ends the overlay.
+    await advance(MINUTE);
+    await answerPaper([stored]);
+    expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
+    expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toBeNull();
+  });
+
+  it("keeps this tab's own posts across a page load, for a few minutes", () => {
+    const now = Date.now();
+    window.sessionStorage.setItem(
+      'shaneweb:discussion-overlay',
+      JSON.stringify({
+        posts: {
+          shared: { questionId: 'law-114-01', post: post('shared'), at: now - 1_000 },
+          expired: {
+            questionId: 'law-114-01',
+            post: post('expired'),
+            at: now - 6 * MINUTE,
+          },
+          broken: null,
+        },
+        replies: {},
+        likes: {},
+      }),
+    );
+    const { result } = renderHook(() =>
+      useSharedDiscussions('law-114-01', { reactions: false }),
+    );
+
+    expect(result.current.posts.map((item) => item.id)).toEqual(['shared']);
+  });
+
+  it("shares a note as the author's one explanation, text only", async () => {
+    signIn();
+    const { result } = renderHook(() => useDiscussionPublisher('law-114-01'));
+    const image = {
+      id: 'image-1',
+      name: '筆記.png',
+      type: 'image/png',
+      dataUrl: 'data:image/png;base64,aGVsbG8=',
+    };
+
+    let shared: Promise<{ imagesShared: boolean }> = Promise.resolve({
+      imagesShared: true,
+    });
+    act(() => {
+      shared = result.current.publish('explanation', '我的筆記', [image]);
+    });
+    await act(async () => {});
+    expect(api.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/discussions/share',
+      body: { questionId: 'law-114-01', content: '我的筆記' },
+      authorization: 'Bearer token-reader-1',
+    });
+    await act(() =>
+      api.answer('POST', '/discussions/share', {
+        post: post('mine', { content: '我的筆記', authorId: 'reader-1' }),
+        created: true,
+      }),
+    );
+    // The text is shared; the images stay in the note on this device.
+    await expect(shared).resolves.toEqual({ imagesShared: false });
+
+    await expect(result.current.publish('explanation', '', [image])).rejects.toThrow(
+      '目前方案無法共享圖片。請加入文字後再分享；圖片仍會保存在本機筆記。',
+    );
+    await expect(result.current.publish('explanation', ' \n ')).rejects.toThrow(
+      '請先輸入要分享的內容或加入圖片。',
+    );
+    firebase.services = { auth: { currentUser: null } };
+    await expect(result.current.publish('explanation', '登出後分享')).rejects.toThrow(
+      '請先使用 Google 登入後再分享。',
+    );
+    expect(api.calls).toHaveLength(1);
+  });
+
+  it('likes at once, and takes the like back when the server refuses', async () => {
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+    );
+
+    let liked: Promise<void> = Promise.resolve();
+    act(() => {
+      liked = result.current.question.toggleLike('post-1', false);
+      liked.catch(() => undefined);
+    });
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 1,
+      likedByCurrentUser: true,
+    });
+    await act(() => settleCloud());
+    expect(api.waiting()).toEqual(['PUT /discussions/posts/post-1/like']);
+    await act(() =>
+      api.fail('PUT', '/discussions/posts/post-1/like', 409, {
+        code: 'failed-precondition',
+        reason: 'post-deleted',
+        message: '這則投稿已刪除。',
+      }),
+    );
+
+    await expect(liked).rejects.toThrow('這則投稿已刪除。');
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 0,
+      likedByCurrentUser: false,
+    });
+  });
+
+  it('explains a failed write in Chinese, and pauses every write while a budget is spent', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    const publisher = renderHook(() => useDiscussionPublisher('law-114-01'));
+    await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+    );
+
+    const attempt = async (fail: () => Promise<void>) => {
+      let pending: Promise<void> = Promise.resolve();
+      act(() => {
+        pending = result.current.question.addReply('post-1', '回覆內容');
+        pending.catch(() => undefined);
+      });
+      await act(() => settleCloud());
+      await act(fail);
+      return pending;
+    };
+    const replies = '/discussions/posts/post-1/replies';
+    await expect(
+      attempt(() =>
+        api.fail('POST', replies, 429, {
+          code: 'resource-exhausted',
+          reason: 'content-limit',
+          message: '回覆太頻繁，請稍候幾秒再試。',
+          retryAt: Date.now() + 10_000,
+        }),
+      ),
+    ).rejects.toThrow('回覆太頻繁，請稍候幾秒再試。');
+    expect(result.current.question.paused).toBe(false);
+    await expect(attempt(() => api.drop('POST', replies))).rejects.toThrow(
+      '無法連線到伺服器，請檢查網路連線後再試。',
+    );
+    // Firestore's own failed precondition, as the server passes it on: no post was deleted.
+    await expect(
+      attempt(() =>
+        api.fail('POST', replies, 409, {
+          code: 'failed-precondition',
+          message: 'Firestore precondition failed',
+        }),
+      ),
+    ).rejects.toThrow(/^請稍後再試。$/);
+
+    // The next midnight Pacific, when the budget comes back (16:00 in Taipei).
+    const reset = Date.parse('2026-11-29T08:00:00Z');
+    await expect(
+      attempt(() =>
+        api.fail('POST', replies, 503, {
+          code: 'resource-exhausted',
+          reason: 'daily-budget',
+          message: 'The cloud used its daily budget',
+          retryAt: reset,
+        }),
+      ),
+    ).rejects.toThrow(/^今天的雲端額度已用完，\d{2}:\d{2} 後可以再發文。$/);
+    expect(result.current.question).toMatchObject({ paused: true, pausedUntil: reset });
+    expect(publisher.result.current).toMatchObject({ paused: true, pausedUntil: reset });
+    // The list keeps what it read.
+    expect(result.current.question.posts.map((item) => item.id)).toEqual(['post-1']);
+
+    // Reads go on, and the CDN's copy answers them whatever the budget: they lift nothing.
+    await advance(MINUTE);
+    await answerPaper([post('post-1')]);
+    expect(result.current.question.paused).toBe(true);
+    expect(publisher.result.current.paused).toBe(true);
+
+    // The time the server named lifts it.
+    await advance(reset - Date.now());
+    expect(result.current.question).toMatchObject({ paused: false, pausedUntil: null });
+    expect(publisher.result.current.paused).toBe(false);
+  });
+
+  it('lifts the pause as soon as a write goes through', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1', { authorId: 'reader-1' })]);
+    await answerReactions({ 'post-1': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+    );
+
+    const edit = async (settle: () => Promise<void>) => {
+      let pending: Promise<void> = Promise.resolve();
+      act(() => {
+        pending = result.current.question.editPost('post-1', '修改後的詳解');
+        pending.catch(() => undefined);
+      });
+      await act(() => settleCloud());
+      await act(settle);
+      return pending;
+    };
+    const path = '/discussions/posts/post-1';
+    await expect(
+      edit(() =>
+        api.fail('PATCH', path, 429, {
+          code: 'resource-exhausted',
+          reason: 'account-daily-limit',
+          retryAt: Date.parse('2026-11-29T08:00:00Z'),
+        }),
+      ),
+    ).rejects.toThrow(/^今天的雲端額度已用完/);
+    expect(result.current.question.paused).toBe(true);
+
+    // 編輯 is not held back while paused, and one that goes through shows the budget is back.
+    await edit(() =>
+      api.answer('PATCH', path, {
+        post: post('post-1', { authorId: 'reader-1', content: '修改後的詳解' }),
+      }),
+    );
+    expect(result.current.question).toMatchObject({ paused: false, pausedUntil: null });
+  });
+
+  it('edits, deletes, replies and reports through the API, showing each result at once', async () => {
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1', { authorId: 'reader-1' })]);
+    await answerReactions({ 'post-1': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+    );
+    expect(result.current.question.posts[0].ownedByCurrentUser).toBe(true);
+
+    const run = async (
+      action: () => Promise<void>,
+      method: string,
+      path: string,
+      body: unknown,
+    ) => {
+      let pending: Promise<void> = Promise.resolve();
+      act(() => {
+        pending = action();
+      });
+      await act(async () => {});
+      await act(() => api.answer(method, path, body));
+      await act(() => pending);
+    };
+
+    await run(
+      () => result.current.question.editPost('post-1', '修改後的詳解'),
+      'PATCH',
+      '/discussions/posts/post-1',
+      { post: post('post-1', { authorId: 'reader-1', content: '修改後的詳解' }) },
+    );
+    expect(api.calls.at(-1)?.body).toEqual({ content: '修改後的詳解' });
+    expect(result.current.question.posts[0].content).toBe('修改後的詳解');
+
+    await run(
+      () => result.current.question.addReply('post-1', '我的回覆'),
+      'POST',
+      '/discussions/posts/post-1/replies',
+      {
+        reply: {
+          id: 'reply-1',
+          content: '我的回覆',
+          createdAt: '2026-11-28T12:00:00.000Z',
+          authorId: 'reader-1',
+        },
+      },
+    );
+    expect(result.current.question.posts[0].replies).toEqual([
+      expect.objectContaining({ id: 'reply-1', content: '我的回覆' }),
+    ]);
+
+    await run(
+      () => result.current.question.deleteReply('post-1', 'reply-1'),
+      'DELETE',
+      '/discussions/posts/post-1/replies/reply-1',
+      { ok: true },
+    );
+    expect(result.current.question.posts[0].replies).toEqual([]);
+
+    await run(
+      () => result.current.question.reportPost('post-1'),
+      'PUT',
+      '/discussions/posts/post-1/report',
+      { reported: true },
+    );
+    expect(result.current.question.posts[0].reported).toBe(true);
+
+    await run(
+      () => result.current.question.deletePost('post-1'),
+      'DELETE',
+      '/discussions/posts/post-1',
+      { ok: true },
+    );
+    expect(result.current.question.posts).toEqual([]);
+    expect(
+      api.calls.every(
+        (call) => call.method === 'GET' || call.authorization === 'Bearer token-reader-1',
+      ),
+    ).toBe(true);
   });
 });

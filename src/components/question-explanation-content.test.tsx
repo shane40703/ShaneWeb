@@ -45,7 +45,7 @@ describe('QuestionExplanationContent', () => {
   });
 
   it('shows an explicit read failure without hiding the built-in text or claiming it is empty', () => {
-    shared.error = '無法讀取共享投稿，請確認 Firestore 規則與網路連線。';
+    shared.error = '無法讀取共享投稿，請檢查網路連線後重試。';
     render(<QuestionExplanationContent question={{ ...question, explanation: '仍可讀取的內建詳解' }} />);
     expect(screen.getByRole('alert')).toHaveTextContent(shared.error);
     expect(screen.getByText('仍可讀取的內建詳解')).toBeInTheDocument();

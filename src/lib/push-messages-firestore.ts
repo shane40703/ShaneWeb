@@ -1,14 +1,10 @@
 import { collection, doc, onSnapshot, orderBy, query, runTransaction, Timestamp, where, type Firestore } from 'firebase/firestore';
-import { parsePushMessage, type PushMessage, type PushReceipt } from '@/lib/push-messages';
+import { parsePushMessage } from '@/lib/push-messages';
+import type { PushTransport } from '@/lib/push-transport';
 
-export interface PushTransport {
-  /**
-   * `fromCache`: an answer from the local cache, which the server has not confirmed yet.
-   * `error` gets the FirestoreError, whose code tells a passing failure from a missing index or rules.
-   */
-  subscribe: (test: boolean, next: (messages: PushMessage[], fromCache?: boolean) => void, error: (reason?: unknown) => void) => () => void;
-  record: (receipt: PushReceipt, browserId: string) => Promise<{ delivered: boolean; read: boolean; alreadyRead: boolean }>;
-}
+// The site reads announcements through /api/cloud now (push-messages-api.ts). This SDK version
+// is kept only for scripts/test-push-rules.ts, until the rules deny every client.
+export type { PushTransport };
 
 export function firestorePushTransport(db: Firestore): PushTransport {
   return {

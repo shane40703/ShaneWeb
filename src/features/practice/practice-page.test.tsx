@@ -126,8 +126,8 @@ const appState = vi.hoisted(() => ({
 vi.mock('@/state/app-state', () => ({ useAppState: () => appState }));
 
 vi.mock('@/lib/shared-discussions', () => ({
-  useSharedDiscussions: () => ({ posts: [], loading: false, error: '' }),
-  useDiscussionPublisher: () => ({ publish: vi.fn(), enabled: false }),
+  useSharedDiscussions: () => ({ posts: [], loading: false, error: '', paused: false, pausedUntil: null }),
+  useDiscussionPublisher: () => ({ publish: vi.fn(), enabled: false, paused: false, pausedUntil: null }),
 }));
 
 const paperDownload = vi.hoisted(() => vi.fn());
