@@ -72,14 +72,17 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
     }));
   } catch { /* A missing baseline is handled conservatively as a conflict. */ }
   const quotaError = (cause?: unknown) => firestoreErrorCode(cause) === 'resource-exhausted';
-  const error = (cause?: unknown) => {
+  // `uploading`: a failed upload, which flush() always tries again after a pause. A failed
+  // read waits for the bridge, which tries a refused one again only on 立即同步 or online.
+  const error = (cause?: unknown, uploading = false) => {
     if (!active) return;
     failed = true;
     const quota = quotaError(cause);
     if (quota) retryAfter = Math.max(Date.now() + QUOTA_RETRY_MS, retryAtOf(cause));
     report({ status: 'error', error: quota
       ? '雲端用量暫時達上限，進度保留在本機，稍後會再嘗試同步。'
-      : '未完成作答暫時無法同步，進度仍保存在本機。請檢查連線與 Firestore 進度規則。' });
+      : uploading ? '未完成作答暫時無法同步，進度仍保存在本機，稍後會自動再試。'
+      : '未完成作答暫時無法同步，進度仍保存在本機。請確認網路連線，再按「立即同步作答進度」。' });
   };
   const ownsStorage = () => active && storage.getItem(PROGRESS_OWNER_KEY) === uid;
   const persist = (journal: ReturnType<typeof readProgressJournal>) => storage.setItem(PROGRESS_JOURNAL_KEY + uid, JSON.stringify(journal));
@@ -179,7 +182,7 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
         else report({ status: 'synced', error: '' });
       }
     } catch (cause) {
-      error(cause);
+      error(cause, true);
       // Every failure waits longer, whatever its code: focus, edits and 立即同步 must not
       // retry a refused write each time.
       if (active) {

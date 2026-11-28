@@ -18,7 +18,8 @@ const DEFAULT_PAUSE_MS = 5 * 60_000;
 const MAX_PAUSE_MS = 26 * 60 * 60_000;
 /** A pause's end starts the retry it waited for; this long after, the card shows what that retry said. */
 const PAUSE_GRACE_MS = 2_000;
-const STORAGE_FAILURE = '無法同步未完成作答，請確認瀏覽器儲存空間與 Firebase 設定。';
+/** Shown until 立即同步 or going online sets the sync up again: nothing retries it by itself. */
+const STORAGE_FAILURE = '無法同步未完成作答：瀏覽器儲存空間已滿或無法使用。請清除不需要的舊紀錄，再按「立即同步作答進度」。';
 
 interface Pauses {
   /** Until when reading progress was refused for a spent daily budget (epoch ms), 0 for not. */

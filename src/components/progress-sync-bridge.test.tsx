@@ -174,12 +174,11 @@ it('reports a refused read without dropping the local draft and reads again on o
   localStorage.setItem('shaneweb:quiz-progress', draft);
   const { onStatus } = await mount('alice');
   await failRead(403, { code: 'permission-denied' });
-  expect(onStatus).toHaveBeenLastCalledWith(
-    expect.objectContaining({
-      status: 'error',
-      error: expect.stringContaining('Firestore'),
-    }),
-  );
+  // A refused read is tried again on 立即同步 or online only, so the card says so.
+  expect(onStatus).toHaveBeenLastCalledWith({
+    status: 'error',
+    error: '未完成作答暫時無法同步，進度仍保存在本機。請確認網路連線，再按「立即同步作答進度」。',
+  });
   expect(localStorage.getItem('shaneweb:quiz-progress')).toBe(draft);
   await dispatch(new Event('online'));
   expect(marker.unsubscribe).toHaveBeenCalledTimes(1);
@@ -261,6 +260,10 @@ it('sets up again on online or 立即同步 after the local journal could not be
     const failures = () =>
       onStatus.mock.calls.filter(([state]) => state.error.includes('儲存空間')).length;
     expect(failures()).toBe(1);
+    expect(onStatus).toHaveBeenLastCalledWith({
+      status: 'error',
+      error: '無法同步未完成作答：瀏覽器儲存空間已滿或無法使用。請清除不需要的舊紀錄，再按「立即同步作答進度」。',
+    });
     expect(listens()).toBe(0);
     await dispatch(new Event('online'));
     expect(failures()).toBe(2);

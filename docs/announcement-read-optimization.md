@@ -1,6 +1,6 @@
 # 公告讀取量優化紀錄
 
-> **2026-11-28 更新**：公告與回條改由網站的伺服器（`/api/cloud/announcements`）讀寫，瀏覽器不再直接連 Firestore。公告清單由 CDN 快取 5 分鐘（測試模式 30 秒），開著的頁面每 5 分鐘檢查一次；回條由伺服器在交易中寫入，人次仍在 `stats/test`、`stats/live`，下面「如何查看完整人次」的算法不變。以下是 11/13 那次優化的紀錄，其中即時監聽與 Firestore 規則的部分只適用於還沒重新整理的舊版頁面。操作方式見 [PUSH_MESSAGES.md](../PUSH_MESSAGES.md)。
+> **2026-11-28 更新**：公告與回條改由網站的伺服器（`/api/cloud/announcements`）讀寫，瀏覽器不再直接連 Firestore。公告清單由 CDN 快取 5 分鐘（測試模式 30 秒），開著的頁面每 5 分鐘檢查一次，不再即時監聽；回條由伺服器在交易中寫入，人次仍在 `stats/test`、`stats/live`，下面「如何查看完整人次」的算法不變。`firestore.rules` 改成拒絕瀏覽器的一切讀寫（新版上線 1–2 天後才發布），所以下面的部署順序和 `npm run test:push-rules` 都不再適用：這個測試已移除，規則改由 `npm run test:rules` 確認全部拒絕，公告與回條的檢查在 `npm run test:api-emulator`。以下是 11/13 那次優化的紀錄，其中即時監聽與 Firestore 規則的部分只適用於還沒重新整理的舊版頁面。操作方式見 [PUSH_MESSAGES.md](../PUSH_MESSAGES.md)。
 
 ## 修改內容
 

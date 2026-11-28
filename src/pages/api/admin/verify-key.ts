@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import type { NextApiRequest, NextApiResponse } from 'next';
 
 export default function handler(
@@ -16,7 +17,11 @@ export default function handler(
   }
   const suppliedKey =
     typeof request.body?.key === 'string' ? request.body.key : '';
-  if (suppliedKey !== configuredKey) {
+  // Constant time, like the other author routes. UTF-16 units: a JSON body can hold lone
+  // surrogates, which UTF-8 would turn into the same bytes as U+FFFD.
+  const supplied = Buffer.from(suppliedKey, 'utf16le');
+  const expected = Buffer.from(configuredKey, 'utf16le');
+  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
     response.status(401).json({ error: '作者編輯金鑰錯誤' });
     return;
   }

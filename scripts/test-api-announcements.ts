@@ -1,8 +1,9 @@
 /**
  * Run only against the local emulator: npm run test:api-emulator (Java 21+). The announcement
- * routes through the real router and Admin SDK, with no credentials: the eight scenarios that
- * scripts/test-push-rules.ts checks against firestore.rules, now checked against the server
- * that does the same checks in their place.
+ * routes through the real router and Admin SDK, with no credentials: the eight scenarios the
+ * old scripts/test-push-rules.ts checked against firestore.rules, now checked against the
+ * server that makes the same checks in their place. The rules refuse every client now (npm
+ * run test:rules).
  */
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';

@@ -397,9 +397,10 @@ export class UsageLedger {
       if (granted < want[kind]) short = true;
     }
     this.leases += 1;
-    // Less than asked means the day has nothing more to lease (or is paused). Set here, not
-    // by the caller: refunds may cover the caller meanwhile, and every further probe of a
-    // spent day costs reads that no lease records.
+    // Less than asked means the day has nothing more to lease (or is paused): the short kind
+    // is now spent to its limit, and every lease records reads and a write of its own, so one
+    // block covers both kinds. Set here, not by the caller: refunds may cover the caller
+    // meanwhile, and every further probe of a spent day costs reads that no lease records.
     if (short) {
       const wait = SPENT_RECHECK_MS * 2 ** Math.min(this.shortLeases, 4);
       this.blockedUntil = at + Math.min(wait, SPENT_RECHECK_MAX_MS);
