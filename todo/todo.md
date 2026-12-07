@@ -31,3 +31,48 @@ Spark太少了
 - 規則要等新版上線 1–2 天後才發布：還開著舊版的分頁仍直接讀寫 Firestore，太早發布會讓它們同步失敗。
 - 舊的 Storage 圖片沒有刪除，留給你決定（文件第七節）。
 - 直連時期寫進去的超大文件，清理腳本預設只列出、不刪除；看過後加上 `--delete` 才刪（文件第六節第 8 步）。
+
+## 1.122 - 2026-12-07
+
+狀態：未實作
+
+原始需求：把這個版本需要手動設定的東西放進 todo.md。
+
+1.121 上線要做的手動操作。以下都由網站管理者在 Vercel、Firebase 後台或終端機完成，不需要改程式。由上到下照順序做，順序不能換；每一步的完整說明在[文件第六節](../docs/firestore-abuse-protection.md#六上線順序你要做的事)。
+
+### push 之前（Vercel）
+
+- [ ] 到 Firebase Console → 專案設定 → 服務帳戶，按「產生新的私密金鑰」，下載 JSON 檔。檔案放在專案資料夾以外，後面清理舊資料時還要用一次。
+- [ ] 到 Vercel 新增環境變數 `FIREBASE_SERVICE_ACCOUNT_KEY`，值是整份 JSON 的內容，只勾 Production。沒有設的話，新版上線後跨裝置同步、討論區和網站公告都會停止，其他功能照常。
+- [ ] 到 Firebase Console 看 Firestore 資料庫的位置，再到 Vercel 專案設定 → Functions，把區域設在它附近。
+- [ ] 同一頁確認 Fluid Compute 是開啟的。沒開的話打開並存檔。
+- [ ] 到 Vercel Firewall 新增一條規則：`/api/*` 每個 IP 每分鐘限流（例如 300 次）。按 Save Rule 之後，還要按右上的 Review Changes，再按 Publish 才生效。
+- [ ] Vercel Pro 可以晚點再升：免費方案不會超額收費，用量超過時是整站暫停。跨裝置同步開始收費之前，或網站被暫停時，再升 Pro 並到 Settings → Billing → Spend Management 設花費上限（US$20，打開 Pause production deployments）。
+
+### push 之後馬上檢查
+
+- [ ] push main，等 Vercel 部署完成。上面的環境變數要有這一次部署才會生效。
+- [ ] 電腦和手機登入同一個帳號，在一邊作答後按「立即同步作答進度」，另一邊重新整理看得到；「跨裝置同步」卡片沒有出現「同步失敗」。
+- [ ] 在一邊的討論區發一則投稿，另一邊 1–2 分鐘內看到。
+- [ ] 到 Firebase Console → Firestore → `usageLedger`，打開以今天日期命名的文件（台灣 16:00 以前是前一天的日期），`reads`、`writes` 會隨使用增加。
+- [ ] 到 Vercel → 專案 → Logs，確認沒有 500。
+- [ ] 有問題的話，用 Vercel 的 Instant Rollback 回到舊版。
+- [ ] 提醒其他開發者：這幾天不要執行 `firebase deploy`，太早發布新規則會讓還開著舊版的人無法同步。
+
+### 上線 1–2 天後（發布新規則）
+
+- [ ] 執行 `firebase deploy --only firestore:rules,firestore:indexes --project shaneweb`。問要不要刪除索引時，兩次都直接按 Enter（不刪）。
+- [ ] 執行 `firebase deploy --only storage --project shaneweb`。失敗的話先跳過，升 Blaze 之後再做一次。
+- [ ] 到 Firebase Console 確認 Firestore 和 Storage 的規則都是全部拒絕。
+- [ ] 過完一個完整的日子（台灣 16:00 到隔天 16:00）後，比較 `usageLedger` 那一天的 `reads` 和 Firebase Console → Firestore → 用量的讀取次數。帳本應該比較多；反而比較少，或多出好幾倍的話，回報給 AI agent。
+
+### 升 Blaze
+
+- [ ] 台灣 16:00 剛過時，在專案資料夾執行 `FIREBASE_SERVICE_ACCOUNT_KEY="$(cat /金鑰檔的完整路徑.json)" npx tsx scripts/find-oversized-documents.ts`，列出舊版留下的超大文件。
+- [ ] 有列出的話，看過清單後在同一行最後加上 `--delete` 再執行一次，刪掉它們。
+- [ ] 刪掉電腦上的金鑰檔。不要到 Google Cloud 刪金鑰，Vercel 還在用同一把。
+- [ ] 決定以前分享到討論版的舊圖片要不要刪（文件第七節）。
+- [ ] 到 Firebase Console 升級成 Blaze。
+- [ ] Storage 的規則前面沒有發布成功的話，升級後馬上再發布一次，並確認是全部拒絕。
+- [ ] 到 Google Cloud Console → 帳單 → 預算與快訊，設一個預算提醒（例如每月 US$5）。這只是通知，不會停止服務。
+- [ ] 收到第一張帳單時，對照文件第五節的估算。
