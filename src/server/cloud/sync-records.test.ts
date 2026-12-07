@@ -50,15 +50,21 @@ async function call(
     headers = AUTH,
     docs = {},
     options,
+    writeLimit,
   }: {
     body?: unknown;
     headers?: Record<string, string>;
     docs?: Record<string, Record<string, unknown>>;
     options?: SyncRecordRouteOptions;
+    writeLimit?: number;
   } = {},
 ) {
   const store = fakeFirestore(docs);
-  const { deps, lease } = fakeCloudDeps({ db: store.db });
+  const { deps, lease } = fakeCloudDeps({
+    db: store.db,
+    accountLimit:
+      writeLimit === undefined ? undefined : { reads: 20_000, writes: writeLimit },
+  });
   const router = createCloudRouter([createSyncRecordRoutes(options)], {
     deps: () => deps,
   });
@@ -324,6 +330,28 @@ describe('POST /sync/attempts/push', () => {
       ({ path }) => path === 'users/u1/meta/syncMarker',
     );
     expect(markers.map(({ data }) => Object.keys(data))).toEqual([['attempts']]);
+    expect(store.commits).toEqual([
+      ['users/u1/attempts/a1', 'users/u1/attempts/a2', 'users/u1/meta/syncMarker'],
+    ]);
+  });
+
+  it('needs no write allowance for deleted records and refuses the entire batch when the marker would exceed it', async () => {
+    const docs = { 'users/u1/deletions/attempts': { attemptIds: ['gone'] } };
+    const skipped = await call('POST', '/sync/attempts/push', {
+      docs,
+      writeLimit: 0,
+      body: { attempts: [attempt('gone')] },
+    });
+    expect(skipped.sent.body).toEqual({ results: [{ id: 'gone', status: 'deleted' }] });
+    expect(skipped.sent.headers['x-cloud-cost']).toBe('reads=1;writes=0');
+    const refused = await call('POST', '/sync/attempts/push', {
+      docs,
+      writeLimit: 1,
+      body: { attempts: [attempt('new')] },
+    });
+    expect(refused.sent.statusCode).toBe(429);
+    expect(refused.sent.headers['x-cloud-cost']).toBe('reads=1;writes=0');
+    expect(refused.store.writes).toEqual([]);
   });
 
   it('refuses records the rules refused, each on its own, reading nothing for them', async () => {

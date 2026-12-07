@@ -228,7 +228,7 @@ test('a since-read from the rounded-down syncedAt returns that record and later 
     data: attempt('boundary'),
     syncedAt: floor,
   });
-  assert.equal(cost(sent), 'reads=2;writes=0');
+  assert.equal(cost(sent), 'reads=3;writes=0'); // Two documents and one index batch.
   assert.equal(sent.headers['cache-control'], 'private, no-store');
 });
 
@@ -490,23 +490,14 @@ test('a deletion that cannot reach Firestore fails as unavailable, and deletes n
 
 test('a since-read pages across a group synced at the same instant, losing and repeating nothing', async () => {
   await push(['first']);
-  // One batch: every record of it has the same commit time.
-  const batch = db.batch();
   const group = ['g1', 'g2', 'g3', 'g4', 'g5'];
+  await push(group);
+  const commit = await syncedAt('users/u1/attempts/g1');
   for (const id of group) {
-    batch.set(db.doc(`users/u1/attempts/${id}`), {
-      ...attempt(id),
-      syncedAt: FieldValue.serverTimestamp(),
-    });
+    assert.ok(commit.isEqual(await syncedAt(`users/u1/attempts/${id}`)));
   }
-  await batch.commit();
+  assert.ok(commit.isEqual((await stored('users/u1/meta/syncMarker'))?.attempts));
   await push(['last']);
-  const times = new Set(
-    await Promise.all(
-      group.map(async (id) => (await syncedAt(`users/u1/attempts/${id}`)).toMillis()),
-    ),
-  );
-  assert.equal(times.size, 1, 'the group shares one syncedAt');
   const paged = await pullAll(
     'attempts',
     { mode: 'since', after: 0 },
@@ -595,6 +586,20 @@ test('an upload stores exactly the record, refuses what the log lists, and moves
     { ...attempt('kept', { year: 114 }), syncedAt: null },
   );
   assert.ok(((await marker()).attempts ?? 0) > (before.attempts ?? 0));
+});
+
+test('a concurrent upload and deletion cannot leave a logged attempt in the collection', async () => {
+  const [upload, remove] = await Promise.all([
+    call('POST', '/sync/attempts/push', {
+      body: { attempts: [attempt('racing'), attempt('other')] },
+    }),
+    call('POST', '/sync/attempts/delete', { body: { ids: ['racing'] } }),
+  ]);
+  assert.equal(upload.statusCode, 200);
+  assert.equal(remove.statusCode, 200);
+  assert.deepEqual(await logIds(), ['racing']);
+  assert.equal(await stored('users/u1/attempts/racing'), undefined);
+  assert.ok(await stored('users/u1/attempts/other'));
 });
 
 test('the same record sent again replaces each field it sends whole, so it never grows', async () => {
@@ -740,6 +745,37 @@ test('a note keeps its newest version, whichever device sends last, and sends th
     ['written', 'written'],
   );
   assert.equal(cost(latest), 'reads=2;writes=3');
+  const changedAt = await syncedAt('users/u1/notes/law-114-01');
+  assert.ok(changedAt.isEqual(await syncedAt('users/u1/notes/law-114-02')));
+  assert.ok(changedAt.isEqual((await stored('users/u1/meta/syncMarker'))?.notes));
+  // A replay needs no write allowance, and an edit needs enough for both note and marker.
+  deps = { ...deps, accounts: new AccountMeter({ reads: 1_000, writes: 1 }, { now }) };
+  // Keep input order, skip rejected and duplicate refs, and leave the marker untouched on a replay.
+  const mixed = await call('POST', '/sync/notes/push', {
+    body: {
+      notes: [
+        { ...note(v3), questionId: 'a/b' },
+        note(v1, '手機'),
+        note(v3, '平板'),
+        { ...note(v3), questionId: 'law-114-02', content: '' },
+      ],
+    },
+  });
+  assert.deepEqual(
+    mixed.body.results.map(
+      (result: { status: string; reason?: string }) => result.reason ?? result.status,
+    ),
+    ['invalid-question-id', 'kept-newer', 'repeated-question', 'written'],
+  );
+  assert.equal(cost(mixed), 'reads=2;writes=0');
+  assert.ok(changedAt.isEqual((await stored('users/u1/meta/syncMarker'))?.notes));
+  const blocked = await call('POST', '/sync/notes/push', {
+    body: { notes: [note(v3, '寫入額度不足')] },
+  });
+  assert.equal(blocked.body.error.reason, 'account-daily-limit');
+  assert.equal(cost(blocked), 'reads=1;writes=0');
+  assert.equal((await stored('users/u1/notes/law-114-01'))?.content, '平板');
+  assert.ok(changedAt.isEqual((await stored('users/u1/meta/syncMarker'))?.notes));
   // A cleared note is stored as '', exactly as the rules took notes.
   const cleared = await stored('users/u1/notes/law-114-02');
   assert.deepEqual(Object.keys(cleared ?? {}).sort(), [
@@ -761,6 +797,7 @@ test('a note keeps its newest version, whichever device sends last, and sends th
     refused.body.results.map((result: { reason?: string }) => result.reason),
     ['invalid-content', 'invalid-question-id'],
   );
+  assert.equal(cost(refused), 'reads=0;writes=0');
 });
 
 test('難題標記 changes apply to the latest list in one transaction, and a list this version cannot read is never written over', async () => {

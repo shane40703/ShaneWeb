@@ -20,7 +20,7 @@ describe('QuestionExplanationContent', () => {
     illustrated.images = [{ id: 'illustration', name: '共享詳解圖片', type: 'image/png', dataUrl: 'data:image/png;base64,aGVsbG8=' }];
     shared.posts = [post('explanation', '**共享解題重點**'), illustrated, post('correction', '勘誤說明'), post('question', '這是一則提問')];
     render(<QuestionExplanationContent question={{ ...question, explanation: '內建詳解' }} />);
-    expect(shared.read).toHaveBeenCalledWith(question.id, { reactions: false });
+    expect(shared.read).toHaveBeenCalledWith(question.id, { reactions: false, questionOnly: true });
     expect(screen.getByText('內建詳解')).toBeInTheDocument();
     expect(screen.getByText('共享解題重點').tagName).toBe('STRONG');
     expect(screen.getByRole('img', { name: '共享詳解圖片' })).toBeInTheDocument();

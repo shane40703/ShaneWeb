@@ -1,4 +1,5 @@
 import { AttachmentGallery } from '@/components/image-attachments';
+import { MoreDiscussionPosts } from '@/components/more-discussion-posts';
 import { RichText } from '@/components/rich-text';
 import { useSharedDiscussions } from '@/lib/shared-discussions';
 import type { Question } from '@/lib/types';
@@ -12,7 +13,7 @@ export function QuestionExplanationContent({
   emptyMessage?: string;
 }) {
   // Only post text and images show here, so replies, likes and reports are not read.
-  const shared = useSharedDiscussions(question.id, { reactions: false });
+  const shared = useSharedDiscussions(question.id, { reactions: false, questionOnly: true });
   const posts = shared.posts.filter(post =>
     ['explanation', 'supplement', 'correction'].includes(post.type),
   );
@@ -24,9 +25,10 @@ export function QuestionExplanationContent({
       {post.content ? <p><RichText>{post.content}</RichText></p> : null}
       <AttachmentGallery images={post.images} />
     </article>)}
+    <MoreDiscussionPosts discussion={shared} />
     {shared.loading ? <p role="status">正在載入詳解與討論…</p> : null}
     {shared.error ? <p role="alert">{shared.error}</p> : null}
-    {!shared.loading && !shared.error && !hasBuiltIn && !posts.length
+    {!shared.loading && !shared.error && !shared.hasMorePosts && !hasBuiltIn && !posts.length
       ? <p>{emptyMessage}</p> : null}
   </>;
 }

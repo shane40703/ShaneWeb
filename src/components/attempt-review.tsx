@@ -16,6 +16,7 @@ import {
 import { DifficultButton } from '@/components/difficult-button';
 import { QuestionAnswerPanel } from '@/components/question-answer-panel';
 import { AttachmentGallery } from '@/components/image-attachments';
+import { MoreDiscussionPosts } from '@/components/more-discussion-posts';
 import { RichText } from '@/components/rich-text';
 import { RichTextEditor } from '@/components/rich-text-editor-lazy';
 import { Button, useToast } from '@/components/ui/ui';
@@ -194,9 +195,7 @@ function ReviewOptions({ question, selected }: { question: ReviewQuestion; selec
 }
 
 function ReviewDiscussion({ question }: { question: ReviewQuestion }) {
-  // Reading per row made every result view cost a read per question, so a row starts
-  // reading on its first open while the built-in explanation shows at once. It keeps its read
-  // when collapsed, as ReviewOptions keeps its editor, so reopening is free.
+  // Keep the loaded pages on collapse, but subscribe to a question only while its row is open.
   const [open, setOpen] = useState(false);
   const [opened, setOpened] = useState(false);
 
@@ -222,10 +221,10 @@ function ReviewDiscussionContent({
   open: boolean;
 }) {
   // Only post text and images show here, so replies, likes and reports are not read.
-  // Reads start on open, when an earlier read of the paper may show first, so "none" waits
-  // for a new one.
-  const shared = useSharedDiscussions(question.id, {
+  // The row reads its own question on first open.
+  const shared = useSharedDiscussions(open ? question.id : null, {
     reactions: false,
+    questionOnly: true,
     waitForServer: true,
   });
   const hasExplanation = Boolean(question.explanation?.trim());
@@ -250,11 +249,12 @@ function ReviewDiscussionContent({
           ))}
         </div>
       ) : null}
+      <MoreDiscussionPosts discussion={shared} />
       {shared.loading ? (
         <p role="status">正在載入詳解與討論…</p>
       ) : shared.error ? (
         <p role="alert">{shared.error}</p>
-      ) : !hasExplanation && !shared.posts.length ? (
+      ) : !hasExplanation && !shared.posts.length && !shared.hasMorePosts ? (
         <p>尚未有詳解或討論。</p>
       ) : null}
     </>

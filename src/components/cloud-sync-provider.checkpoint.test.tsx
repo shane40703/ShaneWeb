@@ -25,6 +25,7 @@ const cloud = vi.hoisted(() => ({
   clock: 10_000,
   server: new Map<string, Record<string, unknown>>(),
   reads: [] as { path: string; after: number | null; ids?: string[] }[],
+  documentsReturned: [] as number[],
   // Documents read on their own: the deletion log and 難題標記.
   docReads: [] as string[],
   counts: [] as string[],
@@ -137,8 +138,10 @@ vi.mock('@/lib/sync-api', async (importOriginal) => {
     const failure = cloud.readError?.(collection, request);
     if (failure) throw failure;
     if (request.mode === 'all' && cloud.fullReadFails) throw offline();
+    const docs = view(collection, after, ids).map(rawDoc);
+    cloud.documentsReturned.push(docs.length);
     return {
-      docs: view(collection, after, ids).map(rawDoc),
+      docs,
       readTime: cloud.readTime ?? serverNow(),
     };
   };
@@ -474,6 +477,7 @@ describe('CloudSyncProvider checkpoint', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
     localStorage.clear();
     cloud.clock = 10_000;
+    cloud.documentsReturned = [];
     cloud.server.clear();
     cloud.reads = [];
     cloud.docReads = [];
@@ -529,12 +533,15 @@ describe('CloudSyncProvider checkpoint', () => {
     expect(marker.subscriptions).toBe(1);
     expect(cloud.writes).toEqual([]);
     expect(localAttemptIds()).toEqual(['a1', 'a2', 'a3']);
-    expect(savedCheckpoint()).toMatchObject({ attemptsAfter: 3_000, notesAfter: 1_500 });
+    expect(savedCheckpoint()).toMatchObject({
+      attemptsAfter: 10_000,
+      notesAfter: 10_000,
+    });
     expect(sorted(savedCheckpoint().attemptIds)).toEqual(['a1', 'a2', 'a3']);
     // Later reads start from what this page has read.
     expect(await readsAfter('attempts', 'notes')).toEqual([
-      { path: attemptsPath, after: 3_000 },
-      { path: notesPath, after: 1_500 },
+      { path: attemptsPath, after: 10_000 },
+      { path: notesPath, after: 10_000 },
     ]);
   });
 
@@ -584,7 +591,7 @@ describe('CloudSyncProvider checkpoint', () => {
     expect(cloud.reads).toEqual([
       { path: attemptsPath, after: null },
       { path: notesPath, after: null },
-      { path: notesPath, after: 1_500 },
+      { path: notesPath, after: 10_000 },
     ]);
     expect(controls.status).toBe('synced');
   });
@@ -688,7 +695,7 @@ describe('CloudSyncProvider checkpoint', () => {
     expect(cloud.server.has(`${attemptsPath}/a9`)).toBe(true);
     // The server's answer alone adds it to the checkpoint, not a later read.
     expect(sorted(savedCheckpoint().attemptIds)).toEqual(['a1', 'a9']);
-    expect(savedCheckpoint().attemptsAfter).toBe(1_000);
+    expect(savedCheckpoint().attemptsAfter).toBe(10_000);
   });
 
   it('adds later writes to the checkpoint once the server accepts them', async () => {
@@ -719,7 +726,10 @@ describe('CloudSyncProvider checkpoint', () => {
     expect(sorted(savedCheckpoint().attemptIds)).toEqual(['a1', 'a5']);
     expect(savedCheckpoint().noteVersions).toEqual({ [NOTE]: V2 });
     // An answer never moves where reads start: only reads do.
-    expect(savedCheckpoint()).toMatchObject({ attemptsAfter: 1_000, notesAfter: 0 });
+    expect(savedCheckpoint()).toMatchObject({
+      attemptsAfter: 10_000,
+      notesAfter: 10_000,
+    });
     expect(controls.status).toBe('synced');
   });
 
@@ -759,8 +769,8 @@ describe('CloudSyncProvider checkpoint', () => {
         attemptIds: sorted(savedCheckpoint().attemptIds),
       }).toEqual({
         version: 1,
-        attemptsAfter: 2_000,
-        notesAfter: 1_500,
+        attemptsAfter: 10_000,
+        notesAfter: 10_000,
         attemptIds: ['a1', 'a2'],
         otherAttemptIds: [],
         otherCheckedAt: expect.any(Number),
@@ -779,6 +789,26 @@ describe('CloudSyncProvider checkpoint', () => {
     await load();
     expect(savedCheckpoint().attemptsAfter).toBe(20_000);
     expect(await readsAfter('attempts')).toEqual([{ path: attemptsPath, after: 20_000 }]);
+  });
+
+  it('stops rereading a batch with a shared timestamp and includes a late commit in the checkpoint millisecond', async () => {
+    const ids = Array.from({ length: 128 }, (_, i) => `batch-${i}`);
+    ids.forEach((id) => onServer(id, 1_000));
+    onThisDevice(ids);
+    checkpoint({ attemptsAfter: 1_000, attemptIds: ids });
+    await load();
+    expect(cloud.documentsReturned).toEqual([128, 0]);
+    expect(savedCheckpoint().attemptsAfter).toBe(10_000);
+
+    // Written after the first page snapshot, but its commit rounds to the same ms.
+    onServer('late', 10_000);
+    cloud.clock = 20_000;
+    await changed('attempts');
+    expect(cloud.documentsReturned.at(-1)).toBe(1);
+    expect(localAttemptIds()).toContain('late');
+    await reload();
+    expect(cloud.documentsReturned.slice(-2)).toEqual([0, 0]);
+    expect(cloud.reads[0]).toEqual({ path: attemptsPath, after: 20_000 });
   });
 
   describe('when the checkpoint no longer stands', () => {
@@ -858,8 +888,8 @@ describe('CloudSyncProvider checkpoint', () => {
     ]);
     expect(savedCheckpoint()).toEqual({
       version: 1,
-      attemptsAfter: 1_000,
-      notesAfter: 1_500,
+      attemptsAfter: 10_000,
+      notesAfter: 10_000,
       attemptIds: ['a1'],
       otherAttemptIds: [],
       // The full read has read every record this app cannot read: none.
@@ -867,11 +897,11 @@ describe('CloudSyncProvider checkpoint', () => {
       deletedAttemptIds: [],
       noteVersions: { [NOTE]: V1 },
     });
-    onServer('a2', 2_000);
+    onServer('a2', 20_000);
     await reload();
     expect(cloud.reads).toEqual([
-      { path: attemptsPath, after: 1_000 },
-      { path: notesPath, after: 1_500 },
+      { path: attemptsPath, after: 10_000 },
+      { path: notesPath, after: 10_000 },
     ]);
     expect(cloud.counts).toEqual([attemptsPath]);
     expect(localAttemptIds()).toEqual(['a1', 'a2']);
@@ -1167,12 +1197,12 @@ describe('CloudSyncProvider checkpoint', () => {
       expect(sorted(savedCheckpoint().attemptIds)).toEqual(['a1', 'a6']);
       expect(savedCheckpoint().deletedAttemptIds).toEqual(['a5']);
       expect(await readsAfter('attempts')).toEqual([
-        { path: attemptsPath, after: 4_000 },
+        { path: attemptsPath, after: 11_000 },
       ]);
       await reload();
       expect(cloud.reads).toEqual([
-        { path: attemptsPath, after: 4_000 },
-        { path: notesPath, after: 0 },
+        { path: attemptsPath, after: 12_000 },
+        { path: notesPath, after: 11_000 },
       ]);
       expect(localAttemptIds()).toEqual(['a1', 'a6']);
       expect(cloud.deleteCalls).toBe(1);
@@ -1516,13 +1546,13 @@ describe('CloudSyncProvider checkpoint', () => {
     await load();
     expect(writesTo(`${notesPath}/${NOTE}`)).toBe(1);
     expect(savedCheckpoint()).toMatchObject({
-      notesAfter: 3_000,
+      notesAfter: 10_000,
       noteVersions: { [NOTE]: V1, [OTHER_NOTE]: V1 },
     });
     // The next load no longer reads that note, but still knows the server has the older one.
     cloud.writeDelay = 100;
     await reload();
-    expect(cloud.reads).toContainEqual({ path: notesPath, after: 3_000 });
+    expect(cloud.reads).toContainEqual({ path: notesPath, after: 10_000 });
     expect(writesTo(`${notesPath}/${NOTE}`)).toBe(2);
     expect(cloud.server.get(`${notesPath}/${NOTE}`)).toMatchObject({ updatedAt: V2 });
     expect(savedCheckpoint().noteVersions[NOTE]).toBe(V2);
@@ -1567,8 +1597,8 @@ describe('CloudSyncProvider checkpoint', () => {
     });
     await reload();
     expect(cloud.reads).toEqual([
-      { path: attemptsPath, after: 1_500 },
-      { path: notesPath, after: 0 },
+      { path: attemptsPath, after: 10_000 },
+      { path: notesPath, after: 10_000 },
     ]);
     expect(cloud.counts).toEqual([attemptsPath]);
     expect(localAttemptIds()).toEqual(['a1']);

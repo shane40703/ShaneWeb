@@ -1,8 +1,9 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Timestamp } from 'firebase-admin/firestore';
-import type { DiscussionReplyDto } from '@/lib/discussion-posts';
+import { discussionDocumentSegment } from '@/lib/discussion-posts';
 import { fakeRequest, fakeResponse, type FakeRequestInit } from '@/test/cloud-route';
+import { decodeDiscussionCursor, encodeDiscussionCursor } from './discussion-cursor.server';
 import { nextUsageReset } from './day.server';
 import {
   CONTENT_LIMITS,
@@ -11,9 +12,9 @@ import {
   newestOwnExplanation,
   paperAnswer,
   postTags,
-  reactionsAnswer,
   reactionTags,
-  type PostReactions,
+  replyPageAnswer,
+  ANSWER_BUDGET_BYTES,
 } from './discussions.server';
 import { CloudError } from './errors.server';
 import { createCloudRouter } from './router.server';
@@ -201,8 +202,33 @@ describe('paper answer', () => {
     expect(answer.posts[3]).toMatchObject({ authorName: '匿名使用者', images: [] });
   });
 
-  it('leaves out the oldest posts, but no tile, past the answer budget', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  it('fits a single escaped legacy post while preserving the following page', () => {
+    const data = {
+      questionId: 'law-114-01',
+      type: 'explanation',
+      authorId: 'u',
+      content: '筆記',
+      images: [
+        {
+          id: 'large',
+          name: 'bad',
+          type: 'png',
+          dataUrl: 'https://x/' + '\u0001'.repeat(700_000),
+        },
+        { id: 'ok', name: 'ok', type: 'png', dataUrl: 'https://x.test/a' },
+      ],
+    };
+    const answer = paperAnswer('law-114-', [doc('huge', data), doc('next', data)], 1);
+    expect(answer.posts[0]).toMatchObject({
+      id: 'huge',
+      content: '筆記',
+      images: [data.images[1]],
+    });
+    expect(answer.nextCursor).toBeTruthy();
+    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThan(3_500_000);
+  });
+
+  it('returns a continuation for posts past the byte budget, even on a short page', () => {
     // At the 5000-character limit, all CJK: about 15 KB of JSON each.
     const big = (id: string, questionId: string, ms: number) =>
       doc(id, {
@@ -221,73 +247,42 @@ describe('paper answer', () => {
       big('older', 'law-114-02', -2_000),
     ];
     expect(paperAnswer('law-114-', docs).posts).toHaveLength(3);
-    expect(warn).not.toHaveBeenCalled();
 
     // Room for two of them.
-    const budget = 31_000;
-    const answer = paperAnswer('law-114-', docs, budget);
-    expect(answer.posts.map((post) => post.id)).toEqual(['newest', 'older']);
-    expect(answer.questionIds).toEqual(['law-114-01', 'law-114-03', 'law-114-02']);
+    const budget = 31_000 + 16_384;
+    const answer = paperAnswer('law-114-', docs, 25, budget);
+    expect(answer.posts.map((post) => post.id)).toEqual(['newest', 'oldest']);
+    expect(answer.questionIds).toEqual(['law-114-01', 'law-114-03']);
+    expect(answer.incompleteFrom).toBe('law-114-02');
+    expect(answer.nextCursor).toEqual(expect.any(String));
     expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(budget);
-    expect(warn).toHaveBeenCalledOnce();
   });
 });
 
-describe('reactions answer', () => {
-  const reply = (id: string, minute: number): DiscussionReplyDto => ({
-    id,
-    content: '回'.repeat(2000),
-    createdAt: new Date(NOW.getTime() + minute * 60_000).toISOString(),
-    authorId: 'u1',
-  });
-
-  it("leaves out the question's oldest replies, but no like, past the answer budget", () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const first: PostReactions = {
-      replies: [reply('r1', 1), reply('r3', 3)],
-      likedBy: ['u1', 'u2'],
-    };
-    const second: PostReactions = { replies: [reply('r2', 2)], likedBy: ['u3'] };
-    const read: Array<readonly [string, PostReactions]> = [
-      ['p1', first],
-      ['p2', second],
+describe('reply page size', () => {
+  it('excerpts only a single reply too big for the response and resumes before the first unserved reply', () => {
+    const scope = 'replies/law-114-01/p1';
+    const reply = (id: string, length: number) =>
+      doc(id, {
+        authorId: 'u1',
+        createdAt: at(0),
+        content: '\0'.repeat(length),
+      });
+    const docs = [
+      reply('r4', 850_000),
+      reply('r3', 250_000),
+      reply('r2', 250_000),
+      reply('r1', 250_000),
     ];
-    expect(reactionsAnswer('law-114-01', read)).toEqual({
-      questionId: 'law-114-01',
-      reactions: { p1: first, p2: second },
-    });
-    expect(warn).not.toHaveBeenCalled();
-
-    // About 6 KB a reply: room for the newest two.
-    const budget = 13_000;
-    const answer = reactionsAnswer('law-114-01', read, budget);
-    expect(answer.reactions).toEqual({
-      p1: { replies: [reply('r3', 3)], likedBy: ['u1', 'u2'] },
-      p2: { replies: [reply('r2', 2)], likedBy: ['u3'] },
-    });
-    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(budget);
-    expect(warn).toHaveBeenCalledOnce();
-  });
-
-  it('leaves out likes too when they alone are past the budget, so the answer always fits', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const likes = (count: number) =>
-      Array.from(
-        { length: count },
-        (_, index) => `uid-${String(index).padStart(24, '0')}`,
-      );
-    const read = ['p1', 'p2', 'p3'].map((postId): [string, PostReactions] => [
-      postId,
-      { replies: [], likedBy: likes(100) },
-    ]);
-    const whole = Buffer.byteLength(JSON.stringify(reactionsAnswer('law-114-01', read)));
-    const budget = Math.floor(whole * 0.7);
-    const answer = reactionsAnswer('law-114-01', read, budget);
-    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(budget);
-    expect(answer.reactions.p1.likedBy).toHaveLength(100);
-    expect(answer.reactions.p2.likedBy).toHaveLength(100);
-    expect(answer.reactions.p3.likedBy).toEqual([]);
-    expect(warn).toHaveBeenCalled();
+    const head = replyPageAnswer(scope, 'p1', docs);
+    expect(Buffer.byteLength(JSON.stringify(head))).toBeLessThan(ANSWER_BUDGET_BYTES);
+    expect(head.replies.map((item) => item.id)).toEqual(['r2', 'r3', 'r4']);
+    expect(head.replies[2].content).toMatch(/僅顯示前段/);
+    expect(head.replies[0].content).toHaveLength(250_000);
+    expect(decodeDiscussionCursor(scope, head.nextCursor!).at(-1)).toBe('r2');
+    const tail = replyPageAnswer(scope, 'p1', docs.slice(3));
+    expect(tail.replies.map((item) => item.id)).toEqual(['r1']);
+    expect(tail.nextCursor).toBeNull();
   });
 });
 
@@ -368,7 +363,12 @@ describe('discussion routes', () => {
     });
     expect(table).toEqual({
       'GET /discussions/paper/:subject/:year': read,
+      'GET /discussions/paper/:subject/:year/markers/:cursor': read,
+      'GET /discussions/question/:questionId/posts': read,
+      'GET /discussions/question/:questionId/posts/page/:cursor': read,
       'GET /discussions/question/:questionId/reactions': read,
+      'GET /discussions/question/:questionId/posts/:postId/reactions': read,
+      'GET /discussions/question/:questionId/posts/:postId/reactions/:cursor': read,
       'POST /discussions/my-reports': write(8192),
       'POST /discussions/posts': write(65536),
       'POST /discussions/share': write(65536),
@@ -411,6 +411,49 @@ describe('discussion routes', () => {
     const { sent } = await send({ path: '/discussions/paper/law/114?nocache=1' });
     expect(sent.statusCode).toBe(400);
     expect(sent.body).toMatchObject({ error: { reason: 'query-string' } });
+  });
+
+  it('rejects invalid reply cursors and cursors from another post before reading', async () => {
+    const base = '/discussions/question/law-114-01/posts/p1/reactions';
+    const elsewhere = encodeDiscussionCursor('replies/law-114-01/p2', ['10', '0', 'r1']);
+    for (const cursor of ['bogus', elsewhere]) {
+      const invalid = await send({ path: base + '/' + cursor });
+      expect(invalid.sent.statusCode).toBe(400);
+      expect(invalid.lease).not.toHaveBeenCalled();
+    }
+  });
+
+  it('privately reads this account’s report and like on legacy Unicode post IDs', async () => {
+    const id = '詳解 ?';
+    expect(discussionDocumentSegment('page')).toBe('~cGFnZQ');
+    expect(discussionDocumentSegment(id)).toMatch(/^~[A-Za-z0-9_-]+$/);
+    const { sent } = await send(
+      {
+        method: 'POST',
+        path: '/discussions/my-reports',
+        headers: signedIn,
+        body: { postIds: [id, 'p2'], includeLikes: true },
+      },
+      {
+        [`discussionPosts/${id}/likes/u1`]: {},
+        'discussionPosts/p2/likes/u2': {},
+        'discussionPosts/p2/reports/u1': {},
+      },
+    );
+    expect(sent.body).toEqual({ likedPostIds: [id], reportedPostIds: ['p2'] });
+    expect(sent.headers['x-cloud-cost']).toBe('reads=4;writes=0');
+  });
+
+  it('rejects forged pagination cursors before charging a database read', async () => {
+    for (const path of [
+      '/discussions/paper/law/114/markers/forged',
+      '/discussions/question/law-114-01/posts/page/forged',
+    ]) {
+      const { sent, lease } = await send({ path });
+      expect(sent.statusCode).toBe(400);
+      expect(sent.body).toMatchObject({ error: { reason: 'invalid-cursor' } });
+      expect(lease).not.toHaveBeenCalled();
+    }
   });
 
   it('needs a signed-in account for every write and for reports', async () => {

@@ -600,10 +600,11 @@ describe('未完成作答進度 (progress-sync-api.ts → /sync/progress)', () =
     }
   });
 
-  it('listen reads every record after the marker baseline, and again when progress changes', async () => {
+  it('listen reads every record after the baseline and only changed drafts on subsequent markers', async () => {
     const account = await signUp('progress-listen');
     signInAs(account);
     const first = record(paperDraft(2), 1_000, 'desk-0001');
+    await writeCloudProgress(account.uid, 'paper-law-112', first);
     await writeCloudProgress(account.uid, 'paper-env-113', first);
 
     const received: Record<string, unknown>[] = [];
@@ -614,7 +615,7 @@ describe('未完成作答進度 (progress-sync-api.ts → /sync/progress)', () =
     });
     try {
       await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
-      expect(received[0]).toEqual({ 'paper-env-113': first });
+      expect(received[0]).toEqual({ 'paper-law-112': first, 'paper-env-113': first });
       expect(callsTo('GET', '/sync/marker').length).toBeGreaterThan(0);
 
       // Another device moves the draft on; the next marker poll finds it.
@@ -623,6 +624,8 @@ describe('未完成作答進度 (progress-sync-api.ts → /sync/progress)', () =
       pollSyncMarkerSoon();
       await vi.waitFor(() => expect(received).toHaveLength(2), { timeout: 15_000 });
       expect(received[1]).toEqual({ 'paper-env-113': later });
+      expect(callsTo('GET', '/sync/progress')).toHaveLength(1);
+      expect(callsTo('POST', '/sync/progress/changes')).toHaveLength(1);
       expect(failures).toEqual([]);
     } finally {
       stop();

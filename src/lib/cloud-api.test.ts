@@ -135,6 +135,21 @@ describe('cloudFetch', () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
+  it('keeps a private request with the account that started it, including on retry', async () => {
+    signIn();
+    const secondToken = vi.fn();
+    fetchMock.mockImplementationOnce(async () => {
+      firebase.services!.auth.currentUser = { uid: 'user-2', getIdToken: secondToken };
+      return answer(401);
+    });
+    const error = await failure(cloudFetch('/sync/notes/push', {
+      auth: true, method: 'POST', body: { notes: [] },
+    }));
+    expect(error.code).toBe('unauthenticated');
+    expect(secondToken).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('never retries a 401 of a call without a token', async () => {
     respondAlways(answer(401));
     expect(

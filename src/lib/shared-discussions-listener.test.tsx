@@ -42,7 +42,8 @@ vi.mock('@/state/app-state', () => ({ useAppState: () => appState }));
 
 const readFailure = '無法讀取共享投稿，請檢查網路連線後重試。';
 const PAPER = '/discussions/paper/law/114';
-const REACTIONS = '/discussions/question/law-114-01/reactions';
+const reactionsPath = (id: string) => `/discussions/question/law-114-01/posts/${id}/reactions`;
+const REACTIONS = reactionsPath('post-1');
 const MINUTE = 60_000;
 
 let api: CloudFetchStub;
@@ -88,19 +89,24 @@ const answerPaper = (posts: DiscussionPostDto[], questionIds?: string[]) =>
   act(() => api.answer('GET', PAPER, paperAnswer(posts, questionIds)));
 
 const answerReactions = (
-  reactions: Record<string, { replies?: unknown[]; likedBy?: string[] }>,
+  reactions: Record<
+    string,
+    { replies?: unknown[]; likedBy?: string[]; nextCursor?: string }
+  >,
 ) =>
-  act(() =>
-    api.answer('GET', REACTIONS, {
-      questionId: 'law-114-01',
-      reactions: Object.fromEntries(
-        Object.entries(reactions).map(([id, value]) => [
-          id,
-          { replies: value.replies ?? [], likedBy: value.likedBy ?? [] },
-        ]),
+  act(async () => {
+    await Promise.all(
+      Object.entries(reactions).map(([postId, value]) =>
+        api.answer('GET', reactionsPath(postId), {
+          postId,
+          replies: value.replies ?? [],
+          likes: value.likedBy?.length ?? 0,
+          nextCursor: value.nextCursor ?? null,
+          likesLimited: false,
+        }),
       ),
-    }),
-  );
+    );
+  });
 
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 
@@ -166,7 +172,7 @@ describe('useSharedDiscussions', () => {
     const { result } = renderHook(() => useSharedDiscussions('law-114-01'));
     await answerPaper([post('post-1'), post('post-2')]);
 
-    expect(api.waiting()).toEqual([`GET ${REACTIONS}`]);
+    expect(api.waiting()).toEqual([`GET ${REACTIONS}`, `GET ${reactionsPath('post-2')}`]);
     await answerReactions({
       'post-1': {
         likedBy: ['reader-1', 'reader-2'],
@@ -194,7 +200,10 @@ describe('useSharedDiscussions', () => {
       authorization: 'Bearer token-reader-1',
     });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: ['post-2'] }),
+      api.answer('POST', '/discussions/my-reports', {
+        reportedPostIds: ['post-2'],
+        likedPostIds: ['post-1'],
+      }),
     );
 
     expect(result.current.posts).toEqual([
@@ -212,6 +221,53 @@ describe('useSharedDiscussions', () => {
     ]);
   });
 
+  it('reads three previews and only fetches older replies or another post on demand', async () => {
+    const { result } = renderHook(() => useSharedDiscussions('law-114-01'));
+    await answerPaper(
+      ['post-1', 'post-2', 'post-3', 'post-4', 'post-5'].map((id) => post(id)),
+    );
+    expect(api.waiting()).toEqual(
+      ['post-1', 'post-2', 'post-3'].map((id) => `GET ${reactionsPath(id)}`),
+    );
+    const reply = (id: string, day: number) => ({
+      id,
+      content: id,
+      authorId: 'u1',
+      createdAt: `2026-11-0${day}T00:00:00.000Z`,
+    });
+    await answerReactions({
+      'post-1': { nextCursor: 'MT~Mg~cg.sig', replies: [reply('new', 2)] },
+      'post-2': {},
+      'post-3': {},
+    });
+    expect(api.waiting()).toEqual([]);
+    const older = `${REACTIONS}/MT~Mg~cg.sig`;
+    let work: Promise<void>;
+    act(() => {
+      work = result.current.loadMoreReplies('post-1');
+      void result.current.loadMoreReplies('post-1');
+    });
+    expect(api.waiting()).toEqual([`GET ${older}`]);
+    await act(async () => {
+      await api.answer('GET', older, {
+        postId: 'post-1',
+        replies: [reply('old', 1)],
+        nextCursor: null,
+      });
+      await work;
+    });
+    expect(result.current.posts[0].replies.map((item) => item.id)).toEqual([
+      'old',
+      'new',
+    ]);
+    expect(result.current.posts[0].hasOlderReplies).toBe(false);
+    act(() => result.current.openReactions('post-5'));
+    expect(api.waiting()).toEqual([`GET ${reactionsPath('post-5')}`]);
+    await answerReactions({ 'post-5': {} });
+    expect(result.current.posts[3].reactionsReady).toBe(false);
+    expect(result.current.posts[4].reactionsReady).toBe(true);
+  });
+
   it('asks for the reports at once when the reader signs in with 討論區 open', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     const { result, rerender } = renderHook(() =>
@@ -225,15 +281,14 @@ describe('useSharedDiscussions', () => {
     signIn();
     rerender();
     await act(() => settleCloud());
-    expect(api.waiting()).toEqual([`GET ${REACTIONS}`]);
-    await answerReactions({ 'post-1': {} });
+    expect(api.waiting()).toEqual(['POST /discussions/my-reports']);
     expect(api.calls.at(-1)).toMatchObject({
       path: '/discussions/my-reports',
       body: { postIds: ['post-1'] },
       authorization: 'Bearer token-reader-1',
     });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: ['post-1'] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: ['post-1'], likedPostIds: [] }),
     );
     expect(result.current.posts[0].reported).toBe(true);
   });
@@ -438,6 +493,61 @@ describe("useSharedDiscussions with its paper's posts", () => {
     );
   }
 
+  it('uses the complete part of a paper, follows each cursor only on demand, and retries the same marker page', async () => {
+    const { result, rerender } = renderQuestion('law-114-01');
+    const q2 = 'law-114-02';
+    const questionPath = '/discussions/question/' + q2 + '/posts';
+    await act(() =>
+      api.answer('GET', PAPER, {
+        ...paperAnswer([post('p1'), post('p2', { questionId: q2 })]),
+        incompleteFrom: q2,
+        nextCursor: 'markers-2',
+      }),
+    );
+    expect(api.waiting()).toEqual([]);
+    expect(result.current.question.posts.map((p) => p.id)).toEqual(['p1']);
+
+    rerender({ questionId: q2, prefix: 'law-114-' });
+    expect(api.waiting()).toEqual(['GET ' + questionPath]);
+    await act(() =>
+      api.answer('GET', questionPath, {
+        questionId: q2,
+        posts: [post('p2', { questionId: q2 })],
+        nextCursor: 'posts-2',
+      }),
+    );
+    expect(result.current.question.hasMorePosts).toBe(true);
+    expect(api.waiting()).toEqual([]);
+    act(() => void result.current.question.loadMorePosts());
+    await act(() =>
+      api.answer('GET', questionPath + '/page/posts-2', {
+        questionId: q2,
+        nextCursor: null,
+        posts: [post('p3', { questionId: q2, createdAt: '2026-10-01T00:00:00.000Z' })],
+      }),
+    );
+    expect(result.current.question.posts.map((p) => p.id)).toEqual(['p2', 'p3']);
+    expect(result.current.question.hasMorePosts).toBe(false);
+    expect(result.current.paper.questionIds.has('law-114-03')).toBe(false);
+
+    act(() => void result.current.paper.loadMoreMarkers());
+    await act(() => api.drop('GET', PAPER + '/markers/markers-2'));
+    expect(result.current.paper.markerError).toBe(readFailure);
+    act(() => void result.current.paper.loadMoreMarkers());
+    await act(() =>
+      api.answer('GET', PAPER + '/markers/markers-2', {
+        questionIds: ['law-114-03'],
+        nextCursor: null,
+      }),
+    );
+    expect(result.current.paper.questionIds.has('law-114-03')).toBe(true);
+    expect(result.current.paper.hasMoreMarkers).toBe(false);
+    expect(result.current.paper.canRefreshMarkers).toBe(true);
+    rerender({ questionId: 'law-114-04', prefix: 'law-114-' });
+    // An old marker list can predate a just-published post.
+    expect(api.waiting()).toEqual(['GET /discussions/question/law-114-04/posts']);
+  });
+
   it('reads no posts of its own, and takes them from the paper', async () => {
     const { result, rerender } = renderQuestion('law-114-01');
     expect(api.waiting()).toEqual([`GET ${PAPER}`]);
@@ -599,7 +709,7 @@ describe("useSharedDiscussions with its paper's posts", () => {
       body: { postIds: ['post-1'] },
     });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: ['post-1'] }),
     );
 
     // An edit, a new order, or a new post on another question reads no reactions again.
@@ -625,8 +735,8 @@ describe("useSharedDiscussions with its paper's posts", () => {
       post('post-1'),
       post('post-4', { createdAt: '2026-11-05T00:00:00.000Z' }),
     ]);
-    expect(api.callsTo('GET', REACTIONS)).toHaveLength(2);
-    await answerReactions({ 'post-1': { likedBy: ['reader-1'] }, 'post-4': {} });
+    expect(api.callsTo('GET', REACTIONS)).toHaveLength(1);
+    await answerReactions({ 'post-4': {} });
     expect(api.calls.at(-1)).toMatchObject({
       path: '/discussions/my-reports',
       body: { postIds: ['post-4'] },
@@ -997,7 +1107,7 @@ describe('discussion writes', () => {
     await answerPaper([post('post-1')]);
     await answerReactions({ 'post-1': {} });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
     );
 
     let liked: Promise<void> = Promise.resolve();
@@ -1050,7 +1160,7 @@ describe('discussion writes', () => {
     await answerPaper([post('post-1')]);
     await answerReactions({ 'post-1': {} });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
     );
 
     const attempt = async (fail: () => Promise<void>) => {
@@ -1183,7 +1293,7 @@ describe('discussion writes', () => {
     await answerPaper([post('post-1')]);
     await answerReactions({ 'post-1': {} });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
     );
     const reset = Date.parse('2026-11-29T08:00:00Z');
     let reply: Promise<void> = Promise.resolve();
@@ -1271,7 +1381,7 @@ describe('discussion writes', () => {
     await answerPaper([post('post-1', { authorId: 'reader-1' })]);
     await answerReactions({ 'post-1': {} });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
     );
 
     const edit = async (settle: () => Promise<void>) => {
@@ -1311,7 +1421,7 @@ describe('discussion writes', () => {
     await answerPaper([post('post-1', { authorId: 'reader-1' })]);
     await answerReactions({ 'post-1': {} });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
     );
     expect(result.current.question.posts[0].ownedByCurrentUser).toBe(true);
 
@@ -1384,5 +1494,55 @@ describe('discussion writes', () => {
         (call) => call.method === 'GET' || call.authorization === 'Bearer token-reader-1',
       ),
     ).toBe(true);
+  });
+});
+
+describe('discussion first-page cache', () => {
+  const path = (id: string) => '/discussions/question/' + id + '/posts';
+  const open = (id: string) =>
+    renderHook(() => useSharedDiscussions(id, { reactions: false, questionOnly: true }));
+  const answer = (id: string, posts: DiscussionPostDto[] = []) =>
+    act(() => api.answer('GET', path(id), { questionId: id, posts, nextCursor: null }));
+
+  it('evicts the oldest idle question while preserving observed, recent and in-flight reads', async () => {
+    const observed = 'law-114-01';
+    const pending = 'law-114-02';
+    const oldest = 'law-114-03';
+    open(observed);
+    await answer(observed);
+    open(pending).unmount();
+    for (let number = 3; number <= 39; number++) {
+      const id = 'law-114-' + String(number).padStart(2, '0');
+      const question = open(id);
+      await answer(id);
+      question.unmount();
+    }
+    open('law-114-39');
+    open(observed);
+    open(pending);
+    expect(api.callsTo('GET', path('law-114-39'))).toHaveLength(1);
+    expect(api.callsTo('GET', path(observed))).toHaveLength(1);
+    expect(api.callsTo('GET', path(pending))).toHaveLength(1);
+    await answer(pending);
+    open(oldest);
+    expect(api.callsTo('GET', path(oldest))).toHaveLength(2);
+    await answer(oldest);
+  });
+
+  it('discards a large legacy response when the last reader leaves it', async () => {
+    const id = 'law-114-01';
+    const question = open(id);
+    const images = [{
+      id: 'img',
+      type: 'image/png',
+      name: 'legacy',
+      dataUrl: 'https://example.org/' + 'x'.repeat(550_000),
+    }];
+    await answer(id, ['a', 'b', 'c', 'd'].map((key) => post(key, { images })));
+    expect(question.result.current.posts).toHaveLength(4);
+    question.unmount();
+    open(id);
+    expect(api.callsTo('GET', path(id))).toHaveLength(2);
+    await answer(id);
   });
 });

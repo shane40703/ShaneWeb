@@ -76,9 +76,10 @@ function fakeQuery(total: number) {
 interface FakeDbOptions {
   /** Attempts whose commit fails with ABORTED before one succeeds. */
   abortedCommits?: number;
+  lostCommitAnswer?: boolean;
 }
 
-function fakeDb({ abortedCommits = 0 }: FakeDbOptions = {}) {
+function fakeDb({ abortedCommits = 0, lostCommitAnswer = false }: FakeDbOptions = {}) {
   const commits: string[][] = [];
   const transactions: Array<Record<string, ReturnType<typeof vi.fn>>> = [];
   let aborts = abortedCommits;
@@ -130,6 +131,7 @@ function fakeDb({ abortedCommits = 0 }: FakeDbOptions = {}) {
               continue;
             }
             commits.push(ops);
+            if (lostCommitAnswer) throw Object.assign(new Error('offline'), { code: 14 });
             return result;
           } catch (error) {
             // Feature errors end the transaction; Firestore retries only its own codes.
@@ -354,6 +356,17 @@ describe('metered Firestore access', () => {
     await fs.query(fakeQuery(0).query as never, { limit: 10 });
     expect(reservations[1].settled).toEqual([{ reads: 1, writes: 0 }]);
     expect(fs.cost()).toEqual({ reads: 4, writes: 0 });
+  });
+
+  it('reserves and charges the stated index scan cost in addition to the page', async () => {
+    const { fs, reservations } = setup();
+    await fs.query(fakeQuery(3).query as never, { limit: 20, indexEntryBatches: 1 });
+    expect(reservations).toEqual([
+      { reserved: { reads: 21, writes: 0 }, settled: [{ reads: 4, writes: 0 }] },
+    ]);
+    expect(() =>
+      fs.query(fakeQuery(0).query as never, { limit: 1, indexEntryBatches: -1 }),
+    ).toThrow('indexEntryBatches');
   });
 
   it('refuses a query without a whole limit from 1 to 1000 before reserving anything', () => {
@@ -590,6 +603,31 @@ describe('metered Firestore access', () => {
     expect(commits).toEqual([]);
     expect(reservations[0].settled).toEqual([{ reads: 1, writes: 0 }]);
   });
+
+  it.each([
+    [{ abortedCommits: 1 }, 10, 0],
+    [{ lostCommitAnswer: true }, 14, 1],
+  ] as const)(
+    'settles the staged writes by the commit outcome %o',
+    async (options, code, writes) => {
+      const { fs, reservations, meter } = setup(options);
+      const ref = fakeRef('items/a');
+      const run = fs.transaction(
+        async (transaction) => {
+          await transaction.get(ref as never);
+          transaction.set(ref as never, { value: true });
+        },
+        { maxAttempts: 1, maxReads: 2, maxWrites: 20, reserveWritesOnCommit: true },
+      );
+      await expect(run).rejects.toMatchObject({ code });
+      expect(reservations).toEqual([
+        { reserved: { reads: 2, writes: 0 }, settled: [{ reads: 1, writes: 0 }] },
+        { reserved: { reads: 0, writes: 1 }, settled: [{ reads: 0, writes }] },
+      ]);
+      expect(fs.cost()).toEqual({ reads: 1, writes });
+      expect(meter.usageOf('user-1')).toEqual(fs.cost());
+    },
+  );
 
   it('counts the whole reservation when an operation fails and its cost is unknown', async () => {
     const { fs, reservations } = setup();

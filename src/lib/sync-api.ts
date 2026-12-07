@@ -126,7 +126,13 @@ async function pull(
     ) {
       throw unreadable(kind);
     }
-    if (page === 0 && isMillis(answer.readTime)) readTime = answer.readTime;
+    if (
+      page === 0 &&
+      isMillis(answer.readTime) &&
+      Number.isSafeInteger(answer.readTime) &&
+      answer.readTime >= 0
+    )
+      readTime = answer.readTime;
     docs.push(...answer.docs);
     if (answer.nextCursor === null) return { docs, readTime };
     cursor = answer.nextCursor;

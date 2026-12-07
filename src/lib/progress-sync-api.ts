@@ -8,15 +8,15 @@ import { parseProgressRecord, type ProgressRecord } from '@/lib/progress-sync';
 
 /**
  * 未完成作答進度 through /api/cloud/sync/progress, for the progress bridge's ProgressTransport:
- * every record is read when a page connects and again whenever the account's sync marker says
- * progress changed, and each upload is one compare-and-set on the server.
+ * a full read on connection, followed by records changed since the last read. Each upload
+ * is one compare-and-set on the server.
  */
 
 /** keepalive bodies share 64 KiB per page; a larger one would fail to send at all. */
 export const KEEPALIVE_MAX_BYTES = 60_000;
 /** Far more pages than an account's few dozen records need: past it, the answer is not ours. */
 const MAX_PAGES = 100;
-const CURSOR = /^[A-Za-z0-9_-]{1,2100}$/;
+const CURSOR = /^[A-Za-z0-9_-]{1,4096}$/;
 
 function unreadable() {
   return new CloudApiError({
@@ -36,9 +36,11 @@ export function signedInAs(uid: string) {
 }
 
 function readPage(answer: unknown) {
-  const { records, nextCursor = null } = (
-    answer && typeof answer === 'object' ? answer : {}
-  ) as Record<string, unknown>;
+  const {
+    records,
+    nextCursor = null,
+    readTime,
+  } = (answer && typeof answer === 'object' ? answer : {}) as Record<string, unknown>;
   if (
     !Array.isArray(records) ||
     (nextCursor !== null && (typeof nextCursor !== 'string' || !CURSOR.test(nextCursor)))
@@ -55,35 +57,62 @@ function readPage(answer: unknown) {
     }
     return [id, data] as const;
   });
-  return { entries, nextCursor: nextCursor as string | null };
+  return {
+    entries,
+    nextCursor: nextCursor as string | null,
+    readTime:
+      typeof readTime === 'number' && Number.isSafeInteger(readTime) && readTime >= 0
+        ? readTime
+        : null,
+  };
 }
 
 /**
- * Every progress record of `uid` as stored, by id; null when another account is signed in by
- * now. All pages or a failure: part of the records never stands for the server's whole state.
+ * Start the next incremental read at the first page's read time. A write that landed behind
+ * a cursor while we read later pages will then be included in the next batch.
  */
-export async function readCloudProgress(
+async function readProgressBatch(
   uid: string,
+  after: number | null,
   signal?: AbortSignal,
-): Promise<Record<string, unknown> | null> {
+) {
   const records: Record<string, unknown> = {};
   let cursor: string | null = null;
+  let readTime: number | null = null;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     if (!signedInAs(uid)) return null;
-    const path: string =
-      cursor === null ? '/sync/progress' : `/sync/progress/after/${cursor}`;
-    const { entries, nextCursor } = readPage(
-      await cloudFetch<unknown>(path, { auth: true, signal }),
-    );
-    for (const [id, data] of entries) records[id] = data;
-    if (nextCursor === null) return records;
+    const answer: unknown =
+      after === null
+        ? await cloudFetch(cursor ? `/sync/progress/after/${cursor}` : '/sync/progress', {
+            auth: true,
+            signal,
+          })
+        : await cloudFetch('/sync/progress/changes', {
+            method: 'POST',
+            body: { after, cursor },
+            auth: true,
+            signal,
+          });
+    if (!signedInAs(uid)) return null;
+    const result = readPage(answer);
+    if (page === 0) readTime = result.readTime;
+    for (const [id, data] of result.entries) records[id] = data;
+    const { nextCursor } = result;
+    if (nextCursor === null) return { records, readTime };
+    if (nextCursor === cursor) throw unreadable();
     cursor = nextCursor;
   }
   throw unreadable();
 }
 
+/** Every progress record of the signed-in account, or null if it changed during the read. */
+export async function readCloudProgress(uid: string, signal?: AbortSignal) {
+  const batch = await readProgressBatch(uid, null, signal);
+  return batch?.records ?? null;
+}
+
 export interface ProgressListener {
-  /** Every record of the account, by id, as the server holds them. */
+  /** All records at first, then each changed record, including cleared drafts. */
   receive(records: Record<string, unknown>): void;
   /** A read failed. The listener has stopped, as a failed Firestore listener did. */
   fail(cause: unknown): void;
@@ -91,7 +120,7 @@ export interface ProgressListener {
 
 /**
  * The transport's listen(): every record once the marker's first read is in (so a change after
- * it is reported by a later poll), then again whenever the marker says progress changed. A
+ * it is reported by a later poll), then changes whenever the marker says progress changed. A
  * failed read stops it, and the caller decides when to listen again; the returned function
  * stops it too, aborting a read in flight. Never throws: a failure to start arrives through
  * fail().
@@ -101,6 +130,7 @@ export function listenCloudProgress(uid: string, listener: ProgressListener) {
   const controller = new AbortController();
   let reading = false;
   let again = false;
+  let readTime: number | null = null;
   let subscription: SyncMarkerSubscription | null = null;
 
   const stop = () => {
@@ -121,9 +151,12 @@ export function listenCloudProgress(uid: string, listener: ProgressListener) {
     try {
       do {
         again = false;
-        const records = await readCloudProgress(uid, controller.signal);
+        const batch = await readProgressBatch(uid, readTime, controller.signal);
         if (!open) return;
-        if (records) listener.receive(records);
+        if (batch) {
+          listener.receive(batch.records);
+          readTime = batch.readTime;
+        }
       } while (again && open);
     } catch (cause) {
       if (!open) return;

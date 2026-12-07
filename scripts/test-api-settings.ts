@@ -187,7 +187,7 @@ test('interface: an account starts without a document, and a PUT stores exactly 
     syncedAt: syncedAt.toMillis(),
   });
   sent = await call('GET', '/sync/marker');
-  assert.equal(sent.body.marker.interface, moved.interface.toMillis());
+  assert.equal(sent.body.marker.interface, moved.interface.seconds * 1000 + moved.interface.nanoseconds / 1e6);
   assert.equal(sent.body.marker.progress, null);
 });
 
@@ -258,7 +258,12 @@ test('interface: reads give back what is stored, and a PUT replaces it all or re
 test('progress: an empty account, then every record in document order across pages', async () => {
   let sent = await call('GET', '/sync/progress');
   assert.equal(sent.statusCode, 200);
-  assert.deepEqual(sent.body, { records: [], nextCursor: null });
+  assert.ok(Number.isSafeInteger(sent.body.readTime));
+  assert.deepEqual(sent.body, {
+    records: [],
+    nextCursor: null,
+    readTime: sent.body.readTime,
+  });
   assert.equal(sent.headers['x-cloud-cost'], 'reads=1;writes=0');
 
   const ids = [
@@ -342,6 +347,39 @@ test('progress: an empty account, then every record in document order across pag
   sent = await call('GET', '/sync/progress/after/bm90LWEtY3Vyc29y');
   assert.equal(sent.statusCode, 400);
   assert.equal(sent.body.error.reason, 'invalid-cursor');
+});
+
+test('progress: delta pages include timestamp ties and tombstones, skipping older drafts', async () => {
+  const syncedAt = Timestamp.fromMillis(START);
+  const ids = ['paper-env-112', 'paper-env-113', 'practice'];
+  await Promise.all([
+    ...ids.map((id) =>
+      db.doc(progressPath(id)).set({ ...record({ payload: null }), syncedAt }),
+    ),
+    db
+      .doc(progressPath('paper-law-114'))
+      .set({ ...record(), syncedAt: Timestamp.fromMillis(START - 1) }),
+    db.doc(progressPath('paper-law-113', 'user-2')).set({ ...record(), syncedAt }),
+  ]);
+  const seen: string[] = [];
+  let cursor: string | null = null;
+  do {
+    const page: Sent = await call('POST', '/sync/progress/changes', {
+      body: { after: START, cursor },
+      options: { progressPageSize: 2 },
+    });
+    assert.equal(page.statusCode, 200);
+    assert.equal(
+      page.headers['x-cloud-cost'],
+      `reads=${page.body.records.length + 1};writes=0`,
+    );
+    for (const doc of page.body.records) {
+      assert.equal(doc.data.payload, null);
+      seen.push(doc.id);
+    }
+    cursor = page.body.nextCursor;
+  } while (cursor);
+  assert.deepEqual(seen, ids);
 });
 
 test('progress: a POST is a compare-and-set on (updatedAt, then writer) that only moves forward', async () => {
@@ -555,6 +593,7 @@ test('every route needs a signed-in account; other methods are refused', async (
     ['GET', '/sync/progress'],
     ['POST', '/sync/progress'],
     ['GET', '/sync/progress/after/x'],
+    ['POST', '/sync/progress/changes'],
   ]) {
     const sent = await call(method, path, { uid: null, body: {} });
     assert.equal(sent.statusCode, 401, `${method} ${path}`);

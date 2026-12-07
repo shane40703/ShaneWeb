@@ -27,6 +27,7 @@ import {
   type RawDoc,
 } from './metered.server';
 import type { CloudRouteTable } from './router.server';
+import { pull, readSince } from './sync-records.server';
 import { bumpSyncMarker } from './sync.server';
 
 /**
@@ -384,10 +385,13 @@ export function createSyncSettingsRoutes({
       limit: progressPageSize,
       ...LEGACY_READ,
     });
-    return progressPage(snapshot.docs, {
-      full: snapshot.size >= progressPageSize,
-      budgetBytes: answerBudgetBytes,
-    });
+    return {
+      ...progressPage(snapshot.docs, {
+        full: snapshot.size >= progressPageSize,
+        budgetBytes: answerBudgetBytes,
+      }),
+      readTime: Math.floor(snapshot.readTime.toMillis()),
+    };
   }
 
   return [
@@ -437,6 +441,28 @@ export function createSyncSettingsRoutes({
         auth: 'required',
         rate: 'authenticated',
         handle: (ctx) => readProgress(ctx, ctx.params.cursor ?? ''),
+      },
+    },
+    {
+      path: '/sync/progress/changes',
+      route: {
+        methods: ['POST'],
+        auth: 'required',
+        rate: 'authenticated',
+        maxBodyBytes: 8 * 1024,
+        async handle(ctx, req) {
+          const { docs, nextCursor, readTime } = await pull(
+            ctx,
+            progressOf(ctx.db, ctx.uid),
+            readSince(jsonBody(req)),
+            {
+              pageSize: progressPageSize,
+              budget: answerBudgetBytes,
+              ...LEGACY_READ,
+            },
+          );
+          return { records: docs, nextCursor, readTime };
+        },
       },
     },
   ];

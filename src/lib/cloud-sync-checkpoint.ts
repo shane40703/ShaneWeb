@@ -21,7 +21,7 @@ export const OTHER_ATTEMPTS_RECHECK_MS = 24 * 60 * 60 * 1000;
 
 export interface CloudSyncCheckpoint {
   version: 1;
-  /** The latest server syncedAt seen on the attempts, in ms rounded down. */
+  /** First-page server read time of the last covered interval, or a legacy syncedAt, in ms. */
   attemptsAfter: number;
   /** The same for the notes. */
   notesAfter: number;

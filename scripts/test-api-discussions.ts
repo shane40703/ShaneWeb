@@ -223,26 +223,76 @@ test('the paper answers every post of the paper as readers list them, cached und
     'max-age=60, stale-while-revalidate=300',
   );
   assert.equal(sent.headers['vercel-cache-tag'], 'cloud-paper-law-114');
-  // The six posts in the paper's range, deleted ones too, and nothing else.
+  // Only six documents in the paper's single-field range.
   assert.equal(sent.headers['x-cloud-cost'], 'reads=6;writes=0');
 });
 
-test('a big paper is read in pages of documents, each with a limit, up to the last page', async () => {
-  for (let index = 0; index < 7; index += 1) {
-    await seedPost(`p${index}`, {
-      questionId: `law-114-0${(index % 3) + 1}`,
-      createdAt: at(START - index * 1_000),
+async function questionHistory(path: string, size: number) {
+  const ids: string[] = [];
+  const visited = new Set<string>();
+  let address = path;
+  for (;;) {
+    assert.ok(!visited.has(address) && visited.size < 15, 'each request advances the cursor');
+    visited.add(address);
+    const page = await call('GET', address, { options: { paperPageSize: size } });
+    assert.equal(page.statusCode, 200);
+    assert.ok(page.body.posts.length <= size);
+    ids.push(...page.body.posts.map((post: { id: string }) => post.id));
+    if (page.body.nextCursor === null) return ids;
+    assert.equal(typeof page.body.nextCursor, 'string');
+    address = `${path}/page/${page.body.nextCursor}`;
+  }
+}
+
+test('a large paper yields a bounded preview and marker pages; a question has its own history', async () => {
+  const questions = ['law-114-01', 'law-114-02', 'law-114-03', 'law-114-04'];
+  const postQuestions = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 3];
+  for (const [i, questionIndex] of postQuestions.entries()) {
+    await seedPost(`p${String(i).padStart(2, '0')}`, {
+      questionId: questions[questionIndex],
+      createdAt: at(START + i * 1_000),
     });
   }
-  const paged = await call('GET', PAPER, {
-    options: { paperPageSize: 3, paperMaxPages: 3 },
-  });
-  assert.equal(paged.body.posts.length, 7);
-  assert.equal(paged.headers['x-cloud-cost'], 'reads=7;writes=0');
-  const capped = await call('GET', PAPER, {
-    options: { paperPageSize: 2, paperMaxPages: 3 },
-  });
-  assert.equal(capped.body.posts.length, 6, 'past the last page the rest is left out');
+  const options = { paperPageSize: 2, markerPageSize: 2 };
+  const preview = await call('GET', PAPER, { options });
+  assert.equal(preview.statusCode, 200);
+  assert.ok(preview.body.posts.length <= 2);
+  assert.ok(preview.body.nextCursor);
+  assert.equal(preview.headers['x-cloud-cost'], 'reads=3;writes=0');
+
+  const markers = new Set(preview.body.questionIds);
+  let cursor = preview.body.nextCursor;
+  const seenCursors = new Set();
+  while (cursor) {
+    assert.ok(!seenCursors.has(cursor) && seenCursors.size < 12, 'the cursor advances');
+    seenCursors.add(cursor);
+    const page = await call('GET', `${PAPER}/markers/${cursor}`, { options });
+    assert.equal(page.statusCode, 200);
+    assert.equal(page.body.posts, undefined);
+    for (const id of page.body.questionIds) markers.add(id);
+    cursor = page.body.nextCursor;
+  }
+  assert.deepEqual([...markers].sort(), questions);
+  const question = '/discussions/question/law-114-01/posts';
+  const ids = await questionHistory(question, 2);
+  assert.deepEqual(ids, ['p05', 'p04', 'p03', 'p02', 'p01', 'p00']);
+  const invalid = await call('GET', `${question}/page/${preview.body.nextCursor}`, { options });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(invalid.headers['x-cloud-cost'], 'reads=0;writes=0');
+});
+
+test('chronological pages preserve timestamp ties and the later legacy pass covers both ends of ID order', async () => {
+  const question = '/discussions/question/law-114-01/posts';
+  const legacy = { type: 'explanation', authorId: 'old', content: '舊投稿', questionId: 'law-114-01' };
+  const dated = ['a', 'm', 'n', 'p', 's'];
+  await Promise.all([
+    posts().doc('00-legacy').set(legacy),
+    posts().doc('zz-legacy').set(legacy),
+    ...dated.map((id) => seedPost(id, { createdAt: at(START) })),
+  ]);
+  const ids = await questionHistory(question, 2);
+  assert.deepEqual(ids.slice(0, dated.length), [...dated].reverse());
+  assert.deepEqual(ids.slice(dated.length).sort(), ['00-legacy', 'zz-legacy']);
 });
 
 test('other papers and spellings are refused before any read, and never cached', async () => {
@@ -305,7 +355,7 @@ test("a question's reactions are its shown posts' replies, oldest first, and the
 
   const sent = await call('GET', '/discussions/question/law-114-01/reactions');
   assert.equal(sent.statusCode, 200);
-  assert.deepEqual(sent.body, {
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.body)), {
     questionId: 'law-114-01',
     reactions: {
       p1: {
@@ -329,53 +379,55 @@ test("a question's reactions are its shown posts' replies, oldest first, and the
   });
   // The question's tag alone: posts elsewhere in the paper change nothing here.
   assert.equal(sent.headers['vercel-cache-tag'], 'cloud-question-law-114-01');
-  // Two posts of the question, then p1's three replies and two likes.
-  assert.equal(sent.headers['x-cloud-cost'], 'reads=7;writes=0');
+  // Two parent posts, three replies plus their index allowance, and two likes.
+  assert.equal(sent.headers['x-cloud-cost'], 'reads=8;writes=0');
 });
 
-test("a question's reactions read posts, replies and likes a page at a time, all of them", async () => {
+test('reply history uses independent pages and counts likes without downloading liker identities', async () => {
   await seedPost('p1', {});
   const p1 = posts().doc('p1');
   const batch = db.batch();
-  for (let index = 0; index < 60; index += 1) {
-    batch.set(p1.collection('replies').doc(`r${String(index).padStart(2, '0')}`), {
-      content: `回覆 ${index}`,
-      authorId: `u${index}`,
-      authorName: ANONYMOUS,
-      createdAt: at(START - (60 - index) * 1_000),
+  const replyIds = Array.from({ length: 26 }, (_, index) => `r${String(index).padStart(2, '0')}`);
+  for (const id of replyIds) {
+    batch.set(p1.collection('replies').doc(id), {
+      content: id, authorId: 'reader', createdAt: at(START),
     });
   }
-  for (let index = 0; index < 120; index += 1) {
-    const uid = `u${String(index).padStart(3, '0')}`;
-    batch.set(p1.collection('likes').doc(uid), { userId: uid, createdAt: at(START) });
-  }
+  for (let i = 0; i < 120; i++) batch.set(p1.collection('likes').doc(`u${i}`), { userId: `u${i}` });
   await batch.commit();
-  const sent = await call('GET', '/discussions/question/law-114-01/reactions');
-  assert.equal(sent.statusCode, 200);
-  const { replies, likedBy } = sent.body.reactions.p1;
-  assert.deepEqual(
-    replies.map((reply: { id: string }) => reply.id),
-    Array.from({ length: 60 }, (_, index) => `r${String(index).padStart(2, '0')}`),
-  );
-  assert.equal(likedBy.length, 120);
-  assert.equal(new Set(likedBy).size, 120);
-  // One post, then the replies in pages of 50 (50 + 10) and the likes in pages of 100 (100 + 20).
-  assert.equal(sent.headers['x-cloud-cost'], 'reads=181;writes=0');
-  // Each call reserves one page (at most 300 here), so one base lease of 500 serves it all.
-  assert.equal(ledger.ledgerSnapshot().granted.reads, 500);
+
+  const base = '/discussions/question/law-114-01/posts/p1/reactions';
+  const head = await call('GET', base);
+  assert.equal(head.statusCode, 200);
+  assert.equal(head.body.likes, 120);
+  assert.equal(head.body.likesLimited, false);
+  assert.equal(head.body.likedBy, undefined);
+  assert.equal(head.headers['x-cloud-cost'], 'reads=14;writes=0');
+  assert.deepEqual(head.body.replies.map((r: { id: string }) => r.id), replyIds.slice(16));
+  // The cursor contains the values needed to resume even when the boundary reply disappears.
+  await p1.collection('replies').doc('r16').delete();
+  const second = await call('GET', `${base}/${head.body.nextCursor}`);
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.body.likes, undefined);
+  assert.equal(second.headers['x-cloud-cost'], 'reads=13;writes=0');
+  assert.deepEqual(second.body.replies.map((r: { id: string }) => r.id), replyIds.slice(6, 16));
+  const last = await call('GET', `${base}/${second.body.nextCursor}`);
+  assert.deepEqual(last.body.replies.map((r: { id: string }) => r.id), replyIds.slice(0, 6));
+  assert.equal(last.body.nextCursor, null);
+
+  const own = await call('POST', '/discussions/my-reports', {
+    uid: 'u1', body: { postIds: ['p1'], includeLikes: true },
+  });
+  assert.deepEqual(own.body, { likedPostIds: ['p1'], reportedPostIds: [] });
+  assert.equal(own.headers['cache-control'], 'private, no-store');
 });
 
-test("a question with more posts than a page reads every one's reactions", async () => {
-  await Promise.all(
-    Array.from({ length: 55 }, (_, index) =>
-      seedPost(`p${String(index).padStart(2, '0')}`, {}),
-    ),
-  );
+test('the previous question-wide address serves a bounded preview for old clients', async () => {
+  await Promise.all(Array.from({ length: 55 }, (_, i) => seedPost(`p${i}`, {})));
   const sent = await call('GET', '/discussions/question/law-114-01/reactions');
   assert.equal(sent.statusCode, 200);
-  assert.equal(Object.keys(sent.body.reactions).length, 55);
-  // The posts in pages of 50 (50 + 5), then each post's empty replies and likes, one read each.
-  assert.equal(sent.headers['x-cloud-cost'], 'reads=165;writes=0');
+  assert.equal(Object.keys(sent.body.reactions).length, 3);
+  assert.equal(sent.headers['x-cloud-cost'], 'reads=12;writes=0');
 });
 
 test("my-reports answers only the reader's own reports, privately", async () => {

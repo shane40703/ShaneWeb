@@ -21,7 +21,7 @@ import { adminDb, signUp, type Account } from './environment';
 
 const QUESTION = 'law-114-01';
 const PAPER = '/discussions/paper/law/114';
-const REACTIONS = `/discussions/question/${QUESTION}/reactions`;
+const reactionsPath = (id: string) => `/discussions/question/${QUESTION}/posts/${id}/reactions`;
 const waitLong = { timeout: 15_000, interval: 50 };
 
 const wrapper = ({ children }: { children: ReactNode }) => (
@@ -243,6 +243,10 @@ describe('討論區 (shared-discussions.ts → /discussions/*)', () => {
         postOf(view, updatedPostId),
       ),
     );
+    act(() => view.result.current.openReactions(authorPostId));
+    await vi.waitFor(() => expect(postOf(view, authorPostId)).toMatchObject({
+      reactionsReady: true, viewerReady: true,
+    }), waitLong);
     const authored = await storedPost(authorPostId);
     expect(postOf(view, authorPostId)).toEqual({
       id: authorPostId,
@@ -258,24 +262,31 @@ describe('討論區 (shared-discussions.ts → /discussions/*)', () => {
       authorName: '匿名使用者',
       likedByCurrentUser: false,
       ownedByCurrentUser: false,
+      hasOlderReplies: false,
+      likesLimited: false,
+      reactionsReady: true,
+      viewerReady: true,
     });
     expect(callsTo('GET', PAPER)[0]).toMatchObject({ status: 200, authorization: null });
-    expect(callsTo('GET', REACTIONS)[0]).toMatchObject({
-      status: 200,
-      authorization: null,
-    });
+    await vi.waitFor(() => {
+      expect(callsTo('GET', reactionsPath(authorPostId))[0]).toMatchObject({
+        status: 200, authorization: null,
+      });
+    }, waitLong);
     await vi.waitFor(
       () => expect(callsTo('POST', '/discussions/my-reports')).not.toHaveLength(0),
       waitLong,
     );
-    const [reports] = callsTo('POST', '/discussions/my-reports');
-    expect(reports).toMatchObject({
-      status: 200,
-      authorization: `Bearer ${reader.idToken}`,
+    const reports = callsTo('POST', '/discussions/my-reports');
+    const checked = reports.flatMap((request) => {
+      expect(request).toMatchObject({
+        status: 200, authorization: `Bearer ${reader.idToken}`, body: { includeLikes: true },
+      });
+      const { postIds } = request.body as { postIds: string[] };
+      expect(postIds.length).toBeLessThanOrEqual(4);
+      return postIds;
     });
-    expect((reports.body as { postIds: string[] }).postIds).toEqual(
-      expect.arrayContaining([authorPostId, sharedPostId, updatedPostId]),
-    );
+    expect(checked).toContain(authorPostId);
 
     // 回覆
     const reply = '<p>契約測試：讀者的回覆</p>';
@@ -393,14 +404,16 @@ describe('討論區 (shared-discussions.ts → /discussions/*)', () => {
     newPage();
     view = renderQuestion();
     await loaded(view, () => Boolean(postOf(view, readerPostId)));
+    act(() => view.result.current.openReactions(authorPostId));
     await vi.waitFor(() => {
       expect(postOf(view, authorPostId)).toMatchObject({
         likes: 1,
         likedByCurrentUser: true,
         replies: [{ id: replyId, content: reply, authorId: reader.uid }],
       });
-      expect(postOf(view, sharedPostId)?.reported).toBe(true);
     }, waitLong);
+    act(() => view.result.current.openReactions(sharedPostId));
+    await vi.waitFor(() => expect(postOf(view, sharedPostId)?.reported).toBe(true), waitLong);
     expect(postOf(view, readerPostId)).toMatchObject({
       content: supplement,
       ownedByCurrentUser: true,

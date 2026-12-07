@@ -35,14 +35,36 @@ export function fakeFirestore(initial: Record<string, DocumentData> = {}) {
     path,
     doc: (id: string) => ref(`${path}/${id}`),
   });
+  type Target = ReturnType<typeof ref>;
+  type PendingWrite = { ref: Target; data: DocumentData; options?: { merge?: boolean } };
+  const commits: string[][] = [];
   const db = {
     collection,
     doc: ref,
     getAll: vi.fn(async (...refs: Array<{ path: string }>) =>
       refs.map((item) => snapshot(item.path)),
     ),
+    runTransaction: vi.fn(
+      async (
+        run: (tx: {
+          get(ref: Target): Promise<ReturnType<typeof snapshot>>;
+          set(ref: Target, data: DocumentData, options?: { merge?: boolean }): void;
+        }) => Promise<unknown>,
+      ) => {
+        const pending: PendingWrite[] = [];
+        const result = await run({
+          get: (target) => target.get(),
+          set: (ref, data, options) => {
+            pending.push({ ref, data, options });
+          },
+        });
+        for (const write of pending) await write.ref.set(write.data, write.options);
+        commits.push(pending.map((write) => write.ref.path));
+        return result;
+      },
+    ),
   };
-  return { db: db as unknown as Firestore, docs, writes };
+  return { db: db as unknown as Firestore, docs, writes, commits };
 }
 
 export interface FakeDepsOptions {

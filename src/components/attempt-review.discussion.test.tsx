@@ -71,7 +71,7 @@ const attempt: QuizAttempt = {
 };
 
 const readFailure = '無法讀取共享投稿，請檢查網路連線後重試。';
-const PAPER = '/discussions/paper/law/114';
+const questionPath = (id: string) => '/discussions/question/' + id + '/posts';
 let api: CloudFetchStub;
 
 function renderReview() {
@@ -103,23 +103,20 @@ function post(id: string, questionId: string, content: string): DiscussionPostDt
   };
 }
 
-const answerPaper = (posts: DiscussionPostDto[]) =>
-  act(() =>
-    api.answer('GET', PAPER, {
-      prefix: 'law-114-',
-      questionIds: [...new Set(posts.map((item) => item.questionId))],
-      posts,
-    }),
-  );
+const answerQuestion = (
+  id: string,
+  posts: DiscussionPostDto[],
+  nextCursor: string | null = null,
+) =>
+  act(() => api.answer('GET', questionPath(id), { questionId: id, posts, nextCursor }));
 
 const open = (row: ReturnType<typeof renderReview>['row'], questionId: string) =>
   fireEvent.click(row(questionId).getByRole('button', { name: '顯示詳解與討論' }));
 
-/** Opens the first row and reads its paper, then leaves the page, as an earlier view would. */
-async function readPaperEarlier(posts: DiscussionPostDto[]) {
+async function readEarlier(id: string, posts: DiscussionPostDto[]) {
   const earlier = renderReview();
-  open(earlier.row, 'law-114-01');
-  await answerPaper(posts);
+  open(earlier.row, id);
+  await answerQuestion(id, posts);
   earlier.unmount();
 }
 
@@ -156,22 +153,22 @@ describe('AttemptReview discussion reads', () => {
     expect(row('law-114-01').queryByText('尚未有詳解或討論。')).not.toBeInTheDocument();
   });
 
-  it("reads the opened question's paper, once, and no reactions", async () => {
+  it('reads only the opened question, once, and no reactions', async () => {
     const { row } = renderReview();
     open(row, 'law-114-01');
-    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+    expect(api.waiting()).toEqual([`GET ${questionPath('law-114-01')}`]);
 
-    await answerPaper([post('post-1', 'law-114-01', '共享的解題筆記')]);
+    await answerQuestion('law-114-01', [post('post-1', 'law-114-01', '共享的解題筆記')]);
     expect(row('law-114-01').getByText('共享的解題筆記')).toBeInTheDocument();
     expect(row('law-114-01').getByText('官方題目詳解')).toBeInTheDocument();
     expect(row('law-114-01').queryByRole('status')).not.toBeInTheDocument();
-    expect(api.calls.map((call) => call.path)).toEqual([PAPER]);
+    expect(api.calls.map((call) => call.path)).toEqual([questionPath('law-114-01')]);
   });
 
   it('keeps the read while collapsed, so reopening reads nothing', async () => {
     const { row } = renderReview();
     open(row, 'law-114-01');
-    await answerPaper([post('post-1', 'law-114-01', '共享的解題筆記')]);
+    await answerQuestion('law-114-01', [post('post-1', 'law-114-01', '共享的解題筆記')]);
 
     fireEvent.click(row('law-114-01').getByRole('button', { name: '收合詳解與討論' }));
     expect(row('law-114-01').queryByText('共享的解題筆記')).not.toBeInTheDocument();
@@ -184,19 +181,29 @@ describe('AttemptReview discussion reads', () => {
     expect(api.calls).toHaveLength(1);
   });
 
-  it('opens another row of the same paper from the same read', async () => {
+  it('reads each opened row independently and loads a second page only on click', async () => {
     const { row } = renderReview();
     open(row, 'law-114-01');
-    await answerPaper([
-      post('post-1', 'law-114-01', '第一題的筆記'),
-      post('post-3', 'law-114-03', '第三題的筆記'),
-    ]);
-
+    await answerQuestion(
+      'law-114-01',
+      [post('p1', 'law-114-01', '第一題的筆記')],
+      'next',
+    );
+    expect(api.waiting()).toEqual([]);
+    fireEvent.click(row('law-114-01').getByRole('button', { name: '載入更多投稿' }));
+    await act(() =>
+      api.answer('GET', questionPath('law-114-01') + '/page/next', {
+        questionId: 'law-114-01',
+        posts: [post('p2', 'law-114-01', '另一則筆記')],
+        nextCursor: null,
+      }),
+    );
+    expect(row('law-114-01').getByText('第一題的筆記')).toBeInTheDocument();
+    expect(row('law-114-01').getByText('另一則筆記')).toBeInTheDocument();
     open(row, 'law-114-03');
-    await act(() => settleCloud());
+    expect(api.waiting()).toEqual(['GET ' + questionPath('law-114-03')]);
+    await answerQuestion('law-114-03', [post('p3', 'law-114-03', '第三題的筆記')]);
     expect(row('law-114-03').getByText('第三題的筆記')).toBeInTheDocument();
-    expect(row('law-114-03').queryByRole('status')).not.toBeInTheDocument();
-    expect(api.calls).toHaveLength(1);
   });
 
   it('says a row without explanation has no discussion only after its read answers', async () => {
@@ -209,33 +216,33 @@ describe('AttemptReview discussion reads', () => {
     );
     expect(row('law-114-02').queryByText('尚未有詳解或討論。')).not.toBeInTheDocument();
 
-    await answerPaper([]);
+    await answerQuestion('law-114-02', []);
     expect(row('law-114-02').getByText('尚未有詳解或討論。')).toBeInTheDocument();
     expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
   });
 
   it("does not take an earlier read's none for no discussion", async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') });
-    await readPaperEarlier([]);
+    await readEarlier('law-114-02', []);
     vi.setSystemTime(new Date('2026-11-28T12:02:00Z'));
 
     const { row } = renderReview();
     open(row, 'law-114-02');
     // Read minutes ago, perhaps out of date: a new read is asked for and waited for.
-    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+    expect(api.waiting()).toEqual([`GET ${questionPath('law-114-02')}`]);
     expect(row('law-114-02').getByRole('status')).toHaveTextContent(
       '正在載入詳解與討論…',
     );
     expect(row('law-114-02').queryByText('尚未有詳解或討論。')).not.toBeInTheDocument();
 
-    await answerPaper([]);
+    await answerQuestion('law-114-02', []);
     expect(row('law-114-02').getByText('尚未有詳解或討論。')).toBeInTheDocument();
     expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
   });
 
   it("shows an earlier read's posts at once and keeps loading until the new read answers", async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') });
-    await readPaperEarlier([post('post-1', 'law-114-02', '先前讀到的筆記')]);
+    await readEarlier('law-114-02', [post('post-1', 'law-114-02', '先前讀到的筆記')]);
     vi.setSystemTime(new Date('2026-11-28T12:02:00Z'));
 
     const { row } = renderReview();
@@ -243,7 +250,7 @@ describe('AttemptReview discussion reads', () => {
     expect(row('law-114-02').getByText('先前讀到的筆記')).toBeInTheDocument();
     expect(row('law-114-02').getByRole('status')).toBeInTheDocument();
 
-    await answerPaper([
+    await answerQuestion('law-114-02', [
       post('post-1', 'law-114-02', '先前讀到的筆記'),
       post('post-2', 'law-114-02', '後來分享的筆記'),
     ]);
@@ -254,12 +261,12 @@ describe('AttemptReview discussion reads', () => {
 
   it("says a failed read instead of an earlier read's none", async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') });
-    await readPaperEarlier([post('post-1', 'law-114-01', '第一題的筆記')]);
+    await readEarlier('law-114-01', [post('post-1', 'law-114-01', '第一題的筆記')]);
     vi.setSystemTime(new Date('2026-11-28T12:02:00Z'));
 
     const { row } = renderReview();
     open(row, 'law-114-02');
-    await act(() => api.drop('GET', PAPER));
+    await act(() => api.drop('GET', questionPath('law-114-02')));
 
     // That read has nothing for this row, but it may be out of date.
     expect(row('law-114-02').getByRole('alert')).toHaveTextContent(readFailure);
@@ -277,7 +284,10 @@ describe('AttemptReview discussion reads', () => {
     const { row } = renderReview();
     open(row, 'law-114-03');
     await act(() =>
-      api.fail('GET', PAPER, 403, { code: 'permission-denied', message: 'Denied' }),
+      api.fail('GET', questionPath('law-114-03'), 403, {
+        code: 'permission-denied',
+        message: 'Denied',
+      }),
     );
 
     expect(row('law-114-03').getByRole('alert')).toHaveTextContent(readFailure);

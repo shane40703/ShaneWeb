@@ -189,11 +189,13 @@ describe('ExamsPage discussion reads', () => {
     expect(reactionCalls()).toEqual([]);
 
     openTab(/討論區/);
-    expect(api.waiting()).toEqual(['GET /discussions/question/law-114-01/reactions']);
+    expect(api.waiting()).toEqual(['GET /discussions/question/law-114-01/posts/post-1/reactions']);
     await act(() =>
-      api.answer('GET', '/discussions/question/law-114-01/reactions', {
-        questionId: 'law-114-01',
-        reactions: { 'post-1': { replies: [], likedBy: ['reader-1', 'reader-2'] } },
+      api.answer('GET', '/discussions/question/law-114-01/posts/post-1/reactions', {
+        postId: 'post-1',
+        replies: [],
+        nextCursor: null,
+        likes: 2,
       }),
     );
     // Reports are private: asked for with the reader's token, for this question's posts.
@@ -204,7 +206,7 @@ describe('ExamsPage discussion reads', () => {
       authorization: 'Bearer token-reader-1',
     });
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: ['post-1'] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: ['post-1'], likedPostIds: ['post-1'] }),
     );
     expect(screen.getByRole('button', { name: '讚 2' })).toHaveAttribute(
       'aria-pressed',
@@ -329,13 +331,12 @@ describe('ExamsPage discussion reads', () => {
     render(page());
     await answerPaper([sharedPost]);
     await act(() =>
-      api.answer('GET', '/discussions/question/law-114-01/reactions', {
-        questionId: 'law-114-01',
-        reactions: { 'post-1': { replies: [], likedBy: [] } },
+      api.answer('GET', '/discussions/question/law-114-01/posts/post-1/reactions', {
+        postId: 'post-1', replies: [], nextCursor: null, likes: 0,
       }),
     );
     await act(() =>
-      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [] }),
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
     );
 
     fireEvent.click(screen.getByRole('button', { name: '讚 0' }));

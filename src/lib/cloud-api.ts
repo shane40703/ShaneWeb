@@ -195,12 +195,19 @@ function offline(error: unknown) {
   );
 }
 
-async function idToken(services: FirebaseServices, forceRefresh: boolean) {
+function assertSameAccount(services: FirebaseServices, uid: string | undefined) {
+  if (!uid || services.auth.currentUser?.uid !== uid) {
+    throw new CloudApiError({ code: 'unauthenticated', message: 'The signed-in account changed' });
+  }
+}
+
+async function idToken(services: FirebaseServices, uid: string | undefined, forceRefresh: boolean) {
   const user = services.auth.currentUser;
-  if (!user)
+  if (!user || user.uid !== uid)
     throw new CloudApiError({ code: 'unauthenticated', message: 'Not signed in' });
+  let token: string;
   try {
-    return await user.getIdToken(forceRefresh);
+    token = await user.getIdToken(forceRefresh);
   } catch (error) {
     // Offline, the refresh failing says nothing about the sign-in itself.
     throw offline(error)
@@ -214,6 +221,8 @@ async function idToken(services: FirebaseServices, forceRefresh: boolean) {
           message: 'The sign-in could not be refreshed',
         });
   }
+  assertSameAccount(services, uid);
+  return token;
 }
 
 function log(method: string, path: string, status: number, cost: string | null) {
@@ -304,16 +313,18 @@ export async function cloudFetch<T>(
   }
   const method = (options.method ?? 'GET').toUpperCase();
   const auth = options.auth === true;
+  const uid = auth ? services.auth.currentUser?.uid : undefined;
   let answer = await request(
     path,
     method,
     options,
-    auth ? await idToken(services, false) : null,
+    auth ? await idToken(services, uid, false) : null,
   );
   if (answer.status === 401 && auth) {
     // A token the server refused once may only have expired: refresh it and try once more.
-    answer = await request(path, method, options, await idToken(services, true));
+    answer = await request(path, method, options, await idToken(services, uid, true));
   }
+  if (auth) assertSameAccount(services, uid);
   if (answer.status < 200 || answer.status >= 300) throw errorFromAnswer(answer);
   if (!answer.text) return undefined as T;
   try {

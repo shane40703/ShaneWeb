@@ -51,6 +51,13 @@ describe('GET /sync/marker', () => {
     });
   });
 
+  it('distinguishes two commits one microsecond apart inside the same millisecond', () => {
+    const first = readSyncMarker({ notes: new Timestamp(1_764_000_000, 123_456_000) });
+    const next = readSyncMarker({ notes: new Timestamp(1_764_000_000, 123_457_000) });
+    expect(Math.floor(first.notes!)).toBe(Math.floor(next.notes!));
+    expect(next.notes).toBeGreaterThan(first.notes!);
+  });
+
   it('needs a signed-in account', async () => {
     const { sent } = await getMarker({}, { authorization: '' });
     expect(sent.statusCode).toBe(401);

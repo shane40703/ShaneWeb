@@ -10,7 +10,6 @@ import {
   type QueryDocumentSnapshot,
 } from 'firebase-admin/firestore';
 import { parseDeletionLog, withDeletions } from '@/lib/cloud-sync-checkpoint';
-import type { SyncKind } from '@/lib/cloud-sync-kinds';
 import {
   applyDifficultChanges,
   MAX_DIFFICULT_CHANGES,
@@ -18,7 +17,7 @@ import {
   parseCloudDifficultSettings,
 } from '@/lib/difficult-marks';
 import { SYNC_RECORD_LIMITS } from '@/lib/sync-records-limits';
-import { CloudError, describeErrorForLog } from './errors.server';
+import { CloudError } from './errors.server';
 import type { CloudContext } from './handler.server';
 import {
   documentBytes,
@@ -317,17 +316,21 @@ function readIds(value: unknown, max: number, name: string) {
   return [...new Set(value as string[])];
 }
 
-function readPull(body: Record<string, unknown>, byIds: boolean): PullRequest {
-  if (body.mode === 'since') {
-    if (!isCount(body.after) || body.after > MAX_MILLIS) {
-      throw badRequest('invalid-pull', 'after must be a time in epoch ms');
-    }
-    return {
-      mode: 'since',
-      after: body.after,
-      cursor: decodeCursor(body.cursor, 's') as SinceCursor | null,
-    };
+export function readSince(
+  body: Record<string, unknown>,
+): Extract<PullRequest, { mode: 'since' }> {
+  if (!isCount(body.after) || body.after > MAX_MILLIS) {
+    throw badRequest('invalid-pull', 'after must be a time in epoch ms');
   }
+  return {
+    mode: 'since',
+    after: body.after,
+    cursor: decodeCursor(body.cursor, 's') as SinceCursor | null,
+  };
+}
+
+function readPull(body: Record<string, unknown>, byIds: boolean): PullRequest {
+  if (body.mode === 'since') return readSince(body);
   if (body.mode === 'all') {
     return { mode: 'all', cursor: decodeCursor(body.cursor, 'a') as AllCursor | null };
   }
@@ -373,7 +376,7 @@ const readTimeOf = (time: Timestamp | undefined) =>
  * order asked, missing ones left out. Records are never filtered: the browser decides what it
  * can read.
  */
-async function pull(
+export async function pull(
   ctx: CloudContext<'required'>,
   collection: CollectionReference,
   request: PullRequest,
@@ -423,7 +426,12 @@ async function pull(
   }
   if (request.mode === 'all' && request.cursor)
     query = query.startAfter(request.cursor.id);
-  const snapshot = await ctx.fs.query(query, { limit: pageSize, maxDocBytes });
+  const snapshot = await ctx.fs.query(query, {
+    limit: pageSize,
+    maxDocBytes,
+    // A single contiguous range ordered by syncedAt and __name__.
+    indexEntryBatches: request.mode === 'since' ? Math.ceil(pageSize / 1000) : 0,
+  });
   const docs = snapshot.docs.map(toRawDoc);
   const kept = fitting(docs, budget);
   const last = snapshot.docs[kept - 1];
@@ -452,7 +460,7 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function inTransaction<T>(
   ctx: CloudContext<'required'>,
   run: (transaction: MeteredTransaction) => Promise<T>,
-  bounds: { maxReads: number; maxWrites: number },
+  bounds: { maxReads: number; maxWrites: number; reserveWritesOnCommit?: boolean },
 ) {
   for (let tries = 1; ; tries += 1) {
     try {
@@ -464,21 +472,6 @@ async function inTransaction<T>(
     }
   }
 }
-
-/**
- * Marks these kinds changed after writes that each committed on their own. The records are
- * stored either way: when this fails, other pages see them at their next load instead.
- */
-async function markChanged(ctx: CloudContext<'required'>, kinds: SyncKind[]) {
-  try {
-    await bumpSyncMarker(ctx.fs, ctx.uid, kinds);
-  } catch (error) {
-    console.warn('[cloud] sync marker not moved', describeErrorForLog(error));
-  }
-}
-
-const failure = <T>(outcome: PromiseSettledResult<T>): outcome is PromiseRejectedResult =>
-  outcome.status === 'rejected';
 
 async function pushAttempts(ctx: CloudContext<'required'>, req: NextApiRequest) {
   const items = jsonBody(req).attempts;
@@ -497,40 +490,38 @@ async function pushAttempts(ctx: CloudContext<'required'>, req: NextApiRequest) 
     if (!problem) accepted.set(id, item as Record<string, unknown>);
   }
   if (!accepted.size) return { results };
-  // One read of the log: a copy of a deleted record is refused, and the device that sent it
-  // drops it instead of sending it again.
-  const log = await ctx.fs.getDoc(deletionLogRef(ctx.db, ctx.uid), LEGACY_READ);
-  const logged = new Set(log.exists ? parseDeletionLog(log.data()) : []);
   const attempts = attemptsOf(ctx.db, ctx.uid);
-  const writes = [...accepted].filter(([id]) => !logged.has(id));
-  // Each its own commit, so each gets its own syncedAt: one shared time would make every read
-  // from that time on read the whole batch again. Each field sent replaces the stored one whole
-  // (a field it leaves out, such as a missing year, stays as the old tabs' merge kept it): a
-  // merge would add every answers key to the ones stored, and the same id sent again with new
-  // keys would grow the record past what its reads reserve, up to Firestore's 1 MiB.
-  const outcomes = await Promise.allSettled(
-    writes.map(([id, attempt]) =>
-      ctx.fs.set(
-        attempts.doc(id),
-        { ...attempt, syncedAt: FieldValue.serverTimestamp() },
-        { mergeFields: [...Object.keys(attempt), 'syncedAt'] },
-      ),
-    ),
+  const candidates = [...accepted].map(([id, attempt]) => ({
+    ref: attempts.doc(id),
+    data: { ...attempt, syncedAt: FieldValue.serverTimestamp() },
+  }));
+  const maxWrites = candidates.reduce(
+    (units, { ref, data }) => units + sizeUnits(documentBytes(ref.path, data)),
+    1,
   );
-  if (outcomes.some((outcome) => outcome.status === 'fulfilled')) {
-    await markChanged(ctx, ['attempts']);
-  }
-  // The browser sends what failed again; the records written meanwhile are written again, as
-  // they were.
-  const failed = outcomes.find(failure);
-  if (failed) throw failed.reason;
-  return {
-    results: results.map((result) =>
-      result.status === 'written' && logged.has(result.id)
-        ? { id: result.id, status: 'deleted' as const }
-        : result,
-    ),
-  };
+  return inTransaction(
+    ctx,
+    async (transaction) => {
+      // A competing delete changes this log in the same commit as the deletion. Firestore
+      // serializes the two transactions so a late upload cannot resurrect a deleted attempt.
+      const log = await transaction.get(deletionLogRef(ctx.db, ctx.uid), LEGACY_READ);
+      const logged = new Set(parseDeletionLog(log.data()));
+      const writes = candidates.filter(({ ref }) => !logged.has(ref.id));
+      for (const { ref, data } of writes) {
+        // Replace the answers map as a whole, retaining omitted fields such as an older year.
+        transaction.set(ref, data, { mergeFields: Object.keys(data) });
+      }
+      if (writes.length) bumpSyncMarker(transaction, ctx.uid, ['attempts']);
+      return {
+        results: results.map((result) =>
+          result.status === 'written' && logged.has(result.id)
+            ? { id: result.id, status: 'deleted' as const }
+            : result,
+        ),
+      };
+    },
+    { maxReads: LEGACY_UNITS, maxWrites, reserveWritesOnCommit: true },
+  );
 }
 
 /**
@@ -595,10 +586,7 @@ interface Note {
   updatedAt: string;
 }
 
-/**
- * Each note in its own transaction: the newest version by updatedAt stays, whichever device
- * sends last. A later one on the server comes back as kept-newer for the sender to adopt.
- */
+/** Resolve note versions and move their sync marker in the same bounded commit. */
 async function pushNotes(ctx: CloudContext<'required'>, req: NextApiRequest) {
   const items = jsonBody(req).notes;
   const max = SYNC_RECORD_LIMITS.notesPerPush;
@@ -622,56 +610,54 @@ async function pushNotes(ctx: CloudContext<'required'>, req: NextApiRequest) {
     seen.add(questionId);
     accepted.push({ index, note: item as unknown as Note });
   });
+  if (!accepted.length) return { results };
   const notes = notesOf(ctx.db, ctx.uid);
-  const outcomes = await Promise.allSettled(
-    accepted.map(({ note }) =>
-      inTransaction(
-        ctx,
-        async (transaction) => {
-          const ref = notes.doc(note.questionId);
-          const snapshot = await transaction.get(ref, { maxDocBytes: NOTE_DOC_BYTES });
-          const stored = snapshot.data();
-          const storedVersion =
-            typeof stored?.updatedAt === 'string' ? stored.updatedAt : '';
-          if (snapshot.exists && storedVersion > note.updatedAt) {
-            return { kept: toRawDoc(snapshot), wrote: false };
-          }
-          // The same version again, as when an answer was lost on the way: stored already.
-          if (
-            snapshot.exists &&
-            storedVersion === note.updatedAt &&
-            stored?.content === note.content &&
-            stored?.questionId === note.questionId
-          ) {
-            return { kept: null, wrote: false };
-          }
-          transaction.set(ref, {
-            questionId: note.questionId,
-            content: note.content,
-            updatedAt: note.updatedAt,
-            syncedAt: FieldValue.serverTimestamp(),
-          });
-          return { kept: null, wrote: true };
-        },
-        { maxReads: NOTE_UNITS, maxWrites: NOTE_UNITS },
-      ),
-    ),
+  const candidates = accepted.map(({ index, note }) => ({
+    index,
+    ref: notes.doc(note.questionId),
+    data: { ...note, syncedAt: FieldValue.serverTimestamp() },
+  }));
+  const refs = candidates.map(({ ref }) => ref);
+  // A new document consumes its submitted size. Replacing one may cost less after the read.
+  const maxWrites = candidates.reduce(
+    (units, { ref, data }) => units + sizeUnits(documentBytes(ref.path, data)),
+    1, // One marker when anything changed.
   );
-  if (outcomes.some((outcome) => outcome.status === 'fulfilled' && outcome.value.wrote)) {
-    await markChanged(ctx, ['notes']);
-  }
-  const failed = outcomes.find(failure);
-  if (failed) throw failed.reason;
-  outcomes.forEach((outcome, position) => {
-    if (outcome.status !== 'fulfilled' || !outcome.value.kept) return;
-    const { index, note } = accepted[position];
-    results[index] = {
-      questionId: note.questionId,
-      status: 'kept-newer',
-      server: outcome.value.kept,
-    };
-  });
-  return { results };
+  return inTransaction(
+    ctx,
+    async (transaction) => {
+      const snapshots = await transaction.getAll([...refs], {
+        maxDocBytes: NOTE_DOC_BYTES,
+      });
+      // A retry compares fresh snapshots and must not retain decisions from the aborted attempt.
+      const resolved = [...results];
+      let changed = false;
+      candidates.forEach(({ index, ref, data }, position) => {
+        const snapshot = snapshots[position];
+        const stored = snapshot.data();
+        const version = typeof stored?.updatedAt === 'string' ? stored.updatedAt : '';
+        if (version > data.updatedAt) {
+          resolved[index] = {
+            questionId: data.questionId,
+            status: 'kept-newer',
+            server: toRawDoc(snapshot),
+          };
+          return;
+        }
+        if (
+          version === data.updatedAt &&
+          stored?.content === data.content &&
+          stored?.questionId === data.questionId
+        )
+          return;
+        transaction.set(ref, data);
+        changed = true;
+      });
+      if (changed) bumpSyncMarker(transaction, ctx.uid, ['notes']);
+      return { results: resolved };
+    },
+    { maxReads: candidates.length * NOTE_UNITS, maxWrites, reserveWritesOnCommit: true },
+  );
 }
 
 async function readDifficult(ctx: CloudContext<'required'>) {

@@ -49,7 +49,8 @@ async function listAnnouncements(
       : collection.where('status', 'in', [...stages])
   )
     .where('expiresAt', '>', Timestamp.fromMillis(ctx.now.getTime()))
-    .orderBy('expiresAt', 'asc');
+    .orderBy('expiresAt', 'asc')
+    .select('status', 'expiresAt', 'message');
   const snapshot = await ctx.fs.query(query, {
     limit: ANNOUNCEMENT_LIST_LIMIT,
     ...ANNOUNCEMENT,

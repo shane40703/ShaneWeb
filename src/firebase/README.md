@@ -45,7 +45,7 @@ NEXT_PUBLIC_FIREBASE_APP_ID=...
 | `FIREBASE_SERVICE_ACCOUNT_KEY` | — | 服務帳戶金鑰：整份 JSON，或先轉成 base64。沒有設定時 `/api/cloud` 一律回 503，網站其他部分照常。 |
 | `CLOUD_DAILY_READ_LIMIT`、`CLOUD_DAILY_WRITE_LIMIT` | 500000、100000 | 全站每天最多讀取、寫入（含刪除）Firestore 幾次（第 3 節）。設 0 以外的值時，讀取不要低於約 5000、寫入約 500：一次載入同時先扣約 4900 讀，寫入要放得下最大的一次上傳。這只夠一個執行個體：它服務過一次載入後手上約留 6400 讀，別的執行個體當天就租不到；每多一個同時在跑、或當天被回收的執行個體，約多要 6500 讀（兩個約 12000）。 |
 | `CLOUD_ACCOUNT_DAILY_READ_LIMIT`、`CLOUD_ACCOUNT_DAILY_WRITE_LIMIT` | 20000、5000 | 每個帳號每天的上限，每個伺服器執行個體各自計算。每個請求先扣掉最多可能花的量、做完退回，所以讀取不要低於約 5000、寫入約 500（作答紀錄一頁先扣 1700，載入時跟進度一頁的 1280 等讀取同時進行），否則那些讀取每次都會被擋。每個分頁載入時各自先扣約 5000，所以 20000 放得下同時載入的四個分頁（這個帳號當天在那個執行個體上還沒用多少時）；同時開更多分頁時，部分分頁顯示「同步暫停」，訊息跟全站額度用完時一樣（時間是重置時間），但約 30 分鐘內就自己再試。 |
-| `CLOUD_IP_DAILY_READ_LIMIT`、`CLOUD_IP_DAILY_WRITE_LIMIT` | 20000、2000 | 不需登入的請求（討論區與公告的讀取、公告已讀回條）每個 IP 每天的上限（IPv6 以 /64 計），每個執行個體各自計算。讀取不要低於約 1200：一頁討論區先扣 600，跟一題的回覆與讚（一次最多先扣 500）可能同時進行。 |
+| `CLOUD_IP_DAILY_READ_LIMIT`、`CLOUD_IP_DAILY_WRITE_LIMIT` | 20000、2000 | 不需登入的請求（討論區與公告的讀取、公告已讀回條）每個 IP 每天的上限（IPv6 以 /64 計），每個執行個體各自計算。每次讀取先預留一頁的最大用量，熱門題目與同 IP 的其他訪客可能同時取頁。 |
 | `CLOUD_IP_ANON_PER_MINUTE`、`CLOUD_IP_AUTH_PER_MINUTE` | 120、600 | 每個 IP 每分鐘的請求數：不需登入的 API、需要登入的 API，每個執行個體各自計算。同一分鐘超過 1 萬個位址時，新來的位址改依網段（IPv6 /48、IPv4 /24）共用一份。 |
 
 - 金鑰從 Firebase Console → 專案設定 → 服務帳戶 → 產生新的私密金鑰取得。只放在 Vercel 的 Production 環境變數；不要放進 `.env.local`，也不要 commit（`.gitignore` 擋下常見的金鑰檔名）。外洩等於整個資料庫外洩，要定期更換。
@@ -56,7 +56,7 @@ NEXT_PUBLIC_FIREBASE_APP_ID=...
 
 這是 Firestore 費用的硬上限，誤差是 0（前提是第 5 節第 8 步清掉直連時期寫入的超大文件）：
 
-- **用量帳本** `usageLedger/{太平洋時間的日期}`：每個伺服器執行個體用交易向帳本「租」一批額度（先租 100 次讀取、20 次寫入，用得快就加倍，最多一次 2 萬讀、4 千寫），在手上扣用；每次操作先扣掉最多可能花的量，做完再還回沒用到的。一天租出的總數永遠不超過上限，帳本自己的讀寫（每次租用 2 讀 1 寫）也算在內；執行個體被回收時手上沒用完的額度當作用掉（做完退回的額度留在手上給下一個請求用，所以手上的量是它最近同時保留過的量，加上最後一次多租的部分：服務過一次登入後的載入約 6400 讀，兩個人同時載入約 16000；討論區的一次瀏覽約 600–1300 讀，好幾個同時讀時幾千）。所以 Firestore 的實際用量 ≤ 租出的總數 ≤ 上限。租用的交易結果不明而重試時，已經寫進去的那次也算，只會多記、不會少記。
+- **用量帳本** `usageLedger/{太平洋時間的日期}`：每個伺服器執行個體用交易向帳本「租」一批額度（先租 100 次讀取、20 次寫入，用得快就加倍，最多一次 2 萬讀、4 千寫），在手上扣用；每次操作先扣掉最多可能花的量，做完再還回沒用到的。一天租出的總數永遠不超過上限，帳本自己的讀寫（每次租用 2 讀 1 寫）也算在內；執行個體被回收時手上沒用完的額度當作用掉（做完退回的額度留在手上給下一個請求用，所以手上的量是它最近同時保留過的量，加上最後一次多租的部分：服務過一次登入後的載入約 6400 讀，兩個人同時載入約 16000；討論區依實際請求的投稿、題號標記、回覆頁分別預留）。所以 Firestore 的實際用量 ≤ 租出的總數 ≤ 上限。租用的交易結果不明而重試時，已經寫進去的那次也算，只會多記、不會少記。
 - **依大小計**：一份 4 KB 以內的文件讀或寫一次算 1 次，更大的每 4 KB 多算 1 次（`SIZE_UNIT_BYTES`）。Firestore 還依位元組收傳輸費（伺服器在 Vercel，讀到的都算傳出 Google Cloud）和儲存費，這樣上限也管住它們。改寫交易裡先讀過的同一份文件時，只算它變大的部分（至少 1 次），跟 Firestore 一樣每次寫入算 1 次，所以常改寫的大文件（未完成作答進度）每次只算 1 次。
 - **讀取先保留最多可能的量**：查詢先保留「`limit` 份 × 那種文件最大的大小」，讀完依實際大小更正；單份讀取（介面偏好、難題標記、刪除紀錄、進度、單則投稿）一律保留 Firestore 的上限 1 MiB，因為舊規則沒有限制它們的大小。只有清單讀取（作答紀錄、投稿、回覆）讀到直連時期寫入、比伺服器上限還大的舊文件時會超出：超出的部分在回應送出前就記進帳本（帳本 3 秒內記不完時先回應，由同一個執行個體下一次租用記帳），必要時超過當天上限，讓所有執行個體停止租用；所以超出的量最多是那一刻同時在讀的那幾次（帳本慢、執行個體又剛好被回收時更多）。第 5 節第 8 步清掉這些文件之後就不會再有。
 - **每種額度的最後 1%**（最多 2,000 次租用的量：預設 4,000 讀、1,000 寫）只給帳本記錄租用（`leaseReserve`），所以寫入用完時讀取照常。反過來不成立：讀取用完時，除了介面偏好，所有上傳與發文也要先讀，所以也停。
@@ -90,7 +90,7 @@ NEXT_PUBLIC_FIREBASE_APP_ID=...
 2. Vercel 的 Environment Variables 加入 `FIREBASE_SERVICE_ACCOUNT_KEY`，**只勾 Production**。下載的 JSON 檔先放在專案資料夾以外的安全位置，第 8 步還要用一次。
 3. Vercel 專案設定 → Functions → 區域：設在 Firestore 資料庫附近（第 1 節記下的位置）。每次同步都多一趟 Vercel 到 Firestore 的往返，離得遠會變慢。
 4. Vercel Firewall 加兩條規則：`/api/cloud/*` 帶查詢字串就拒絕；`/api/*` 每個 IP 每分鐘限流（例如 300 次）。每條規則按 Save Rule 存好後，還要按右上的 Review Changes，再按 Publish 才生效。Vercel 的 Query 條件要指定參數名稱，找不到「任何查詢字串」的寫法時，第一條可以不加：伺服器在碰 Firestore 之前就拒絕這種網址，少了它只是每次多執行一次函式，費用在 Vercel 的花費上限內。伺服器自己也拒絕帶查詢字串或編碼過的快取網址（`npm run test:api-smoke` 在本機的 Next 伺服器上檢查），WAF 讓這些請求連函式都不必執行，也讓單一來源比較難用光全站的每日額度。
-5. 部署網站到 Production。部署後確認登入、同步、討論區、公告都正常，Vercel 的函式 log 沒有 `[cloud]` 錯誤（Spark 當天的免費額度用完時也會有，那不是新版壞了，見第 8 步）。這時舊規則還在，有問題可以直接用 Vercel 的 Instant Rollback 回到舊版。
+5. 先執行 `firebase deploy --only firestore:indexes --project shaneweb`，保留專案已有的索引。確認討論區的複合索引已啟用後，部署網站到 Production。部署後確認登入、同步、討論區、公告都正常，Vercel 的函式 log 沒有 `[cloud]` 錯誤（Spark 當天的免費額度用完時也會有，那不是新版壞了，見第 8 步）。這時舊規則還在，有問題可以直接用 Vercel 的 Instant Rollback 回到舊版。
 6. 等 1–2 天，讓還開著的舊版分頁都重新整理過。
 7. 發布全部拒絕的規則，Firestore 和 Storage 分兩次下指令：
    1. `firebase deploy --only firestore:rules,firestore:indexes --project shaneweb`，然後在 Firebase Console → Firestore Database → 規則確認已經是全部拒絕。CLI 列出「defined in your project but are not present in your firestore indexes file」的索引或 field overrides（單一欄位的索引設定）時，會分兩次問要不要刪除，兩次都回答 N（直接按 Enter 就是 N）：留著不影響新版，回到舊版時可能還用得到；不要加 `--force`。從這裡開始直連 Firestore 被擋住，用量帳本就是上限。索引那部分讓沒有查詢用到的大欄位不建索引（作答紀錄的每題作答與題號清單、筆記與投稿內文等），省下索引的儲存費。
@@ -105,7 +105,7 @@ NEXT_PUBLIC_FIREBASE_APP_ID=...
 
 - **第 7 步的順序跟平常相反。** 平常先發布規則再部署網站；這次規則會拒絕所有直連，要等網站全部改用 API、舊分頁都換掉之後才能發布。先發布的話，還在跑舊程式的分頁無法同步，也讀不到討論區和公告。
 - **第 7 步之後要回到舊版**：已經升了 Blaze 的話，舊規則等於沒有上限，先在 Firebase Console 把方案改回 Spark。依 Firebase 文件，這樣降級不刪資料：Storage 的檔案還在，只是讀不到；Firestore 回到每天的免費額度（當天在 Blaze 上已經用掉的讀取算不算進去，文件沒有說明；算的話，雲端功能可能停到 16:00）。開始前用 `git status firestore.rules storage.rules` 確認這兩個檔案沒有還沒 commit 的修改（下面的 `git show … >` 和最後的 `git checkout` 會直接蓋掉它們），然後把舊規則寫回檔案並發布：`git show 09cbca4e:firestore.rules > firestore.rules`、`git show 09cbca4e:storage.rules > storage.rules`，再 `firebase deploy --only firestore:rules --project shaneweb` 與 `firebase deploy --only storage --project shaneweb`（Storage 這一步在 Spark 上失敗也沒關係，Spark 本來就存取不到 bucket）；接著 Rollback 網站，最後 `git checkout firestore.rules storage.rules`。順序跟上線時相反：先規則、再網站。之後檔案裡又是全部拒絕的規則，所以回到舊版期間不要再發布規則：要部署索引只用 `firebase deploy --only firestore:indexes --project shaneweb`，不要用第 7 步那行、`--only firestore` 或不加 `--only`，否則全部拒絕的規則會再上線，舊版網站就無法同步、讀不到討論區。
-- `firestore.indexes.json` 要保持部署（`firebase deploy --only firestore:indexes --project shaneweb`）：伺服器的公告查詢需要 `pushMessages` 的複合索引；`fieldOverrides` 讓沒有任何查詢（新舊版程式都一樣）用到的大欄位不建單欄位索引。以後要用這些欄位查詢，先把對應的例外拿掉。
+- `firestore.indexes.json` 要保持部署（`firebase deploy --only firestore:indexes --project shaneweb`）：公告查詢使用 `pushMessages` 複合索引。熱門題目的投稿分頁使用 `discussionPosts(questionId ASC, createdAt DESC)`，請在發布新版網站前確認這個索引已啟用；`fieldOverrides` 讓沒有任何查詢（新舊版程式都一樣）用到的大欄位不建單欄位索引。以後要用這些欄位查詢，先把對應的例外拿掉。
 
 ## 6. 設定網域
 

@@ -172,7 +172,12 @@ describe('cloud router', () => {
       discussionRoutes.map(({ path, route }) => `${route.methods.join(',')} ${path}`),
     ).toEqual([
       'GET /discussions/paper/:subject/:year',
+      'GET /discussions/paper/:subject/:year/markers/:cursor',
+      'GET /discussions/question/:questionId/posts',
+      'GET /discussions/question/:questionId/posts/page/:cursor',
       'GET /discussions/question/:questionId/reactions',
+      'GET /discussions/question/:questionId/posts/:postId/reactions',
+      'GET /discussions/question/:questionId/posts/:postId/reactions/:cursor',
       'POST /discussions/my-reports',
       'POST /discussions/posts',
       'POST /discussions/share',

@@ -31,7 +31,19 @@ export interface SharedDiscussionPost extends DiscussionPost {
   authorId?: string;
   authorName?: string;
   likedByCurrentUser?: boolean;
+  hasOlderReplies?: boolean;
+  reactionsReady?: boolean;
+  viewerReady?: boolean;
+  likesLimited?: boolean;
   ownedByCurrentUser?: boolean;
+}
+
+/** A single CDN-safe spelling, including for IDs created outside the app's auto-ID writer. */
+export function discussionDocumentSegment(id: string) {
+  // /posts/page/:cursor is a sibling route of /posts/:postId/reactions.
+  if (id !== 'page' && /^[A-Za-z0-9_-]{1,128}$/.test(id)) return id;
+  return '~' + btoa(String.fromCharCode(...new TextEncoder().encode(id)))
+    .replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
 /** A post as the API sends it: what a reader takes from the document, without reactions. */

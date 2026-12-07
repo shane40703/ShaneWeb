@@ -20,6 +20,7 @@ import {
   normalizeDiscussionContent,
   parseDiscussionPostDto,
   parseDiscussionReplyDto,
+  discussionDocumentSegment,
   sortNewestFirst,
   sortOldestFirst,
   type DiscussionPostDto,
@@ -91,7 +92,7 @@ const OVERLAY_TTL_MS = 8 * 60_000;
 const OVERLAY_STORAGE_KEY = 'shaneweb:discussion-overlay';
 /** A spent budget without a reset time, or Firestore's own quota, is tried again after this. */
 const DEFAULT_PAUSE_MS = 5 * 60_000;
-const MY_REPORTS_BATCH = 50;
+const AUTOMATIC_REACTION_POSTS = 3;
 
 const subscribeToNothing = () => () => undefined;
 const assumeRunning = () => false;
@@ -409,10 +410,13 @@ interface PaperRead {
   byQuestion: ReadonlyMap<string, readonly SharedDiscussionPost[]>;
   /** The read as text, so an answer that changes nothing keeps the read as it is. */
   key: string;
+  nextCursor: string | null;
+  incompleteFrom: string | null;
+  legacy: boolean;
 }
 
 interface PaperEntry {
-  /** The last good read: complete for the paper, possibly stale. */
+  /** The last successful first page for this paper or question. */
   read: PaperRead | null;
   /** When the last good read arrived, and when a read last started. */
   fetchedAt: number;
@@ -424,6 +428,25 @@ interface PaperEntry {
 }
 
 const papers = new Map<string, PaperEntry>();
+const MAX_IDLE_PAGES = 32;
+// The serialized comparison key covers all retained text, including long legacy image URLs.
+const MAX_IDLE_PAGE_CHARACTERS = 2 * 1024 * 1024;
+
+function trimIdlePages() {
+  let pagesLeft = MAX_IDLE_PAGES;
+  let charactersLeft = MAX_IDLE_PAGE_CHARACTERS;
+  // paperEntry moves each accessed page to the end. Keep the most recently used idle pages.
+  for (const [prefix, entry] of [...papers].reverse()) {
+    if (entry.listeners.size || entry.request) continue;
+    const characters = entry.read?.key.length ?? 0;
+    if (pagesLeft === 0 || characters > charactersLeft) {
+      papers.delete(prefix);
+    } else {
+      pagesLeft--;
+      charactersLeft -= characters;
+    }
+  }
+}
 
 /** The words for the last failed read of the paper. */
 const failureOf = (prefix: string | null) =>
@@ -431,7 +454,9 @@ const failureOf = (prefix: string | null) =>
 
 function paperEntry(prefix: string) {
   let entry = papers.get(prefix);
-  if (!entry) {
+  if (entry) {
+    papers.delete(prefix);
+  } else {
     entry = {
       read: null,
       fetchedAt: -Infinity,
@@ -440,8 +465,8 @@ function paperEntry(prefix: string) {
       failure: '',
       listeners: new Set(),
     };
-    papers.set(prefix, entry);
   }
+  papers.set(prefix, entry);
   return entry;
 }
 
@@ -453,12 +478,32 @@ function unreadable() {
   });
 }
 
-function readPaper(answer: unknown, previous: PaperRead | null): PaperRead {
-  const { questionIds, posts } =
-    answer && typeof answer === 'object'
-      ? (answer as { questionIds?: unknown; posts?: unknown })
-      : {};
-  if (!Array.isArray(questionIds) || !Array.isArray(posts)) throw unreadable();
+function readPage(answer: unknown, previous: PaperRead | null, scope: string): PaperRead {
+  if (!answer || typeof answer !== 'object') throw unreadable();
+  const data = answer as Record<string, unknown>;
+  const isQuestion = discussionPaperOf(scope) !== null;
+  const posts = scope === 'markers' ? [] : data.posts;
+  const questionIds = isQuestion ? [scope] : data.questionIds;
+  if (
+    !Array.isArray(questionIds) ||
+    !Array.isArray(posts) ||
+    (isQuestion && data.questionId !== scope)
+  )
+    throw unreadable();
+  if (
+    data.nextCursor != null &&
+    (typeof data.nextCursor !== 'string' || !data.nextCursor)
+  )
+    throw unreadable();
+  const nextCursor = typeof data.nextCursor === 'string' ? data.nextCursor : null;
+  // Old deployments omit nextCursor altogether. A continuation without a frontier
+  // makes every question uncertain until its own route answers.
+  const incompleteFrom = nextCursor
+    ? typeof data.incompleteFrom === 'string'
+      ? data.incompleteFrom
+      : ''
+    : null;
+  const legacy = data.legacy === true;
   const ids = [
     ...new Set(questionIds.filter((id): id is string => typeof id === 'string')),
   ];
@@ -468,7 +513,7 @@ function readPaper(answer: unknown, previous: PaperRead | null): PaperRead {
       return read ? [read] : [];
     }),
   );
-  const key = JSON.stringify([ids, parsed]);
+  const key = JSON.stringify([ids, parsed, nextCursor, incompleteFrom, legacy]);
   if (previous?.key === key) return previous;
   const byQuestion = new Map<string, SharedDiscussionPost[]>();
   for (const post of parsed) {
@@ -476,24 +521,26 @@ function readPaper(answer: unknown, previous: PaperRead | null): PaperRead {
     if (list) list.push(post);
     else byQuestion.set(post.questionId, [post]);
   }
-  return { questionIds: ids, byQuestion, key };
+  return { questionIds: ids, byQuestion, key, nextCursor, incompleteFrom, legacy };
+}
+
+function readPath(resource: string) {
+  if (discussionPaperOf(resource)) return '/discussions/question/' + resource + '/posts';
+  const paper = discussionPaperOfPrefix(resource);
+  return paper ? '/discussions/paper/' + paper.subject + '/' + paper.year : null;
 }
 
 /** Reads the paper; a read already on its way is shared. Fails as cloudFetch does. */
 function fetchPaper(prefix: string): Promise<PaperRead> {
   const entry = paperEntry(prefix);
   if (entry.request) return entry.request;
-  const paper = discussionPaperOfPrefix(prefix);
-  if (!paper) {
-    return Promise.reject(
-      new CloudApiError({ code: 'not-found', message: 'Not a catalog paper' }),
-    );
-  }
+  const path = readPath(prefix);
+  if (!path) return Promise.reject(unreadable());
   entry.askedAt = Date.now();
-  const request = cloudFetch<unknown>(`/discussions/paper/${paper.subject}/${paper.year}`)
+  const request = cloudFetch<unknown>(path)
     .then(
       (answer) => {
-        const read = readPaper(answer, entry.read);
+        const read = readPage(answer, entry.read, prefix);
         entry.read = read;
         entry.fetchedAt = Date.now();
         entry.failure = '';
@@ -508,6 +555,7 @@ function fetchPaper(prefix: string): Promise<PaperRead> {
     .finally(() => {
       if (entry.request === request) entry.request = null;
       entry.listeners.forEach((listener) => listener());
+      trimIdlePages();
     });
   entry.request = request;
   // Whoever asked handles the failure; this only keeps it from being reported as unhandled.
@@ -533,6 +581,7 @@ function usePaperCopy(prefix: string | null) {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+        trimIdlePages();
       };
     },
     [prefix],
@@ -542,6 +591,63 @@ function usePaperCopy(prefix: string | null) {
     [prefix],
   );
   return useSyncExternalStore(subscribe, snapshot, nothing);
+}
+
+/** Fetch one continuation only on explicit request. Each continuation belongs to its
+ * exact first page. A refresh with a different head or a different question discards it. */
+function useExtraPages(
+  resource: string | null,
+  head: PaperRead | null,
+  kind: 'markers' | 'posts',
+) {
+  const [tail, setTail] = useState<{
+    head: PaperRead;
+    pages: PaperRead[];
+    busy: boolean;
+    error: string;
+  } | null>(null);
+  const pending = useRef<PaperRead | null>(null);
+  const current = tail?.head === head ? tail : null;
+  const last = current?.pages.at(-1) ?? head;
+  const cursor = last?.nextCursor ?? null;
+  const load = async (restart = false) => {
+    const next = restart ? head?.nextCursor : cursor;
+    if (!resource || !next || !head || pending.current === head) return;
+    const path = readPath(resource);
+    if (!path) return;
+    pending.current = head;
+    const pages = restart ? [] : (current?.pages ?? []);
+    setTail({ head, pages, busy: true, error: '' });
+    try {
+      const data = await cloudFetch<unknown>(
+        path + (kind === 'markers' ? '/markers/' : '/page/') + next,
+      );
+      const page = readPage(data, null, kind === 'markers' ? 'markers' : resource);
+      if (page.nextCursor === next) throw unreadable();
+      setTail((old) =>
+        old?.head === head
+          ? { head, pages: [...pages, page], busy: false, error: '' }
+          : old,
+      );
+    } catch (error) {
+      noteFailure(error);
+      setTail((old) =>
+        old?.head === head
+          ? { head, pages, busy: false, error: readFailureOf(error) }
+          : old,
+      );
+    } finally {
+      if (pending.current === head) pending.current = null;
+    }
+  };
+  return {
+    pages: current?.pages,
+    load,
+    hasMore: Boolean(cursor),
+    legacy: last?.legacy ?? false,
+    loading: current?.busy ?? false,
+    error: current?.error ?? '',
+  };
 }
 
 const NO_POSTS: SharedDiscussionPost[] = [];
@@ -600,18 +706,9 @@ function mergePaper(read: PaperRead | null, current: Overlay, prefix: string | n
 }
 
 /**
- * One paper's shared posts. `prefix` is the paper's id prefix: the API reads the posts of the
- * paper's questions alone, so opening a paper costs its posts and not everyone's.
- * `questionIds` says which questions have shared content, for its tiles; `posts` holds each
- * question's posts, so the question on screen needs no read of its own (useSharedDiscussions'
- * `paper`). Every paper shown is read anew, back from its overview too, and again when the tab
- * comes back; while `poll` is on (討論區 open) every minute the tab is visible.
- * `ready` once there is something to show: this page's earlier read of the paper, a new read,
- * or a failure. `settled` once the new read has answered or failed: before that, the earlier
- * read may be stale, so it shows its posts but cannot say a question has none. `failed` once
- * the new read has failed: the earlier read stays on screen, possibly stale, and still cannot
- * say a question has none (useSharedDiscussions then says the failure for such a question).
- * `error` if it failed with no read to show at all.
+ * Share a bounded preview between the question and the tiles. The first unconsumed question
+ * marks the start of uncertain coverage. Additional marker pages contain only question IDs.
+ * A stale preview can show known posts while a fresh read settles.
  */
 export function usePaperDiscussions(
   prefix: string | null,
@@ -700,20 +797,30 @@ export function usePaperDiscussions(
     () => mergePaper(copy, overlay, readPrefix),
     [copy, overlay, readPrefix],
   );
+  const markers = useExtraPages(readPrefix, copy, 'markers');
   const questionIds = useMemo(
     () =>
       new Set(
         enabled
-          ? merged.questionIds
+          ? [
+              ...merged.questionIds,
+              ...(markers.pages ?? []).flatMap((page) => page.questionIds),
+            ]
           : state.discussionPosts.map((post) => post.questionId),
       ),
-    [enabled, merged.questionIds, state.discussionPosts],
+    [enabled, merged.questionIds, markers.pages, state.discussionPosts],
   );
   const reading = readPrefix !== null;
   const settled = !reading || settledPrefix === prefix;
   const failed = reading && failedPrefix === prefix;
   return {
     questionIds,
+    incompleteFrom: copy?.incompleteFrom ?? null,
+    hasMoreMarkers: markers.hasMore,
+    loadMoreMarkers: markers.load,
+    canRefreshMarkers: !markers.hasMore && Boolean(markers.pages?.length),
+    loadingMoreMarkers: markers.loading,
+    markerError: markers.error,
     posts: merged.posts as ReadonlyMap<string, SharedDiscussionPost[]>,
     ready: !reading || settled || copy !== null,
     settled,
@@ -725,53 +832,57 @@ export function usePaperDiscussions(
 /** A paper's read, as usePaperDiscussions gives it to the questions of that paper. */
 export type PaperDiscussions = Pick<
   ReturnType<typeof usePaperDiscussions>,
-  'posts' | 'ready' | 'settled' | 'failed' | 'error'
+  'posts' | 'ready' | 'settled' | 'failed' | 'error' | 'incompleteFrom'
 >;
 
 // ---- Reactions: replies and likes of one question's posts ----
 
-interface ReactionsRead {
-  questionId: string;
-  byPost: Readonly<Record<string, { replies: DiscussionReplyDto[]; likedBy: string[] }>>;
-  key: string;
+interface ReplyPage {
+  replies: DiscussionReplyDto[];
+  nextCursor: string | null;
 }
 
-function readReactions(questionId: string, answer: unknown): ReactionsRead {
-  const reactions =
-    answer && typeof answer === 'object'
-      ? (answer as { reactions?: unknown }).reactions
-      : undefined;
-  if (!reactions || typeof reactions !== 'object' || Array.isArray(reactions)) {
+interface PostReactions extends ReplyPage {
+  head: ReplyPage;
+  likes: number;
+  likesLimited: boolean;
+}
+
+function reactionsPath(questionId: string, postId: string) {
+  return `/discussions/question/${questionId}/posts/${discussionDocumentSegment(postId)}/reactions`;
+}
+
+function parseReplyPage(postId: string, value: unknown): ReplyPage {
+  const row = value as Record<string, unknown> | null;
+  if (
+    !row ||
+    row.postId !== postId ||
+    !Array.isArray(row.replies) ||
+    !(
+      row.nextCursor === null ||
+      (typeof row.nextCursor === 'string' &&
+        /^[A-Za-z0-9_~-][A-Za-z0-9._~-]*$/.test(row.nextCursor))
+    )
+  )
     throw unreadable();
-  }
-  const byPost: Record<string, { replies: DiscussionReplyDto[]; likedBy: string[] }> = {};
-  for (const [postId, value] of Object.entries(reactions as Record<string, unknown>)) {
-    const { replies, likedBy } =
-      value && typeof value === 'object'
-        ? (value as { replies?: unknown; likedBy?: unknown })
-        : {};
-    byPost[postId] = {
-      replies: sortOldestFirst(
-        (Array.isArray(replies) ? replies : []).flatMap((reply: unknown) => {
-          const read = parseDiscussionReplyDto(reply);
-          return read ? [read] : [];
-        }),
-      ),
-      likedBy: Array.isArray(likedBy)
-        ? likedBy.filter((uid): uid is string => typeof uid === 'string')
-        : [],
-    };
-  }
-  return { questionId, byPost, key: JSON.stringify(byPost) };
+  return {
+    replies: sortOldestFirst(
+      row.replies.flatMap((item: unknown) => {
+        const reply = parseDiscussionReplyDto(item);
+        return reply ? [reply] : [];
+      }),
+    ),
+    nextCursor: row.nextCursor,
+  };
 }
 
 function reactionsOf(
   postId: string,
-  read: ReactionsRead['byPost'] | null,
+  fetched: PostReactions | undefined,
   current: Overlay,
   uid: string | null,
+  likedByMe: boolean,
 ) {
-  const fetched = read?.[postId];
   const own = Object.entries(current.replies).filter(
     ([, entry]) => entry.postId === postId,
   );
@@ -781,16 +892,18 @@ function reactionsOf(
     if (entry.reply && !replies.some((reply) => reply.id === id))
       replies.push(entry.reply);
   }
-  const likedBy = new Set(fetched?.likedBy ?? []);
   const like = uid === null ? undefined : current.likes[`${postId}/${uid}`];
-  if (like && uid !== null) {
-    if (like.liked) likedBy.add(uid);
-    else likedBy.delete(uid);
-  }
+  const liked = like?.liked ?? likedByMe;
+  const likes = fetched?.likes ?? 0;
   return {
     replies: own.length ? sortOldestFirst(replies) : replies,
-    likes: likedBy.size,
-    likedByCurrentUser: uid !== null && likedBy.has(uid),
+    likes: fetched?.likesLimited
+      ? likes
+      : Math.max(Number(liked), likes + Number(liked) - Number(likedByMe)),
+    likesLimited: fetched?.likesLimited ?? false,
+    likedByCurrentUser: liked,
+    hasOlderReplies: Boolean(fetched?.nextCursor),
+    reactionsReady: Boolean(fetched),
   };
 }
 
@@ -966,8 +1079,8 @@ export function useDiscussionPublisher(questionId: QuestionId) {
 }
 
 /**
- * A question's posts; null (an overview page, no question on screen) reads nothing.
- * Without `paper`, the posts come from the read of the question's paper, which every view of
+ * A question's posts. Passing questionOnly reads the active question without a paper overview.
+ * Without either option, the posts come from the read of the question's paper, which every view of
  * the paper's questions on the page shares: a read younger than a minute is taken as it is,
  * an older one shows its posts at once while a new one is made (its "none" may be out of
  * date, so that waits for the new one), and the tab coming back reads again.
@@ -987,11 +1100,13 @@ export function useSharedDiscussions(
     reactions = true,
     waitForServer = false,
     paper,
+    questionOnly = false,
     poll = false,
   }: {
     reactions?: boolean;
     waitForServer?: boolean;
     paper?: PaperDiscussions;
+    questionOnly?: boolean;
     poll?: boolean;
   } = {},
 ) {
@@ -1004,32 +1119,57 @@ export function useSharedDiscussions(
   const unavailable = useFirebaseUnavailable(enabled);
   const overlay = useOverlay(enabled);
   const pausedUntilAt = usePausedUntil(enabled);
-  const fromPaper = paper !== undefined;
-  const ownPaper =
-    !fromPaper && questionId !== null ? discussionPaperOf(questionId) : null;
-  // A question outside the catalog has no paper to read, so it waits for nothing.
-  const ownPrefix = enabled && !unavailable && ownPaper ? ownPaper.prefix : null;
-  const copy = usePaperCopy(ownPrefix);
+  const valid =
+    enabled && !unavailable && questionId !== null && discussionPaperOf(questionId);
+  const ownPrefix = valid && !paper && !questionOnly ? valid.prefix : null;
+  const ownPaper = usePaperCopy(ownPrefix);
+  const frontier = paper?.incompleteFrom ?? ownPaper?.incompleteFrom ?? null;
+  const direct = Boolean(
+    valid &&
+    questionId !== null &&
+    (questionOnly || (frontier !== null && questionId >= frontier)),
+  );
+  const fromPaper = Boolean(paper && !direct);
+  const resource = direct ? questionId : ownPrefix;
+  const copy = usePaperCopy(resource);
+  const tail = useExtraPages(direct ? questionId : null, direct ? copy : null, 'posts');
   const [loadedQuestionId, setLoadedQuestionId] = useState<string | null>(null);
   const [failedQuestionId, setFailedQuestionId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (ownPrefix === null || questionId === null || !getFirebaseServices()) return;
+    if (resource === null || questionId === null || !getFirebaseServices()) return;
     let active = true;
     const load = () =>
-      loadPaper(ownPrefix, PAPER_FRESH_MS).then(
+      loadPaper(resource, PAPER_FRESH_MS).then(
         () => {
           if (!active) return;
-          setLoadedQuestionId(questionId);
+          setLoadedQuestionId(resource);
           setFailedQuestionId(null);
         },
         () => {
           if (!active) return;
-          setLoadedQuestionId(questionId);
-          setFailedQuestionId(questionId);
+          setLoadedQuestionId(resource);
+          setFailedQuestionId(resource);
         },
       );
     void load();
+    const poller =
+      direct && poll
+        ? createVisiblePoller({
+            intervalMs: PAPER_POLL_MS,
+            minGapMs: VISIBLE_MIN_GAP_MS,
+            immediate: false,
+            lastRunAt: paperEntry(resource).askedAt,
+            run: async () => {
+              await fetchPaper(resource);
+              if (active) {
+                setFailedQuestionId(null);
+                setLoadedQuestionId(resource);
+              }
+            },
+          })
+        : null;
+    poller?.start();
     const onVisible = () => {
       if (document.visibilityState === 'visible') void load();
     };
@@ -1037,106 +1177,167 @@ export function useSharedDiscussions(
     window.addEventListener('online', onVisible);
     return () => {
       active = false;
+      poller?.stop();
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('online', onVisible);
     };
-  }, [ownPrefix, questionId]);
+  }, [direct, poll, resource, questionId]);
 
   // The paper's read keeps each question's list as it is until one of its posts changes.
   const questionPosts = useMemo(() => {
     if (questionId === null) return NO_POSTS;
-    if (paper) return paper.posts.get(questionId) ?? NO_POSTS;
-    return questionPostsFrom(
-      copy?.byQuestion.get(questionId) ?? NO_POSTS,
-      overlayPostsOf(overlay, (id) => id === questionId),
-    );
-  }, [copy, overlay, paper, questionId]);
-  // Sorted, so posts that only change order are the same set; '/' never appears in a
-  // document id, so the key splits back into the ids.
-  const postIdsKey = questionPosts
-    .map((post) => post.id)
-    .sort()
-    .join('/');
-
-  const [reactionsRead, setReactionsRead] = useState<ReactionsRead | null>(null);
-  const [reportedPostIds, setReportedPostIds] = useState<string[]>([]);
-  // Reports are the account's own: another account starts from none.
-  const [reportsFor, setReportsFor] = useState(uid);
-  if (reportsFor !== uid) {
-    setReportsFor(uid);
-    setReportedPostIds([]);
-  }
-  /** The post set the reactions were last read for, and when. */
-  const reactionsAsked = useRef<{ key: string; at: number } | null>(null);
-  /** Posts whose report this account has been asked about: a report is never withdrawn. */
-  const reportsChecked = useRef<{ uid: string | null; ids: Set<string> }>({
-    uid: null,
-    ids: new Set(),
-  });
-  const readingReactions =
-    enabled && !unavailable && reactions && questionId !== null && postIdsKey !== '';
-
-  useEffect(() => {
-    if (!readingReactions || questionId === null || !getFirebaseServices()) return;
-    let active = true;
-    const readReports = async (signal?: AbortSignal) => {
-      if (uid === null) return;
-      if (reportsChecked.current.uid !== uid) {
-        reportsChecked.current = { uid, ids: new Set() };
-      }
-      const checked = reportsChecked.current.ids;
-      const unchecked = postIdsKey.split('/').filter((id) => !checked.has(id));
-      for (let start = 0; start < unchecked.length; start += MY_REPORTS_BATCH) {
-        const postIds = unchecked.slice(start, start + MY_REPORTS_BATCH);
-        const answer = await cloudFetch<{ reportedPostIds?: unknown } | undefined>(
-          '/discussions/my-reports',
-          { method: 'POST', auth: true, body: { postIds }, signal },
-        );
-        postIds.forEach((id) => checked.add(id));
-        const reported = Array.isArray(answer?.reportedPostIds)
-          ? answer.reportedPostIds.filter((id): id is string => typeof id === 'string')
-          : [];
-        if (active && reported.length) {
-          setReportedPostIds((current) => {
-            const next = [...new Set([...current, ...reported])];
-            return next.length === current.length ? current : next;
-          });
+    if (paper && fromPaper) return paper.posts.get(questionId) ?? NO_POSTS;
+    const first = copy
+      ? (copy.byQuestion.get(questionId) ?? NO_POSTS)
+      : (paper?.posts.get(questionId) ?? NO_POSTS);
+    let loaded = first;
+    if (tail.pages?.length) {
+      const unique = new Map(first.map((post) => [post.id, post]));
+      for (const page of tail.pages) {
+        for (const post of page.byQuestion.get(questionId) ?? []) {
+          if (!unique.has(post.id)) unique.set(post.id, post);
         }
       }
-    };
-    const run = async (signal?: AbortSignal) => {
+      loaded = sortNewestFirst([...unique.values()]);
+    }
+    return questionPostsFrom(
+      loaded,
+      overlayPostsOf(overlay, (id) => id === questionId),
+    );
+  }, [copy, overlay, paper, fromPaper, questionId, tail.pages]);
+  // Only three previews and one explicitly opened older post participate in the refresh.
+  const [selected, setSelected] = useState<{ questionId: string; postId: string } | null>(
+    null,
+  );
+  const postIds = questionPosts.slice(0, AUTOMATIC_REACTION_POSTS).map((post) => post.id);
+  if (
+    selected &&
+    selected.questionId === questionId &&
+    questionPosts.some((post) => post.id === selected.postId)
+  ) {
+    postIds.push(selected.postId);
+  }
+  const postIdsKey = [...new Set(postIds)].sort().join('/');
+  const [reactionReads, setReactionReads] = useState(
+    () => new Map<string, PostReactions>(),
+  );
+  const [viewer, setViewer] = useState(() => ({
+    uid,
+    liked: new Map<string, boolean>(),
+    reported: new Set<string>(),
+  }));
+  if (viewer.uid !== uid) {
+    setViewer({ uid, liked: new Map(), reported: new Set() });
+  }
+  const fetchedAt = useRef(new Map<string, number>());
+  const viewerTimes = useMemo(
+    () => (uid === null ? null : new Map<string, number>()),
+    [uid],
+  );
+  const [readAttempt, setReadAttempt] = useState(0);
+  const readingReactions =
+    enabled && !unavailable && reactions && questionId !== null && postIdsKey !== '';
+  const openReactions = useCallback(
+    (postId: string) => {
+      if (!questionId) return;
+      setSelected({ questionId, postId });
+      setReadAttempt((attempt) => attempt + 1);
+    },
+    [questionId],
+  );
+
+  useEffect(() => {
+    if (!readingReactions || !questionId || !getFirebaseServices()) return;
+    const ids = postIdsKey.split('/');
+    const paths = ids.map((id) => reactionsPath(questionId, id));
+    const times = paths.map((path) => fetchedAt.current.get(path) ?? -Infinity);
+
+    if (viewerTimes) times.push(...ids.map((id) => viewerTimes.get(id) ?? -Infinity));
+    const last = Math.min(...times);
+    // Polls refresh the active previews; opening one more post reuses already-fetched heads.
+    let firstRun = true;
+    const run = async (signal: AbortSignal) => {
       const at = Date.now();
-      const answer = await cloudFetch<unknown>(
-        `/discussions/question/${questionId}/reactions`,
-        { signal },
+      const refresh = !firstRun || (poll && at - last >= REACTIONS_POLL_MS);
+      firstRun = false;
+      const heads = await Promise.allSettled(
+        paths.map(async (path, i) => {
+          const cached = fetchedAt.current.get(path);
+          if (cached !== undefined && (!refresh || at - cached < VISIBLE_MIN_GAP_MS))
+            return;
+          const value = await cloudFetch<{ likes: number; likesLimited?: boolean }>(
+            path,
+            { signal },
+          );
+          const head = parseReplyPage(ids[i], value);
+          if (!Number.isSafeInteger(value.likes) || value.likes < 0) throw unreadable();
+          if (signal.aborted) return;
+          fetchedAt.current.set(path, at);
+          setReactionReads((current) => {
+            const existing = current.get(path);
+            // A moving boundary invalidates older pages. Unchanged boundaries retain them.
+            const preserve = existing && existing.head.nextCursor === head.nextCursor;
+            const older = preserve
+              ? existing.replies.filter(
+                  (reply) =>
+                    !existing.head.replies.some((previous) => previous.id === reply.id),
+                )
+              : [];
+            return new Map(current).set(path, {
+              head,
+              replies: [...older, ...head.replies],
+              nextCursor: preserve ? existing.nextCursor : head.nextCursor,
+              likes: value.likes,
+              likesLimited: value.likesLimited === true,
+            });
+          });
+        }),
       );
-      const read = readReactions(questionId, answer);
-      // Only a read that arrived counts: after a failure, opening 討論區 reads at once.
-      reactionsAsked.current = { key: postIdsKey, at };
-      if (active) {
-        setReactionsRead((current) =>
-          current?.questionId === read.questionId && current.key === read.key
-            ? current
-            : read,
-        );
+      const failed = heads.find((result) => result.status === 'rejected');
+      if (signal.aborted) return;
+      if (!viewerTimes || uid === null) {
+        if (failed) throw failed.reason;
+        return;
       }
-      // A failure here only leaves 檢舉 enabled; the reactions themselves arrived.
-      await readReports(signal).catch(noteFailure);
+      const missing = ids.filter((id) => {
+        const checked = viewerTimes.get(id);
+        return checked === undefined || (refresh && at - checked >= VISIBLE_MIN_GAP_MS);
+      });
+      if (!missing.length) {
+        if (failed) throw failed.reason;
+        return;
+      }
+      const answer = await cloudFetch<{
+        reportedPostIds: string[];
+        likedPostIds: string[];
+      }>('/discussions/my-reports', {
+        method: 'POST',
+        auth: true,
+        body: { postIds: missing, includeLikes: true },
+        signal,
+      });
+      if (signal.aborted) return;
+      if (!Array.isArray(answer?.reportedPostIds) || !Array.isArray(answer.likedPostIds))
+        throw unreadable();
+      missing.forEach((id) => viewerTimes.set(id, at));
+      setViewer((current) => {
+        if (current.uid !== uid) return current;
+        const liked = new Map(current.liked);
+        for (const id of missing) liked.set(id, answer.likedPostIds.includes(id));
+        return {
+          uid,
+          liked,
+          reported: new Set([...current.reported, ...answer.reportedPostIds]),
+        };
+      });
+      if (failed) throw failed.reason;
     };
-    const asked = reactionsAsked.current;
-    // A new set of posts, or an account signed in since: its reports are not known yet.
-    const newSet =
-      asked?.key !== postIdsKey ||
-      (uid !== null &&
-        (reportsChecked.current.uid !== uid ||
-          postIdsKey.split('/').some((id) => !reportsChecked.current.ids.has(id))));
     if (poll) {
       const poller = createVisiblePoller({
         intervalMs: REACTIONS_POLL_MS,
         minGapMs: VISIBLE_MIN_GAP_MS,
-        // Flipping tabs within a minute reads nothing new; a changed set of posts reads at once.
-        immediate: newSet || Date.now() - (asked?.at ?? -Infinity) >= REACTIONS_POLL_MS,
-        lastRunAt: asked?.at,
+        immediate: Date.now() - last >= REACTIONS_POLL_MS,
+        lastRunAt: last,
         run,
         onError(error, failures) {
           noteFailure(error);
@@ -1144,20 +1345,46 @@ export function useSharedDiscussions(
         },
       });
       poller.start();
-      return () => {
-        active = false;
-        poller.stop();
-      };
+      return () => poller.stop();
     }
-    // 討論區 closed: what was read stays, and only a new set of posts is read, once.
-    if (newSet) run().catch(noteFailure);
-    return () => {
-      active = false;
-    };
-  }, [poll, postIdsKey, questionId, readingReactions, uid]);
+    const controller = new AbortController();
+    if (last === -Infinity) run(controller.signal).catch(noteFailure);
+    return () => controller.abort();
+  }, [poll, postIdsKey, questionId, readingReactions, uid, viewerTimes, readAttempt]);
 
-  const shownReactions =
-    reactionsRead?.questionId === questionId ? reactionsRead.byPost : null;
+  const pendingPages = useRef(new Set<string>());
+  const loadMoreReplies = useCallback(
+    async (postId: string) => {
+      if (!questionId) return;
+      const path = reactionsPath(questionId, postId);
+      const cursor = reactionReads.get(path)?.nextCursor;
+      if (!cursor || pendingPages.current.has(path)) return;
+      pendingPages.current.add(path);
+      try {
+        const answer = await cloudFetch<unknown>(`${path}/${cursor}`);
+        const page = parseReplyPage(postId, answer);
+        setReactionReads((current) => {
+          const existing = current.get(path);
+          if (!existing || existing.nextCursor !== cursor) return current;
+          const ids = new Set(existing.replies.map((reply) => reply.id));
+          return new Map(current).set(path, {
+            ...existing,
+            nextCursor: page.nextCursor,
+            replies: [
+              ...page.replies.filter((reply) => !ids.has(reply.id)),
+              ...existing.replies,
+            ],
+          });
+        });
+      } catch (error) {
+        noteFailure(error);
+        throw new Error(readFailureOf(error));
+      } finally {
+        pendingPages.current.delete(path);
+      }
+    },
+    [questionId, reactionReads],
+  );
   const posts = useMemo<SharedDiscussionPost[]>(() => {
     if (!enabled) {
       return state.discussionPosts
@@ -1171,8 +1398,15 @@ export function useSharedDiscussions(
         // Only the reaction reads keep these current, so without them a post has none.
         ...(reactions
           ? {
-              ...reactionsOf(post.id, shownReactions, overlay, uid),
-              reported: reportedPostIds.includes(post.id),
+              ...reactionsOf(
+                post.id,
+                reactionReads.get(reactionsPath(post.questionId, post.id)),
+                overlay,
+                uid,
+                viewer.liked.get(post.id) === true,
+              ),
+              reported: viewer.reported.has(post.id),
+              viewerReady: uid === null || viewer.liked.has(post.id),
             }
           : { replies: [], likes: 0, likedByCurrentUser: false, reported: false }),
         ownedByCurrentUser: Boolean(uid && post.authorId === uid),
@@ -1183,8 +1417,8 @@ export function useSharedDiscussions(
     questionPosts,
     overlay,
     reactions,
-    reportedPostIds,
-    shownReactions,
+    viewer,
+    reactionReads,
     state.discussionPosts,
     uid,
   ]);
@@ -1254,7 +1488,7 @@ export function useSharedDiscussions(
       requireUser();
       if (!getFirebaseServices()) return;
       const answer = await write<{ reply: unknown }>(
-        `/discussions/posts/${postId}/replies`,
+        `/discussions/posts/${discussionDocumentSegment(postId)}/replies`,
         { method: 'POST', body: { content: formatted } },
         goneFrom(postId),
       );
@@ -1277,7 +1511,7 @@ export function useSharedDiscussions(
       rememberLike(postId, activeUser.uid, !liked);
       try {
         const answer = await write<{ liked: unknown }>(
-          `/discussions/posts/${postId}/like`,
+          `/discussions/posts/${discussionDocumentSegment(postId)}/like`,
           { method: liked ? 'DELETE' : 'PUT' },
           goneFrom(postId),
         );
@@ -1300,14 +1534,18 @@ export function useSharedDiscussions(
         dispatch({ type: 'report-discussion-post', postId });
         return;
       }
-      requireUser();
+      const account = requireUser();
       if (!getFirebaseServices()) return;
       await write(
-        `/discussions/posts/${postId}/report`,
+        `/discussions/posts/${discussionDocumentSegment(postId)}/report`,
         { method: 'PUT' },
         goneFrom(postId),
       );
-      setReportedPostIds((current) => [...new Set([...current, postId])]);
+      setViewer((current) =>
+        current.uid === account.uid
+          ? { ...current, reported: new Set([...current.reported, postId]) }
+          : current,
+      );
     },
     [dispatch, enabled, goneFrom, requireUser],
   );
@@ -1325,7 +1563,7 @@ export function useSharedDiscussions(
       const post = posts.find((candidate) => candidate.id === postId);
       if (!post) throw new Error('找不到要編輯的投稿，請重新整理後再試。');
       const answer = await write<{ post: unknown }>(
-        `/discussions/posts/${postId}`,
+        `/discussions/posts/${discussionDocumentSegment(postId)}`,
         { method: 'PATCH', body: { content: formatted } },
         () => rememberDeletedPost(postId, post.questionId),
       );
@@ -1342,7 +1580,9 @@ export function useSharedDiscussions(
       }
       requireUser();
       if (!getFirebaseServices()) return;
-      await write(`/discussions/posts/${postId}`, { method: 'DELETE' });
+      await write(`/discussions/posts/${discussionDocumentSegment(postId)}`, {
+        method: 'DELETE',
+      });
       const postQuestionId =
         posts.find((candidate) => candidate.id === postId)?.questionId ?? questionId;
       if (postQuestionId) rememberDeletedPost(postId, postQuestionId);
@@ -1358,41 +1598,52 @@ export function useSharedDiscussions(
       }
       requireUser();
       if (!getFirebaseServices()) return;
-      await write(`/discussions/posts/${postId}/replies/${replyId}`, {
-        method: 'DELETE',
-      });
+      await write(
+        `/discussions/posts/${discussionDocumentSegment(postId)}/replies/${discussionDocumentSegment(replyId)}`,
+        {
+          method: 'DELETE',
+        },
+      );
       rememberReply(postId, replyId, null);
     },
     [dispatch, enabled, requireUser],
   );
 
   // An earlier read's posts end the wait at once; its "none" may be stale, so that waits.
-  const loaded = paper
-    ? paper.ready && (paper.settled || questionPosts.length > 0)
-    : loadedQuestionId === questionId ||
-      (!waitForServer && copy !== null && questionPosts.length > 0);
+  const loaded =
+    paper && fromPaper
+      ? paper.ready && (paper.settled || questionPosts.length > 0)
+      : loadedQuestionId === resource ||
+        (!waitForServer && copy !== null && questionPosts.length > 0);
   // Nothing to read (no question, a crawler, a question outside the catalog): no wait.
   const reading =
-    enabled && !unavailable && questionId !== null && (fromPaper || ownPrefix !== null);
+    enabled && !unavailable && questionId !== null && (fromPaper || resource !== null);
   // A failed read goes unsaid only beside an earlier read's posts of this question.
-  const error = paper
-    ? paper.error ||
-      (paper.failed && questionPosts.length === 0
-        ? failureOf(
-            questionId === null ? null : (discussionPaperOf(questionId)?.prefix ?? null),
-          )
-        : '')
-    : reading &&
-        failedQuestionId === questionId &&
-        (copy === null || questionPosts.length === 0)
-      ? failureOf(ownPrefix)
-      : '';
+  const error =
+    paper && fromPaper
+      ? paper.error ||
+        (paper.failed && questionPosts.length === 0
+          ? failureOf(
+              questionId === null
+                ? null
+                : (discussionPaperOf(questionId)?.prefix ?? null),
+            )
+          : '')
+      : reading &&
+          failedQuestionId === resource &&
+          (copy === null || questionPosts.length === 0)
+        ? failureOf(resource)
+        : '';
 
   return {
     posts,
     enabled,
     loading: reading && !loaded,
-    error,
+    error: tail.error || error,
+    hasMorePosts: tail.hasMore,
+    loadingMorePosts: tail.loading,
+    loadMorePosts: tail.load,
+    morePostsLabel: tail.legacy ? '查詢較早版本的投稿' : '載入更多投稿',
     /** A daily budget is spent: posting, replying, liking and reporting wait until `pausedUntil`. */
     paused: pausedUntilAt !== null,
     pausedUntil: pausedUntilAt,
@@ -1401,6 +1652,8 @@ export function useSharedDiscussions(
     addPost,
     addReply,
     toggleLike,
+    openReactions,
+    loadMoreReplies,
     reportPost,
     editPost,
     deletePost,

@@ -28,6 +28,7 @@ import {
   QuestionNoteEditor,
   type QuestionNoteDraft,
 } from '@/components/question-note-editor';
+import { MoreDiscussionPosts } from '@/components/more-discussion-posts';
 import { RichText } from '@/components/rich-text';
 import { QuestionBodyPlaceholder } from '@/components/question-body-placeholder';
 import { hasSimilarQuestionsBlock, SimilarQuestions } from '@/components/similar-questions';
@@ -221,24 +222,15 @@ export function ExamsPage({
   const [loadedAt] = useState(placeKey);
   const [moved, setMoved] = useState(false);
   if (!moved && placeKey !== loadedAt) setMoved(true);
-  // The paper's read holds every post of the paper, for its tiles, so the question on screen
-  // takes its posts from that read, with no read of its own. While 討論區 is open it is read
-  // again every minute the page is visible.
+  // Small papers share one bounded read. Beyond it the active question has its own pages.
   const paperDiscussions = usePaperDiscussions(
     currentEntry ? `${currentEntry.subject}-${currentEntry.year}-` : null,
     { poll: tab === 'discussion' },
   );
-  // Replies, likes and reports show on the 討論區 tab alone, so they are read once it opens,
-  // until another question is shown, and kept across tab flips instead of read again.
-  const [reactionsFor, setReactionsFor] = useState<string | null>(null);
-  const reactionsQuestionId = tab === 'discussion'
-    ? currentQuestionId ?? null
-    : reactionsFor === currentQuestionId ? reactionsFor : null;
-  if (reactionsQuestionId !== reactionsFor) setReactionsFor(reactionsQuestionId);
-  // An overview has no question, so it reads no discussion.
+  // The hook retains previously opened replies and likes when the discussion tab closes.
   const shared = useSharedDiscussions(currentQuestionId ?? null, {
     paper: paperDiscussions,
-    reactions: reactionsQuestionId !== null,
+    reactions: tab === 'discussion',
     poll: tab === 'discussion',
   });
   // A spent daily budget: 送出共享投稿, 回覆, 讚 and 檢舉 wait, and say until when.
@@ -461,8 +453,30 @@ export function ExamsPage({
     difficult: question.format !== 'written' && difficultQuestionIds.has(question.id),
     hasContent:
       (hasBody(question) && Boolean(question.explanation?.trim())) ||
-      paperDiscussions.questionIds.has(question.id),
+      paperDiscussions.questionIds.has(question.id) ||
+      (question.id === currentQuestionId && shared.posts.length > 0),
   }));
+
+  const moreMarkers = paperDiscussions.hasMoreMarkers ? (
+    <div>
+      <p>部分題號的討論標記尚未載入。</p>
+      {paperDiscussions.markerError ? (
+        <p role="alert">{paperDiscussions.markerError}</p>
+      ) : null}
+      <Button
+        type="button"
+        variant="ghost"
+        disabled={paperDiscussions.loadingMoreMarkers}
+        onClick={() => void paperDiscussions.loadMoreMarkers()}
+      >
+        {paperDiscussions.loadingMoreMarkers ? '正在載入標記…' : '載入更多討論標記'}
+      </Button>
+    </div>
+  ) : paperDiscussions.canRefreshMarkers ? (
+    <Button type="button" variant="ghost" onClick={() => void paperDiscussions.loadMoreMarkers(true)}>
+      重新整理討論標記
+    </Button>
+  ) : null;
 
   function navigateTo(questionId: string) {
     navigateToPlace(examsSlug(questionId));
@@ -659,6 +673,7 @@ export function ExamsPage({
               <QuestionMapDrawer
                 current={paperIndex + 1}
                 total={paperQuestions.length}
+                footer={moreMarkers ? () => moreMarkers : undefined}
                 questions={pickerQuestions}
                 value={currentEntry.id}
                 onValueChange={navigateTo}
@@ -805,7 +820,9 @@ export function ExamsPage({
                             正在載入詳解…
                           </p>
                         ) : null}
-                        {!hasExplanation && !shared.loading ? (
+                        <MoreDiscussionPosts discussion={shared} />
+                        {shared.error ? <p role="alert">{shared.error}</p> : null}
+                        {!hasExplanation && !shared.loading && !shared.hasMorePosts && !shared.error ? (
                           <>
                             <p className={styles.explanationEmpty}>目前尚無詳解。</p>
                             <div className={styles.answerActions}>
@@ -856,7 +873,7 @@ export function ExamsPage({
                     <span>DISCUSSION</span>
                     <h2>共享內容</h2>
                   </div>
-                  <strong>{posts.length} 則</strong>
+                  <strong>{posts.length}{shared.hasMorePosts ? '+' : ''} 則</strong>
                 </header>
                 {shared.error ? <p role="alert">{shared.error}</p> : null}
                 {shared.loading ? <p role="status">正在載入共享投稿…</p> : null}
@@ -900,6 +917,28 @@ export function ExamsPage({
                           </p>
                         ) : null}
                         <AttachmentGallery images={post.images} />
+                        {post.hasOlderReplies ? (
+                          <Button
+                            variant="ghost"
+                            onClick={() =>
+                              void runPostAction(
+                                () => shared.loadMoreReplies(post.id),
+                                '無法載入較早的回覆',
+                              )
+                            }
+                          >
+                            載入較早的回覆
+                          </Button>
+                        ) : null}
+                        {shared.enabled &&
+                        (post.reactionsReady === false || post.viewerReady === false) ? (
+                          <Button
+                            variant="ghost"
+                            onClick={() => shared.openReactions(post.id)}
+                          >
+                            載入回覆與按讚
+                          </Button>
+                        ) : null}
                         {post.replies.length ? (
                           <div className={styles.replies}>
                             {post.replies.map((reply) => (
@@ -930,7 +969,11 @@ export function ExamsPage({
                           <Button
                             variant="ghost"
                             aria-pressed={isLiked(post)}
-                            disabled={shared.paused}
+                            disabled={
+                              shared.paused ||
+                              post.reactionsReady === false ||
+                              post.viewerReady === false
+                            }
                             onClick={() =>
                               void runPostAction(
                                 () => shared.toggleLike(post.id, isLiked(post)),
@@ -943,7 +986,8 @@ export function ExamsPage({
                             ) : (
                               <IconHeart size={17} stroke={2} aria-hidden="true" />
                             )}{' '}
-                            讚 {post.likes}
+                            讚 {post.reactionsReady === false ? '' : post.likes}
+                            {post.likesLimited ? '+' : ''}
                           </Button>
                           <Button variant="ghost" onClick={() => savePostToNote(post)}>
                             <IconNotebook size={17} stroke={2} aria-hidden="true" />
@@ -1033,12 +1077,13 @@ export function ExamsPage({
                       </article>
                     ))}
                   </div>
-                ) : (
+                ) : !shared.hasMorePosts && !shared.loading && !shared.error ? (
                   <EmptyState
                     title="還沒有內容"
                     description="成為第一個留下詳解或提問的人。"
                   />
-                )}
+                ) : null}
+                <MoreDiscussionPosts discussion={shared} />
               </section>
 
               <form className={styles.composeCard} onSubmit={addPost}>
@@ -1137,6 +1182,7 @@ export function ExamsPage({
             hrefFor={examsQuestionHref}
             showStatusLegend
           />
+          {moreMarkers}
         </aside>
       </div>
     </div>

@@ -137,6 +137,10 @@ export interface KeptAnswer {
  */
 export class PublicAnswerCache {
   private readonly answers = new Map<string, KeptAnswer & { bytes: number }>();
+  private readonly loading = new Map<
+    string,
+    { tags: readonly string[]; done: Promise<CloudError | void>; release(error?: CloudError): void }
+  >();
   private bytes = 0;
 
   constructor(private readonly maxBytes = PUBLIC_ANSWERS_BYTES) {}
@@ -158,8 +162,33 @@ export class PublicAnswerCache {
     while (this.bytes > this.maxBytes) this.drop(this.answers.keys().next().value!);
   }
 
+  pending(address: string) {
+    return this.loading.get(address)?.done;
+  }
+
+  /** Only the request that still owns this fill may publish its result after a write. */
+  begin(address: string, tags: readonly string[]) {
+    if (this.loading.has(address)) return undefined;
+    const { promise: done, resolve: release } = Promise.withResolvers<CloudError | void>();
+    const fill = { tags, done, release };
+    this.loading.set(address, fill);
+    return {
+      current: () => this.loading.get(address) === fill,
+      finish: (error?: CloudError) => {
+        if (this.loading.get(address) === fill) this.loading.delete(address);
+        release(error);
+      },
+    };
+  }
+
   /** Drops every answer carrying one of `tags`: what a write on this instance changed. */
   forget(tags: readonly string[]) {
+    for (const [address, fill] of this.loading) {
+      if (fill.tags.some((tag) => tags.includes(tag))) {
+        this.loading.delete(address);
+        fill.release();
+      }
+    }
     for (const [address, kept] of this.answers) {
       if (kept.tags.some((tag) => tags.includes(tag))) this.drop(address);
     }

@@ -1,6 +1,14 @@
 {
   "indexes": [
     {
+      "collectionGroup": "discussionPosts",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "questionId", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "pushMessages",
       "queryScope": "COLLECTION",
       "fields": [

@@ -33,7 +33,7 @@ import type { Reservation, Usage, UsageLedger } from './usage-ledger.server';
 
 /**
  * Reads and writes count in units of a document's size: a document of up to 4 KiB is one read
- * or one write, as Firestore bills it, and every further 4 KiB or part of it one more. Firestore
+ * or one write from our allowance, and every further 4 KiB or part of it one more. Firestore
  * also bills the bytes a read sends out of Google Cloud (to Vercel, internet egress) and the
  * bytes it keeps (storage), so the ledger's cap on units caps those bytes too.
  */
@@ -405,36 +405,37 @@ export class Metered {
     return { ...this.spent };
   }
 
-  /**
-   * Reserves `reserve`, runs `operation`, then settles with `actual`, which the operation
-   * updates as it learns the real cost. Until it does, the whole reservation counts as spent.
-   * An operation that cost more than it reserved (a stored document bigger than its call
-   * allows) waits for the ledger to record the excess on the day before it returns, up to
-   * REPAY_WAIT_MS: an instance Vercel recycles after answering could never record it.
-   */
+  /** Hold both allowances before a Firestore operation. Settle once its cost is known. */
+  private async reserve(usage: Usage) {
+    const account = this.account;
+    account?.meter.charge(account.uid, usage);
+    let reservation: Reservation;
+    try {
+      reservation = await this.ledger.reserve(usage);
+    } catch (error) {
+      account?.meter.settle(account.uid, usage, { reads: 0, writes: 0 });
+      throw error;
+    }
+    return (actual: Usage) => {
+      const recorded = reservation.settle(actual);
+      account?.meter.settle(account.uid, usage, actual);
+      this.spent.reads += actual.reads;
+      this.spent.writes += actual.writes;
+      return recorded;
+    };
+  }
+
   private async run<T>(
     reserve: Usage,
     operation: (actual: Usage) => Promise<T>,
   ): Promise<T> {
-    const account = this.account;
-    account?.meter.charge(account.uid, reserve);
-    let reservation: Reservation;
-    try {
-      reservation = await this.ledger.reserve(reserve);
-    } catch (error) {
-      account?.meter.settle(account.uid, reserve, { reads: 0, writes: 0 });
-      throw error;
-    }
+    const settle = await this.reserve(reserve);
     const actual = { ...reserve };
     try {
       return await operation(actual);
     } finally {
-      const recorded = reservation.settle(actual);
-      account?.meter.settle(account.uid, reserve, actual);
-      this.spent.reads += actual.reads;
-      this.spent.writes += actual.writes;
-      // Never rejects: a recording that fails stays owed for the instance's next lease.
-      await recorded;
+      // Unknown costs keep their reservation. Record any legacy size overrun before returning.
+      await settle(actual);
     }
   }
 
@@ -444,14 +445,21 @@ export class Metered {
    */
   query<A, D extends DocumentData>(
     query: Query<A, D>,
-    { limit, maxDocBytes = SIZE_UNIT_BYTES }: { limit: number } & ReadSize,
+    {
+      limit,
+      maxDocBytes = SIZE_UNIT_BYTES,
+      indexEntryBatches = 0,
+    }: { limit: number; indexEntryBatches?: number } & ReadSize,
   ) {
     bound(limit, 'limit', 1, MAX_READS_PER_CALL);
+    // A range with an explicit document-ID tiebreaker can also bill index entries.
+    // Callers bound the scan using a contiguous index range and charge per 1,000 entries.
+    bound(indexEntryBatches, 'indexEntryBatches', 0, MAX_READS_PER_CALL);
     return this.run(
-      { reads: limit * unitsEach(maxDocBytes), writes: 0 },
+      { reads: limit * unitsEach(maxDocBytes) + indexEntryBatches, writes: 0 },
       async (actual) => {
         const snapshot = await query.limit(limit).get();
-        actual.reads = queryUnits(snapshot);
+        actual.reads = queryUnits(snapshot) + indexEntryBatches;
         return snapshot;
       },
     );
@@ -576,17 +584,33 @@ export class Metered {
       maxAttempts,
       maxReads,
       maxWrites,
-    }: { maxAttempts: number; maxReads: number; maxWrites: number },
+      reserveWritesOnCommit = false,
+    }: {
+      maxAttempts: number;
+      maxReads: number;
+      maxWrites: number;
+      reserveWritesOnCommit?: boolean;
+    },
   ) {
     bound(maxAttempts, 'maxAttempts', 1, MAX_TRANSACTION_ATTEMPTS);
     bound(maxReads, 'maxReads', 0, MAX_READ_UNITS);
     bound(maxWrites, 'maxWrites', 0, MAX_WRITE_UNITS);
-    return this.run(
-      { reads: maxAttempts * maxReads, writes: maxWrites },
-      async (actual) => {
-        actual.reads = 0;
-        actual.writes = 0;
-        return this.db.runTransaction(
+    if (reserveWritesOnCommit && maxAttempts !== 1) {
+      throw new Error(
+        'A transaction reserving its writes at commit takes one SDK attempt',
+      );
+    }
+    const reserve = {
+      reads: maxAttempts * maxReads,
+      writes: reserveWritesOnCommit ? 0 : maxWrites,
+    };
+    return this.run(reserve, async (actual) => {
+      actual.reads = 0;
+      actual.writes = 0;
+      let settleWrites: ((cost: Usage) => Promise<void>) | undefined;
+      let stagedWrites = 0;
+      try {
+        return await this.db.runTransaction(
           async (transaction) => {
             const attempt = new CountingTransaction(
               this.db,
@@ -596,8 +620,15 @@ export class Metered {
             );
             try {
               const result = await run(attempt);
-              // Reached commit: these writes may be applied (and billed) even if the commit fails.
-              actual.writes = Math.max(actual.writes, attempt.writes);
+              if (reserveWritesOnCommit) {
+                // SDK writes are only staged. Refusing this reservation throws before commit.
+                if (attempt.writes) {
+                  settleWrites = await this.reserve({ reads: 0, writes: attempt.writes });
+                  stagedWrites = attempt.writes;
+                }
+              } else {
+                actual.writes = Math.max(actual.writes, attempt.writes);
+              }
               return result;
             } finally {
               actual.reads += attempt.reads;
@@ -605,8 +636,15 @@ export class Metered {
           },
           { maxAttempts },
         );
-      },
-    );
+      } catch (error) {
+        // Firestore confirmed an abort. A disconnect with an unknown outcome keeps the charge.
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === 10 || code === 409 || code === 'aborted') stagedWrites = 0;
+        throw error;
+      } finally {
+        if (settleWrites) await settleWrites({ reads: 0, writes: stagedWrites });
+      }
+    });
   }
 }
 

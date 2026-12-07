@@ -414,7 +414,7 @@ test('GET /sync/marker through the real router, with the marker bumped every way
       typeof marker[kind] === 'number' && marker[kind]! >= before - 5_000,
       `${kind} was bumped`,
     );
-    assert.ok(Number.isInteger(marker[kind]), `${kind} is whole ms`);
+    assert.ok(marker[kind]! <= Date.now() + 5_000, `${kind} uses epoch milliseconds`);
   }
   assert.equal(marker.interface, null);
   assert.equal(marker.progress, null, "another account's bump is not this one's");

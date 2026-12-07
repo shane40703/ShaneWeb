@@ -1,12 +1,12 @@
 import {
   FieldValue,
+  Timestamp,
   type DocumentData,
   type DocumentReference,
   type Firestore,
   type SetOptions,
 } from 'firebase-admin/firestore';
 import { isSyncKind, SYNC_KINDS, type SyncKind } from '@/lib/cloud-sync-kinds';
-import { millisOf } from './metered.server';
 import type { CloudRouteTable } from './router.server';
 
 /**
@@ -48,7 +48,12 @@ export function bumpSyncMarker<Result>(
 /** Each kind's last change in ms, null when never written (or not a Timestamp). */
 export function readSyncMarker(data: DocumentData | undefined): SyncMarker {
   return Object.fromEntries(
-    SYNC_KINDS.map((kind) => [kind, millisOf(data?.[kind])]),
+    SYNC_KINDS.map((kind) => {
+      const at = data?.[kind];
+      // Firestore commit times have microsecond precision. Two updates to the same kind
+      // can share a whole millisecond, and browsers compare these numbers for equality.
+      return [kind, at instanceof Timestamp ? at.seconds * 1000 + at.nanoseconds / 1e6 : null];
+    }),
   ) as SyncMarker;
 }
 

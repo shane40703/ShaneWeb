@@ -522,6 +522,69 @@ describe("this instance's copies of public answers", () => {
     expect((await get(route, deps)).body).toEqual({ version: 3 });
   });
 
+  it('charges one database read when multiple requests miss the same public page together', async () => {
+    const { deps } = keptDeps();
+    const release = Promise.withResolvers<void>();
+    const handle = vi.fn(async () => {
+      await release.promise;
+      return { version: 1 };
+    });
+    const route = paper(handle);
+    const reads = Array.from({ length: 6 }, () => get(route, deps));
+    release.resolve();
+    const answers = await Promise.all(reads);
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(answers.map((answer) => answer.body)).toEqual(Array(6).fill({ version: 1 }));
+    expect(answers.map((answer) => answer.headers['x-cloud-cost'])).toEqual([
+      'reads=1;writes=0', ...Array(5).fill('reads=0;writes=0'),
+    ]);
+  });
+
+  it('prevents an in-flight page from repopulating either cache after a write', async () => {
+    const { deps, publicAnswers } = keptDeps();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const old = get(paper(async () => {
+      started.resolve();
+      await release.promise;
+      return { version: 1 };
+    }), deps);
+    await started.promise;
+    const refreshed = vi.fn(() => ({ version: 2 }));
+    const fresh = paper(refreshed);
+    const waiting = Promise.all(Array.from({ length: 5 }, () => get(fresh, deps)));
+    publicAnswers.forget(['cloud-paper-law-114']);
+    expect((await waiting).map((response) => response.body)).toEqual(Array(5).fill({ version: 2 }));
+    expect(refreshed).toHaveBeenCalledTimes(1);
+    release.resolve();
+    expect((await old).headers['cache-control']).toBe('private, no-store');
+    expect((await get(fresh, deps)).body).toEqual({ version: 2 });
+  });
+
+  it('shares a missing page only with current waiters and retries on the next visit', async () => {
+    const { deps, publicAnswers } = keptDeps();
+    const missing = vi.fn(() => { throw new CloudError('not-found', 'No such post'); });
+    const route = paper(missing);
+    const answers = await Promise.all([get(route, deps), get(route, deps)]);
+    expect(answers.map((answer) => answer.statusCode)).toEqual([404, 404]);
+    expect(answers.map((answer) => answer.headers['x-cloud-cost'])).toEqual([
+      'reads=1;writes=0', 'reads=0;writes=0',
+    ]);
+    expect(publicAnswers.size).toBe(0);
+    await get(route, deps);
+    expect(missing).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows another waiting request to load after the first one fails', async () => {
+    const { deps } = keptDeps();
+    const first = get(paper(() => {
+      throw new CloudError('resource-exhausted', 'Daily limit', { httpStatus: 429 });
+    }), deps);
+    const next = get(paper(() => ({ ok: true })), deps);
+    expect((await first).statusCode).toBe(429);
+    expect((await next).body).toEqual({ ok: true });
+  });
+
   it('keep an answer no purge changes for its whole CDN life', async () => {
     const { deps, advance } = keptDeps();
     let version = 0;

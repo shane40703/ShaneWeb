@@ -55,6 +55,7 @@ function announcementsFirestore(initial: Record<string, DocumentData> = {}) {
     collection: string;
     filters: Filter[];
     order: string[];
+    fields: string[] | null;
     limit: number | null;
   }> = [];
   /** Errors the next commits throw instead of applying their writes. */
@@ -83,15 +84,19 @@ function announcementsFirestore(initial: Record<string, DocumentData> = {}) {
     };
   };
 
-  function query(path: string, filters: Filter[], order: string[], limit: number | null) {
+  function query(
+    path: string, filters: Filter[], order: string[], limit: number | null,
+    fields: string[] | null = null,
+  ) {
     return {
       where: (field: string, op: string, value: unknown) =>
-        query(path, [...filters, [field, op, value]], order, limit),
+        query(path, [...filters, [field, op, value]], order, limit, fields),
       orderBy: (field: string, direction = 'asc') =>
-        query(path, filters, [...order, `${field} ${direction}`], limit),
-      limit: (count: number) => query(path, filters, order, count),
+        query(path, filters, [...order, `${field} ${direction}`], limit, fields),
+      select: (...mask: string[]) => query(path, filters, order, limit, mask),
+      limit: (count: number) => query(path, filters, order, count, fields),
       get: async () => {
-        queries.push({ collection: path, filters, order, limit });
+        queries.push({ collection: path, filters, order, limit, fields });
         let rows = [...docs.entries()]
           .filter(([docPath]) => parentOf(docPath) === path)
           .filter(([, data]) =>
@@ -108,7 +113,7 @@ function announcementsFirestore(initial: Record<string, DocumentData> = {}) {
         if (limit !== null) rows = rows.slice(0, limit);
         const found = rows.map(([docPath, data]) => ({
           id: idOf(docPath),
-          data: () => ({ ...data }),
+          data: () => fields ? Object.fromEntries(fields.map((key) => [key, data[key]])) : { ...data },
         }));
         return { docs: found, size: found.length };
       },
@@ -262,6 +267,7 @@ describe('GET /announcements', () => {
     expect((filters[1][2] as Timestamp).toMillis()).toBe(NOW.getTime());
     expect(order).toEqual(['expiresAt asc']);
     expect(limit).toBe(20);
+    expect(queries[0].fields).toEqual(['status', 'expiresAt', 'message']);
     // Four live documents came back (two of them unreadable): four reads.
     expect(sent.headers['x-cloud-cost']).toBe('reads=4;writes=0');
   });

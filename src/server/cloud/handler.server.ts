@@ -270,6 +270,8 @@ export async function runCloudRoute(
   } = {},
 ) {
   let fs: Metered | null = null;
+  let fill: ReturnType<PublicAnswerCache['begin']>;
+  let sharedFailure: CloudError | undefined;
   const cost = () => fs?.cost() ?? { reads: 0, writes: 0 };
   beforeHeaders(res, () => res.setHeader('X-Cloud-Cost', formatCloudCost(cost())));
   try {
@@ -296,6 +298,19 @@ export async function runCloudRoute(
     const address = route.cache && path ? path.join('/') : null;
     const kept = address ? deps.publicAnswers?.get(address, now.getTime()) : null;
     if (kept && route.cache) return sendKept(res, kept, route.cache, now);
+    if (address && route.cache && deps.publicAnswers) {
+      let pending = deps.publicAnswers.pending(address);
+      while (pending) {
+        const failure = await pending;
+        if (failure) throw failure;
+        const after = deps.now();
+        const answer = deps.publicAnswers.get(address, after.getTime());
+        if (answer) return sendKept(res, answer, route.cache, after);
+        // A write or caller-specific refusal interrupted the fill. Join any replacement
+        // another waiter has already started before trying with our own allowance.
+        pending = deps.publicAnswers.pending(address);
+      }
+    }
     const uid = route.auth === 'required' ? await authenticate(req, admin) : null;
     if (route.maxBodyBytes !== undefined) checkBodySize(req, route.maxBodyBytes);
     const ledger =
@@ -312,6 +327,8 @@ export async function runCloudRoute(
           : null,
     });
     const ctx = { uid, ip, now, fs, db: admin.db, ledger, params };
+    const tags = route.cache?.tags(ctx as CloudContext<'none'>);
+    if (address && tags) fill = deps.publicAnswers?.begin(address, tags);
     const result = await (
       route.handle as (
         ctx: CloudContext,
@@ -320,9 +337,8 @@ export async function runCloudRoute(
       ) => unknown
     )(ctx, req, res);
     if (responded(res)) return;
-    if (route.cache) {
+    if (route.cache && tags && (!address || !deps.publicAnswers || fill?.current())) {
       const { cdnMaxAge, staleWhileRevalidate, copySeconds = cdnMaxAge } = route.cache;
-      const tags = route.cache.tags(ctx as CloudContext<'none'>);
       setPublicCache(res, { tags, cdnMaxAge, staleWhileRevalidate });
       if (address && result !== undefined) {
         deps.publicAnswers?.set(address, {
@@ -336,7 +352,14 @@ export async function runCloudRoute(
     if (result === undefined) res.status(204).end();
     else res.status(200).json(result);
   } catch (error) {
-    sendCloudError(res, error, deps.now(), cost());
+    const now = deps.now();
+    if (fill) {
+      const failure = toCloudError(error, now);
+      if (failure.httpStatus !== 429) sharedFailure = failure;
+    }
+    sendCloudError(res, error, now, cost());
+  } finally {
+    fill?.finish(sharedFailure);
   }
 }
 

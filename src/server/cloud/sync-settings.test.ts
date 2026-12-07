@@ -76,6 +76,7 @@ describe('sync settings routes', () => {
       'GET /sync/progress',
       'POST /sync/progress',
       'GET /sync/progress/after/:cursor',
+      'POST /sync/progress/changes',
     ]);
     for (const { route } of syncSettingsRoutes) {
       expect(route.auth).toBe('required');
@@ -173,6 +174,12 @@ describe('sync settings routes', () => {
         body: { id: 'practice', record: record() },
       },
       { method: 'GET', path: '/sync/progress/after/not-a-cursor' },
+      { method: 'POST', path: '/sync/progress/changes', body: { after: -1 } },
+      {
+        method: 'POST',
+        path: '/sync/progress/changes',
+        body: { after: 1, cursor: 'invalid' },
+      },
     ];
     for (const init of cases) {
       const { sent, lease } = await send(init);

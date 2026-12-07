@@ -49,7 +49,7 @@ const WRITE_LIMIT = 2_000;
 const MINUTE = 60_000;
 const QUESTION = 'law-114-01';
 const PAPER = '/discussions/paper/law/114';
-const REACTIONS = `/discussions/question/${QUESTION}/reactions`;
+const QUESTION_POSTS = `/discussions/question/${QUESTION}/posts`;
 
 // ---------------------------------------------------------------------------------------------
 // The server this script starts, and nothing else.
@@ -567,6 +567,7 @@ async function run(db: Firestore) {
   });
 
   let postId = '';
+  let sharedId = '';
   let replyId = '';
   await check(
     '討論區: post, share, edit, reply, like, report, each by its own author',
@@ -587,7 +588,7 @@ async function run(db: Firestore) {
       expectStatus(answer, 200, 'share');
       assert.equal(answer.body.created, true);
       assert.equal(answer.body.post.type, 'explanation');
-      const sharedId: string = answer.body.post.id;
+      sharedId = answer.body.post.id;
 
       answer = await call('PATCH', `/discussions/posts/${postId}`, {
         token: b.token,
@@ -627,9 +628,9 @@ async function run(db: Firestore) {
       assert.deepEqual(answer.body, { reportedPostIds: [postId] });
       answer = await call('POST', '/discussions/my-reports', {
         token: a.token,
-        body: { postIds: [postId] },
+        body: { postIds: [postId], includeLikes: true },
       });
-      assert.deepEqual(answer.body, { reportedPostIds: [] });
+      assert.deepEqual(answer.body, { reportedPostIds: [], likedPostIds: [postId] });
     },
   );
 
@@ -652,7 +653,11 @@ async function run(db: Firestore) {
     assert.equal(answer.body.posts.length, 2);
     assert.deepEqual(answer.body.questionIds, [QUESTION]);
 
-    answer = await call('GET', REACTIONS);
+    answer = await call('GET', QUESTION_POSTS);
+    expectStatus(answer, 200, 'question posts');
+    assert.deepEqual(ids(answer.body.posts).sort(), [postId, sharedId].sort());
+    const reactions = `${QUESTION_POSTS}/${postId}/reactions`;
+    answer = await call('GET', reactions);
     expectStatus(answer, 200, 'reactions');
     // The question's tag alone: a post elsewhere in the paper changes nothing here.
     expectPublic(
@@ -661,11 +666,12 @@ async function run(db: Firestore) {
       `cloud-question-${QUESTION}`,
       'reactions',
     );
-    assert.deepEqual(ids(answer.body.reactions[postId].replies), [replyId]);
-    // The likers' uids, as the old likes listener exposed them.
-    assert.deepEqual(answer.body.reactions[postId].likedBy, [a.uid]);
+    assert.deepEqual(ids(answer.body.replies), [replyId]);
+    assert.equal(answer.body.likes, 1);
+    assert.equal(answer.body.likedBy, undefined);
+    assert.equal(answer.body.nextCursor, null);
 
-    for (const path of [`${PAPER}?fresh=1`, `${REACTIONS}?x=1`]) {
+    for (const path of [`${PAPER}?fresh=1`, `${reactions}?x=1`]) {
       answer = await call('GET', path);
       expectError(answer, 400, 'invalid-argument', path);
       assert.equal(answer.body.error.reason, 'query-string', path);
@@ -781,7 +787,7 @@ async function run(db: Firestore) {
       // The next Pacific midnight, read on both sides of the requests in case one passes.
       const resets = [nextUsageReset(new Date()).getTime()];
       let refused: Answer | null = null;
-      // Uploads of 25 attempts each, one write apiece, until the day's writes are granted out.
+      // Each atomic upload needs 25 document writes plus one marker write.
       for (let round = 0; round < 150 && !refused; round += 1) {
         const answer = await call('POST', '/sync/attempts/push', {
           token: a.token,
@@ -794,7 +800,8 @@ async function run(db: Firestore) {
         if (answer.status === 503) refused = answer;
         else expectStatus(answer, 200, `budget round ${round}`);
       }
-      assert.ok(refused, `${WRITE_LIMIT} writes ran out`);
+      assert.ok(refused, 'the remaining daily budget cannot cover another 26-write transaction');
+      assert.equal(refused.body.error.reason, 'daily-budget');
       // Requests without an account lease a pool of their own, a fifth of each limit
       // (anonymousLimits), which may still hold writes it leased: 公告回條 spend it too.
       let receiptRefused: Answer | null = null;
@@ -814,10 +821,11 @@ async function run(db: Firestore) {
       expectError(receiptRefused, 503, 'resource-exhausted', 'receipts spent');
       // Its own reason, so a refused public request never pauses the signed-in ones.
       assert.equal(receiptRefused.body.error.reason, 'anonymous-budget');
-      for (const answer of [
-        refused,
-        // Any later write waits as well, until the same time.
-        await call('PUT', '/sync/interface', {
+      // A refused 26-write transaction can leave up to 25 already-leased units in
+      // this instance. A two-write operation should use those units until it too is refused.
+      let smallRefused: Answer | null = null;
+      for (let round = 0; round < 13 && !smallRefused; round++) {
+        const answer = await call('PUT', '/sync/interface', {
           token: a.token,
           body: {
             preferences: {
@@ -827,8 +835,15 @@ async function run(db: Firestore) {
               optionFontSize: 16,
             },
           },
-        }),
-      ]) {
+        });
+        if (answer.status === 503) smallRefused = answer;
+        else {
+          expectStatus(answer, 200, 'spend the remaining writes');
+          assert.equal(costOf(answer), 'reads=0;writes=2');
+        }
+      }
+      assert.ok(smallRefused, 'the remaining daily budget cannot cover two writes');
+      for (const answer of [refused, smallRefused]) {
         expectError(answer, 503, 'resource-exhausted', 'spent');
         assert.equal(answer.body.error.reason, 'daily-budget');
         const { retryAt } = answer.body.error;

@@ -514,32 +514,24 @@ export function parseCloudNote(data: Readonly<Record<string, unknown>>): SyncedN
 
 /** A read with each record decoded once. */
 interface DecodedRead<T> {
-  records: { id: string; syncedAt: number | null; value: T | null }[];
+  records: { id: string; value: T | null }[];
   /**
-   * For a read of the whole collection, page by page: when its first page was read. A record
-   * written meanwhile may be missing from it, and is newer than that.
+   * Where the next full-collection delta may start. A by-ID read covers no time interval.
    */
-  readTime: number | null;
+  coveredUntil: number;
 }
 
-function decodeRead<T>(read: SyncRead, parse: (data: Record<string, unknown>) => T | null, whole = false): DecodedRead<T> {
+function decodeRead<T>(read: SyncRead, parse: (data: Record<string, unknown>) => T | null, byIds = false): DecodedRead<T> {
   return {
-    records: read.docs.map((doc) => ({ id: doc.id, syncedAt: doc.syncedAt, value: parse(doc.data) })),
-    readTime: whole ? read.readTime : null,
+    records: read.docs.map((doc) => ({ id: doc.id, value: parse(doc.data) })),
+    // The first page covers everything committed before its read. Writes during later
+    // pages and ties at millisecond precision are included by the next >= query.
+    coveredUntil: byIds || read.readTime === null ? 0 : Math.floor(read.readTime),
   };
 }
 
 function readValues<T>(read: DecodedRead<T>) {
   return read.records.flatMap((record) => (record.value ? [record.value] : []));
-}
-
-/**
- * Where the next read starts: the latest server syncedAt in a read, but for a whole read no
- * later than its first page, so a record written while it ran is read next time.
- */
-function latestSyncedAt(read: DecodedRead<unknown>) {
-  const newest = read.records.reduce((latestAt, record) => Math.max(latestAt, record.syncedAt ?? 0), 0);
-  return read.readTime === null ? newest : Math.min(newest, Math.floor(read.readTime));
 }
 
 /**
@@ -555,7 +547,7 @@ function serverAttempts(read: DecodedRead<QuizAttempt>, deleted: ReadonlySet<str
     if (record.value) attemptIds.push(record.value.id);
     else otherAttemptIds.push(record.id);
   });
-  return { attemptIds, otherAttemptIds, attemptsAfter: latestSyncedAt(read) };
+  return { attemptIds, otherAttemptIds, attemptsAfter: read.coveredUntil };
 }
 
 function serverNotes(read: DecodedRead<SyncedNote>) {
@@ -563,7 +555,7 @@ function serverNotes(read: DecodedRead<SyncedNote>) {
     noteVersions: Object.fromEntries(read.records.flatMap((record) =>
       record.value ? [[record.value.questionId, record.value.updatedAt] as const] : [],
     )),
-    notesAfter: latestSyncedAt(read),
+    notesAfter: read.coveredUntil,
   };
 }
 
@@ -852,8 +844,8 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     const sentBack = new Set<string>();
     // Decodes a read of the attempts once and merges what it holds into this device, but for
     // copies of deleted records, which are only kept aside to delete again.
-    const mergeRead = (answer: SyncRead, whole = false) => {
-      const read = decodeRead(answer, cloudAttempt, whole);
+    const mergeRead = (answer: SyncRead, byIds = false) => {
+      const read = decodeRead(answer, cloudAttempt, byIds);
       read.records.forEach((record) => {
         if (deleted.has(record.id)) sentBack.add(record.id);
       });
@@ -1013,7 +1005,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
         // Every page of it, or a failure: a read that broke off part-way removes nothing.
         const answer = await pullAttempts(checkpoint ? { mode: 'since', after: checkpoint.attemptsAfter } : { mode: 'all' }, signal);
         if (!current()) return;
-        const read = mergeRead(answer, !checkpoint);
+        const read = mergeRead(answer);
         let attemptsSeen = serverAttempts(read, deleted);
         // Missing from the server without having been deleted: they only leave the checkpoint.
         const unlisted = new Set<string>();
@@ -1035,7 +1027,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
           if (count !== null && count !== expected) {
             const whole = await pullAttempts({ mode: 'all' }, signal);
             if (!current()) return;
-            full = mergeRead(whole, true);
+            full = mergeRead(whole);
           } else if (count !== null && otherAttemptsDue(checkpoint, Date.now())) {
             // The since-read skips the records this app could not read: those alone are read
             // again, as this version may read them, or a page older than them listed them.
@@ -1045,7 +1037,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
                 chunks(ids, SYNC_RECORD_LIMITS.idsPerPull).map((part) => pullAttempts({ mode: 'ids', ids: part }, signal)),
               );
               if (!current()) return;
-              const reads = answers.map((item) => mergeRead(item));
+              const reads = answers.map((item) => mergeRead(item, true));
               const found = new Set(reads.flatMap((item) => item.records.map((record) => record.id)));
               saveCloudSyncCheckpoint(uid, {
                 attemptIds: reads.flatMap((item) => serverAttempts(item, deleted).attemptIds),
@@ -1092,7 +1084,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
 
         const noteAnswer = await pullNotes(checkpoint ? { mode: 'since', after: checkpoint.notesAfter } : { mode: 'all' }, signal);
         if (!current()) return;
-        const noteRead = decodeRead(noteAnswer, parseCloudNote, !checkpoint);
+        const noteRead = decodeRead(noteAnswer, parseCloudNote);
         const remoteNotes = readValues(noteRead);
         remoteNotes.forEach((note) =>
           syncedNoteVersions.current.set(note.questionId, note.updatedAt),

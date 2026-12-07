@@ -142,6 +142,46 @@ describe('reading progress', () => {
 });
 
 describe('listening to progress', () => {
+  it('queues markers during a paged read and requests only changes since its first page', async () => {
+    const receive = vi.fn();
+    const fail = vi.fn();
+    const stop = listenCloudProgress('alice', { receive, fail });
+    await settleCloud();
+    await cloud.answer('GET', PROGRESS, {
+      records: [raw('paper-law-114')],
+      nextCursor: 'c1',
+      readTime: 10,
+    });
+    await changed(['progress']);
+    await cloud.answer('GET', '/sync/progress/after/c1', {
+      records: [raw('practice')],
+      nextCursor: null,
+      readTime: 12,
+    });
+    const changes = '/sync/progress/changes';
+    expect(cloud.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: changes,
+      body: { after: 10, cursor: null },
+    });
+    const cleared = record({ payload: null, updatedAt: 2_000 });
+    await cloud.answer('POST', changes, {
+      records: [raw('practice', cleared)],
+      nextCursor: 'c2',
+      readTime: 15,
+    });
+    expect(cloud.calls.at(-1)?.body).toEqual({ after: 10, cursor: 'c2' });
+    expect(receive).toHaveBeenCalledTimes(1);
+    await changed(['progress']);
+    await cloud.answer('POST', changes, { records: [], nextCursor: null, readTime: 25 });
+    expect(receive).toHaveBeenLastCalledWith({ practice: cleared });
+    expect(cloud.calls.at(-1)?.body).toEqual({ after: 15, cursor: null });
+    await cloud.answer('POST', changes, { records: [], nextCursor: null, readTime: 30 });
+    expect(receive).toHaveBeenLastCalledWith({});
+    expect(fail).not.toHaveBeenCalled();
+    stop();
+  });
+
   it('reads once the marker’s first read is in, then on each progress change', async () => {
     let settleBaseline!: () => void;
     marker.baseline = new Promise((resolve) => {
