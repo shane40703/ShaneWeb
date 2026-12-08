@@ -40,19 +40,22 @@ Spark太少了
 
 1.121 上線要做的手動操作。以下都由網站管理者在 Vercel、Firebase 後台或終端機完成，不需要改程式。由上到下照順序做，順序不能換；每一步的完整說明在[文件第六節](../docs/firestore-abuse-protection.md#六上線順序你要做的事)。
 
-### push 之前（Vercel）
+### 正式部署前的設定
 
-- [ ] 到 Firebase Console → 專案設定 → 服務帳戶，按「產生新的私密金鑰」，下載 JSON 檔。檔案放在專案資料夾以外，後面清理舊資料時還要用一次。
-- [ ] 到 Vercel 新增環境變數 `FIREBASE_SERVICE_ACCOUNT_KEY`，值是整份 JSON 的內容，只勾 Production。沒有設的話，新版上線後跨裝置同步、討論區和網站公告都會停止，其他功能照常。
-- [ ] 到 Firebase Console 看 Firestore 資料庫的位置，再到 Vercel 專案設定 → Functions，把區域設在它附近。
-- [ ] 同一頁確認 Fluid Compute 是開啟的。沒開的話打開並存檔。
-- [ ] 到 Vercel Firewall 新增一條規則：`/api/*` 每個 IP 每分鐘限流（例如 300 次）。按 Save Rule 之後，還要按右上的 Review Changes，再按 Publish 才生效。
+- [x] 在 Firebase Console 建立並下載新的服務帳戶金鑰，撤銷先前截圖中顯示的金鑰。新 JSON 檔請留在專案資料夾以外，後續清理舊資料時會用到。
+- [x] 在 Vercel 設定 `FIREBASE_SERVICE_ACCOUNT_KEY`，值使用新下載的完整 JSON，類型為 Secret，環境為 Production。
+- [x] 確認 Firestore 位於台灣（`asia-east1`），Vercel Functions 選擇香港（`hkg1`）。
+- [x] 確認 Vercel Fluid Compute 已開啟。
+- [x] 發布 Vercel Firewall 的 `API rate limit`。以 `/api/` 開頭的請求按 IP 計算，每 60 秒最多 300 次，超過回傳 429。
+- [x] 在 Firestore 建立 `discussionPosts` 複合索引並確認已啟用。查詢範圍為集合，欄位依序為 `questionId` 遞增、`createdAt` 遞減。
+- [x] 在 Vercel 的 Production 加入 Config 環境變數 `NODE_OPTIONS=--experimental-require-module`，讓 Firebase Admin SDK 的依賴可以載入。
 - [ ] Vercel Pro 可以晚點再升：免費方案不會超額收費，用量超過時是整站暫停。跨裝置同步開始收費之前，或網站被暫停時，再升 Pro 並到 Settings → Billing → Spend Management 設花費上限（US$20，打開 Pause production deployments）。
 
-### push 之後馬上檢查
+### 正式部署及驗證
 
-- [ ] push main，等 Vercel 部署完成。上面的環境變數要有這一次部署才會生效。
-- [ ] 電腦和手機登入同一個帳號，在一邊作答後按「立即同步作答進度」，另一邊重新整理看得到；「跨裝置同步」卡片沒有出現「同步失敗」。
+- [x] `main` 已推送，在 Vercel 重新部署到 Production 並套用新設定。
+- [x] 修復後在正式站確認「跨裝置同步」卡片顯示「已同步」，舊作答紀錄和活動熱圖已恢復。
+- [ ] 用電腦和手機登入同一個帳號，在一邊作答後按「立即同步作答進度」，另一邊重新整理確認看得到。
 - [ ] 在一邊的討論區發一則投稿，另一邊 1–2 分鐘內看到。
 - [ ] 到 Firebase Console → Firestore → `usageLedger`，打開以今天日期命名的文件（台灣 16:00 以前是前一天的日期），`reads`、`writes` 會隨使用增加。
 - [ ] 到 Vercel → 專案 → Logs，確認沒有 500。
