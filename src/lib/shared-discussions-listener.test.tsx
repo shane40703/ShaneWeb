@@ -1160,6 +1160,212 @@ describe('discussion writes', () => {
     expect(result.current.question.posts).toEqual([]);
   });
 
+  it("reads the reader's own likes and reports once a post shows, not on later polls", async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': { likedBy: ['reader-1'] } });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: ['post-1'] }),
+    );
+    const answerPolls = async (posts: DiscussionPostDto[]) => {
+      if (api.waiting().includes(`GET ${PAPER}`)) await answerPaper(posts);
+      for (const item of posts) {
+        if (api.waiting().includes(`GET ${reactionsPath(item.id)}`))
+          await answerReactions({ [item.id]: { likedBy: ['reader-1'] } });
+      }
+    };
+
+    // Ten minutes of polls, then the page hidden and shown again: the posts and their reactions
+    // are read again, the reader's own like and report are not. A reload reads them anew.
+    for (let minute = 0; minute < 10; minute += 1) {
+      await advance(MINUTE);
+      await answerPolls([post('post-1')]);
+    }
+    setVisibility('hidden');
+    await advance(5 * MINUTE);
+    setVisibility('visible');
+    await advance(0);
+    await answerPolls([post('post-1')]);
+    expect(api.callsTo('GET', REACTIONS).length).toBeGreaterThan(5);
+    expect(api.callsTo('POST', '/discussions/my-reports')).toHaveLength(1);
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 1,
+      likedByCurrentUser: true,
+    });
+
+    // A post that shows for the first time has its own like and report read, alone.
+    await advance(MINUTE);
+    await answerPolls([post('post-2', { createdAt: '2026-11-05T00:00:00.000Z' }), post('post-1')]);
+    expect(api.callsTo('POST', '/discussions/my-reports')).toHaveLength(2);
+    expect(api.calls.at(-1)).toMatchObject({
+      path: '/discussions/my-reports',
+      body: { postIds: ['post-2'] },
+    });
+  });
+
+  it("keeps the count shown with the reader's own like until every older copy is gone", async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': { likedBy: ['reader-2'] } });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
+    );
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 1,
+      likedByCurrentUser: false,
+    });
+
+    let liked: Promise<void> = Promise.resolve();
+    act(() => {
+      liked = result.current.question.toggleLike('post-1', false);
+    });
+    await act(() => settleCloud());
+    await act(() => api.answer('PUT', '/discussions/posts/post-1/like', { liked: true }));
+    await act(() => liked);
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 2,
+      likedByCurrentUser: true,
+    });
+
+    // Copies from before the like, then ones with it, then past the eight minutes the reads
+    // alone: the count stays 2 and the heart full, without reading the reader's own like again.
+    for (let minute = 0; minute < 10; minute += 1) {
+      await advance(MINUTE);
+      if (api.waiting().includes(`GET ${PAPER}`)) await answerPaper([post('post-1')]);
+      if (api.waiting().includes(`GET ${REACTIONS}`))
+        await answerReactions({
+          'post-1': { likedBy: minute < 3 ? ['reader-2'] : ['reader-2', 'reader-1'] },
+        });
+      expect(result.current.question.posts[0]).toMatchObject({
+        likes: 2,
+        likedByCurrentUser: true,
+      });
+    }
+    expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toBeNull();
+    expect(api.callsTo('POST', '/discussions/my-reports')).toHaveLength(1);
+  });
+
+  it("keeps the count of the reader's own like across a page load", async () => {
+    signIn();
+    window.sessionStorage.setItem(
+      'shaneweb:discussion-overlay',
+      JSON.stringify({
+        posts: {},
+        replies: {},
+        likes: {
+          'post-1/reader-1': {
+            postId: 'post-1',
+            uid: 'reader-1',
+            liked: true,
+            likes: 2,
+            at: Date.now() - 1_000,
+          },
+        },
+      }),
+    );
+    const { result } = renderHook(() => useSharedDiscussions('law-114-01'));
+    await answerPaper([post('post-1')]);
+    // The copy read is still from before the like, which the server already has.
+    await answerReactions({ 'post-1': { likedBy: ['reader-2'] } });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: ['post-1'] }),
+    );
+    expect(result.current.posts[0]).toMatchObject({ likes: 2, likedByCurrentUser: true });
+  });
+
+  it('leaves the count to the reads when a like changes nothing on the server', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': { likedBy: ['reader-2'] } });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
+    );
+    // Liked on another device since the page loaded: the reads count it, the heart does not.
+    await advance(MINUTE);
+    if (api.waiting().includes(`GET ${PAPER}`)) await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': { likedBy: ['reader-2', 'reader-1'] } });
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 2,
+      likedByCurrentUser: false,
+    });
+
+    let liked: Promise<void> = Promise.resolve();
+    act(() => {
+      liked = result.current.question.toggleLike('post-1', false);
+    });
+    await act(() => settleCloud());
+    await act(() =>
+      api.answer('PUT', '/discussions/posts/post-1/like', { liked: true, changed: false }),
+    );
+    await act(() => liked);
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 2,
+      likedByCurrentUser: true,
+    });
+  });
+
+  it('reads a post liked here on until its like stops showing over the reads', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    const ids = ['post-1', 'post-2', 'post-3', 'post-4', 'post-5'];
+    const posts = ids.map((id) => post(id));
+    await answerPaper(posts);
+    await answerReactions({ 'post-1': {}, 'post-2': {}, 'post-3': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
+    );
+
+    // An older post opened on request and liked, then another older one opened instead.
+    act(() => result.current.question.openReactions('post-5'));
+    await answerReactions({ 'post-5': { likedBy: ['reader-2'] } });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
+    );
+    let liked: Promise<void> = Promise.resolve();
+    act(() => {
+      liked = result.current.question.toggleLike('post-5', false);
+    });
+    await act(() => settleCloud());
+    await act(() =>
+      api.answer('PUT', '/discussions/posts/post-5/like', { liked: true, changed: true }),
+    );
+    await act(() => liked);
+    act(() => result.current.question.openReactions('post-4'));
+    await answerReactions({ 'post-4': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
+    );
+
+    // The liked post is read with the others for the like's eight minutes: past them, the
+    // reads alone have the like, and the count agrees with the heart.
+    for (let minute = 0; minute < 10; minute += 1) {
+      await advance(MINUTE);
+      if (api.waiting().includes(`GET ${PAPER}`)) await answerPaper(posts);
+      for (const id of ids) {
+        if (api.waiting().includes(`GET ${reactionsPath(id)}`))
+          await answerReactions({
+            [id]:
+              id === 'post-5'
+                ? { likedBy: minute < 3 ? ['reader-2'] : ['reader-2', 'reader-1'] }
+                : {},
+          });
+      }
+    }
+    expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toBeNull();
+    expect(api.callsTo('GET', reactionsPath('post-5')).length).toBeGreaterThan(3);
+    expect(result.current.question.posts.find((item) => item.id === 'post-5')).toMatchObject({
+      likes: 2,
+      likedByCurrentUser: true,
+    });
+  });
+
   it('explains a failed write in Chinese, and pauses every write while a budget is spent', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     signIn();

@@ -828,17 +828,17 @@ test('likes and unlikes end as asked, whatever the button thought', async () => 
   const like = (method: 'PUT' | 'DELETE', postId = 'p1') =>
     call(method, `/discussions/posts/${postId}/like`, { uid: 'u1' });
 
-  assert.deepEqual((await like('PUT')).body, { liked: true });
+  assert.deepEqual((await like('PUT')).body, { liked: true, changed: true });
   const data = await stored('discussionPosts/p1/likes/u1');
   assert.deepEqual(Object.keys(data!).sort(), ['createdAt', 'userId']);
   assert.equal(data?.userId, 'u1');
   assert.ok(data?.createdAt instanceof Timestamp);
-  assert.deepEqual((await like('PUT')).body, { liked: true });
+  assert.deepEqual((await like('PUT')).body, { liked: true, changed: false });
   assert.equal((await limitsOf('u1'))?.likes, 1, 'liking again writes nothing');
 
-  assert.deepEqual((await like('DELETE')).body, { liked: false });
+  assert.deepEqual((await like('DELETE')).body, { liked: false, changed: true });
   assert.equal((await db.doc('discussionPosts/p1/likes/u1').get()).exists, false);
-  assert.deepEqual((await like('DELETE')).body, { liked: false });
+  assert.deepEqual((await like('DELETE')).body, { liked: false, changed: false });
   assert.deepEqual(invalidated, [], 'likes purge no CDN copy');
 
   assert.equal((await like('PUT', 'gone')).statusCode, 409);
@@ -848,7 +848,7 @@ test('likes and unlikes end as asked, whatever the button thought', async () => 
     .collection('likes')
     .doc('u1')
     .set({ userId: 'u1', createdAt: at(START) });
-  assert.deepEqual((await like('DELETE', 'gone')).body, { liked: false });
+  assert.deepEqual((await like('DELETE', 'gone')).body, { liked: false, changed: true });
 });
 
 test('a report is made once per account, privately, and only for an active post', async () => {
