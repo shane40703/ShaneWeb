@@ -40,7 +40,7 @@ const appState = vi.hoisted(() => ({
 }));
 vi.mock('@/state/app-state', () => ({ useAppState: () => appState }));
 
-const readFailure = '無法讀取共享投稿，請檢查網路連線後重試。';
+const readFailure = '無法讀取共享投稿，請檢查網路連線後重新整理網頁。';
 const PAPER = '/discussions/paper/law/114';
 const reactionsPath = (id: string) => `/discussions/question/law-114-01/posts/${id}/reactions`;
 const REACTIONS = reactionsPath('post-1');
@@ -271,7 +271,7 @@ describe('useSharedDiscussions', () => {
   it('asks for the reports at once when the reader signs in with 討論區 open', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     const { result, rerender } = renderHook(() =>
-      useSharedDiscussions('law-114-01', { poll: true }),
+      useSharedDiscussions('law-114-01'),
     );
     await answerPaper([post('post-1')]);
     await answerReactions({ 'post-1': {} });
@@ -319,7 +319,7 @@ describe('useSharedDiscussions', () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     const { result, rerender } = renderHook(
       ({ questionId, reactions }) =>
-        useSharedDiscussions(questionId, { reactions, poll: true }),
+        useSharedDiscussions(questionId, { reactions }),
       { initialProps: { questionId: 'law-114-01', reactions: true } },
     );
     await answerPaper([post('post-1'), post('post-2', { questionId: 'law-114-02' })]);
@@ -343,50 +343,44 @@ describe('useSharedDiscussions', () => {
     expect(api.callsTo('GET', /reactions$/)).toHaveLength(1);
   });
 
-  it("ends loading at once on an earlier read's posts, but not on its none", async () => {
+  it("takes the page's earlier read, its none too, without reading again", async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     await readPaperEarlier([post('post-1')]);
-    await advance(2 * MINUTE);
+    await advance(20 * MINUTE);
 
     const { result } = renderHook(() => ({
       shown: useSharedDiscussions('law-114-01', { reactions: false }),
       none: useSharedDiscussions('law-114-02', { reactions: false }),
     }));
-    // The earlier read's posts show at once; a new read is on its way, and it alone may say
-    // a question has none: the earlier one may be out of date.
+    // However old, the page's read stands for every later view: only a reload reads anew.
+    await act(async () => {});
     expect(result.current.shown).toMatchObject({
       loading: false,
       posts: [expect.objectContaining({ id: 'post-1' })],
     });
-    expect(result.current.none).toMatchObject({ loading: true, posts: [] });
-    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
-
-    await answerPaper([post('post-1')]);
     expect(result.current.none).toMatchObject({ loading: false, posts: [], error: '' });
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
+    expect(api.waiting()).toEqual([]);
   });
 
-  it('with waitForServer, keeps loading on an earlier read until a new one answers', async () => {
+  it('with waitForServer, keeps loading until the page reads the paper, and reads it once', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
-    await readPaperEarlier([post('post-1')]);
-    await advance(2 * MINUTE);
-
     const { result } = renderHook(() =>
       useSharedDiscussions('law-114-01', { reactions: false, waitForServer: true }),
     );
     expect(result.current.loading).toBe(true);
-    expect(result.current.posts).toEqual([expect.objectContaining({ id: 'post-1' })]);
-
     await answerPaper([post('post-1'), post('post-2')]);
     expect(result.current.loading).toBe(false);
     expect(result.current.posts.map((item) => item.id)).toEqual(['post-1', 'post-2']);
 
-    // Within a minute of that read, another view of the paper takes it without asking again.
+    // Another view of the paper, twenty minutes on, takes that read without asking again.
+    await advance(20 * MINUTE);
     const other = renderHook(() =>
       useSharedDiscussions('law-114-02', { reactions: false, waitForServer: true }),
     );
     await act(async () => {});
     expect(other.result.current).toMatchObject({ loading: false, posts: [] });
-    expect(api.calls).toHaveLength(2);
+    expect(api.calls).toHaveLength(1);
   });
 
   it('settles on no posts when Firebase is configured but held back', () => {
@@ -416,8 +410,7 @@ describe('useSharedDiscussions', () => {
     expect([...result.current.paper.questionIds]).toEqual([]);
   });
 
-  it("claims a read failure unless an earlier read still has the question's posts", async () => {
-    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+  it('says a failed read, and the next view of the paper reads it, since the page has none', async () => {
     const first = renderHook(() =>
       useSharedDiscussions('law-114-01', { reactions: false, waitForServer: true }),
     );
@@ -431,27 +424,13 @@ describe('useSharedDiscussions', () => {
     });
     first.unmount();
 
-    await readPaperEarlier([post('post-1')]);
-    await advance(2 * MINUTE);
-    const second = renderHook(() => ({
-      shown: useSharedDiscussions('law-114-01', {
-        reactions: false,
-        waitForServer: true,
-      }),
-      none: useSharedDiscussions('law-114-02', { reactions: false, waitForServer: true }),
-    }));
-    await act(() => api.drop('GET', PAPER));
-    // The earlier read's posts stay, possibly stale, without an error.
-    expect(second.result.current.shown).toMatchObject({ loading: false, error: '' });
-    expect(second.result.current.shown.posts).toEqual([
-      expect.objectContaining({ id: 'post-1' }),
-    ]);
-    // Its "none" may be out of date, so the failure is said instead.
-    expect(second.result.current.none).toMatchObject({
-      loading: false,
-      posts: [],
-      error: readFailure,
-    });
+    const second = renderHook(() =>
+      useSharedDiscussions('law-114-01', { reactions: false, waitForServer: true }),
+    );
+    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+    await answerPaper([post('post-1')]);
+    expect(second.result.current).toMatchObject({ loading: false, error: '' });
+    expect(second.result.current.posts).toEqual([expect.objectContaining({ id: 'post-1' })]);
   });
 
   it('keeps the local fallback without Firebase configuration, and fetches nothing', async () => {
@@ -555,6 +534,42 @@ describe("useSharedDiscussions with its paper's posts", () => {
     expect(api.waiting()).toEqual(['GET /discussions/question/law-114-04/posts']);
   });
 
+  it('keeps marker pages for the page: none read again back from another paper or 歷屆試題', async () => {
+    const first = renderQuestion('law-114-01');
+    await act(() =>
+      api.answer('GET', PAPER, {
+        ...paperAnswer([post('p1')]),
+        incompleteFrom: 'law-114-02',
+        nextCursor: 'markers-2',
+      }),
+    );
+    await act(() =>
+      api.answer('GET', PAPER + '/markers/markers-2', {
+        questionIds: ['law-114-05'],
+        nextCursor: null,
+      }),
+    );
+    expect(first.result.current.paper.questionIds.has('law-114-05')).toBe(true);
+
+    // Another paper and back, then away from 歷屆試題 and back: nothing is read again.
+    first.rerender({ questionId: 'law-113-01', prefix: 'law-113-' });
+    await act(() =>
+      api.answer('GET', '/discussions/paper/law/113', {
+        prefix: 'law-113-',
+        questionIds: [],
+        posts: [],
+      }),
+    );
+    first.rerender({ questionId: 'law-114-01', prefix: 'law-114-' });
+    first.unmount();
+    const again = renderQuestion('law-114-01');
+    await act(async () => {});
+    expect(api.waiting()).toEqual([]);
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
+    expect(api.callsTo('GET', PAPER + '/markers/markers-2')).toHaveLength(1);
+    expect(again.result.current.paper.questionIds.has('law-114-05')).toBe(true);
+  });
+
   it('reads no posts of its own, and takes them from the paper', async () => {
     const { result, rerender } = renderQuestion('law-114-01');
     expect(api.waiting()).toEqual([`GET ${PAPER}`]);
@@ -613,25 +628,23 @@ describe("useSharedDiscussions with its paper's posts", () => {
     ]);
   });
 
-  it('shows an earlier read at once, but until the new one answers only posts end the wait', async () => {
+  it("takes the page's read back from the paper's overview, its none too", async () => {
     const { result, rerender } = renderQuestion('law-114-02');
     await answerPaper([post('post-1')]);
-    // To the paper's overview and back: the paper is read anew.
+    // To the paper's overview and back: the page's read stands, and nothing is read again.
     rerender({ questionId: null, prefix: null });
     rerender({ questionId: 'law-114-02', prefix: 'law-114-' });
-    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
-    expect(result.current.paper).toMatchObject({ ready: true, settled: false });
-    // The earlier read may be stale: it cannot say this question has none.
-    expect(result.current.question).toMatchObject({ loading: true, posts: [] });
-
-    // The first question has posts in that read, so it waits no longer.
-    rerender({ questionId: 'law-114-01', prefix: 'law-114-' });
-    expect(result.current.question.loading).toBe(false);
-
-    // The new read has none for the second question either.
-    rerender({ questionId: 'law-114-02', prefix: 'law-114-' });
-    await answerPaper([post('post-1')]);
+    await act(async () => {});
+    expect(api.waiting()).toEqual([]);
+    expect(result.current.paper).toMatchObject({ ready: true, settled: true });
     expect(result.current.question).toMatchObject({ loading: false, posts: [] });
+
+    rerender({ questionId: 'law-114-01', prefix: 'law-114-' });
+    expect(result.current.question).toMatchObject({
+      loading: false,
+      posts: [expect.objectContaining({ id: 'post-1' })],
+    });
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
   });
 
   it("takes the paper's failure for its own", async () => {
@@ -648,7 +661,7 @@ describe("useSharedDiscussions with its paper's posts", () => {
     expect(result.current.question).toMatchObject({
       loading: false,
       posts: [],
-      error: '今天的雲端額度已用完，暫時無法讀取共享投稿。',
+      error: '今天的雲端額度已用完，暫時無法讀取共享投稿，額度恢復後重新整理網頁即可。',
       paused: true,
     });
   });
@@ -671,41 +684,11 @@ describe("useSharedDiscussions with its paper's posts", () => {
     });
   });
 
-  it("says the paper's failure for a question its earlier read has no posts of", async () => {
-    const { result, rerender } = renderQuestion('law-114-02');
-    await answerPaper([post('post-1')]);
-    // To the paper's overview and back: the new read fails.
-    rerender({ questionId: null, prefix: null });
-    rerender({ questionId: 'law-114-02', prefix: 'law-114-' });
-    await act(() => api.drop('GET', PAPER));
-
-    expect(result.current.paper).toMatchObject({
-      ready: true,
-      settled: true,
-      failed: true,
-      error: '',
-    });
-    // The earlier read may be out of date: its "none" is no answer.
-    expect(result.current.question).toMatchObject({
-      loading: false,
-      posts: [],
-      error: readFailure,
-    });
-
-    // A question it has posts of shows them, possibly stale, without the failure.
-    rerender({ questionId: 'law-114-01', prefix: 'law-114-' });
-    expect(result.current.question).toMatchObject({
-      loading: false,
-      posts: [expect.objectContaining({ id: 'post-1' })],
-      error: '',
-    });
-  });
-
   it("reads reactions for the question's posts alone, by their ids", async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     signIn();
     const { result } = renderHook(() => {
-      const paper = usePaperDiscussions('law-114-', { poll: true });
+      const paper = usePaperDiscussions('law-114-');
       return { question: useSharedDiscussions('law-114-01', { paper }) };
     });
     await answerPaper([post('post-1'), post('post-2', { questionId: 'law-114-02' })]);
@@ -719,35 +702,9 @@ describe("useSharedDiscussions with its paper's posts", () => {
       api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: ['post-1'] }),
     );
 
-    // An edit, a new order, or a new post on another question reads no reactions again.
-    await advance(MINUTE);
-    await answerPaper([
-      post('post-1', { content: '修改後的內容' }),
-      post('post-2', { questionId: 'law-114-02' }),
-      post('post-3', { questionId: 'law-114-02' }),
-    ]);
-    expect(api.callsTo('GET', REACTIONS)).toHaveLength(1);
     expect(result.current.question.posts).toEqual([
-      expect.objectContaining({
-        id: 'post-1',
-        content: '修改後的內容',
-        likes: 1,
-        likedByCurrentUser: true,
-      }),
+      expect.objectContaining({ id: 'post-1', likes: 1, likedByCurrentUser: true }),
     ]);
-
-    // A new post of this question is a new set of posts: read at once, and only its report.
-    await advance(MINUTE);
-    await answerPaper([
-      post('post-1'),
-      post('post-4', { createdAt: '2026-11-05T00:00:00.000Z' }),
-    ]);
-    expect(api.callsTo('GET', REACTIONS)).toHaveLength(1);
-    await answerReactions({ 'post-4': {} });
-    expect(api.calls.at(-1)).toMatchObject({
-      path: '/discussions/my-reports',
-      body: { postIds: ['post-4'] },
-    });
   });
 });
 
@@ -776,23 +733,21 @@ describe('usePaperDiscussions', () => {
     expect(result.current).toMatchObject({ ready: true, settled: true, error: '' });
   });
 
-  it('reads the paper anew back from its overview, showing the earlier read until then', async () => {
+  it("shows the page's read back from its overview, without reading again", async () => {
     const { result, rerender } = renderHook(
       ({ prefix }: { prefix: string | null }) => usePaperDiscussions(prefix),
       { initialProps: { prefix: 'law-114-' as string | null } },
     );
     await answerPaper([post('post-3', { questionId: 'law-114-03' })]);
 
-    // The paper's overview reads nothing; back on the paper, a new read starts.
+    // The paper's overview reads nothing; back on the paper, the page's read shows again.
     rerender({ prefix: null });
-    expect(api.waiting()).toEqual([]);
     rerender({ prefix: 'law-114-' });
-    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
-    expect(result.current).toMatchObject({ ready: true, settled: false });
-    expect([...result.current.questionIds]).toEqual(['law-114-03']);
-
-    await answerPaper([post('post-3', { questionId: 'law-114-03' })]);
+    await act(async () => {});
+    expect(api.waiting()).toEqual([]);
     expect(result.current).toMatchObject({ ready: true, settled: true });
+    expect([...result.current.questionIds]).toEqual(['law-114-03']);
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
   });
 
   it('drops an earlier failure once the paper is read anew', async () => {
@@ -814,90 +769,19 @@ describe('usePaperDiscussions', () => {
     expect(result.current).toMatchObject({ ready: true, settled: true, error: '' });
   });
 
-  it('keeps its read, and renders nothing, for a read that changes no post', async () => {
+  it('reads a paper once per page load: not every minute, nor when the tab or network comes back', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
-    let renders = 0;
-    const { result } = renderHook(() => {
-      renders += 1;
-      return usePaperDiscussions('law-114-', { poll: true });
-    });
-    const posts = [post('post-1'), post('post-2', { questionId: 'law-114-02' })];
-    await answerPaper(posts);
-    const { questionIds, posts: byQuestion } = result.current;
-
-    // A minute later the same posts: React may call the hook once to find nothing changed.
-    const settledRenders = renders;
-    await advance(MINUTE);
-    await answerPaper(posts);
-    await advance(MINUTE);
-    await answerPaper(posts);
-    expect(renders - settledRenders).toBeLessThanOrEqual(1);
-    expect(result.current.questionIds).toBe(questionIds);
-    expect(result.current.posts).toBe(byQuestion);
-
-    await advance(MINUTE);
-    await answerPaper([post('post-1', { content: '修改後的內容' })]);
-    expect(result.current.questionIds).not.toBe(questionIds);
-    expect(result.current.posts.get('law-114-01')).toEqual([
-      expect.objectContaining({ content: '修改後的內容' }),
-    ]);
-  });
-
-  it('reads every minute only while 討論區 is open and the page visible, and when it comes back', async () => {
-    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
-    const { rerender } = renderHook(
-      ({ poll }) => usePaperDiscussions('law-114-', { poll }),
-      {
-        initialProps: { poll: true },
-      },
-    );
-    await answerPaper([]);
-    const reads = () => api.callsTo('GET', PAPER).length;
-
-    await advance(MINUTE);
-    expect(reads()).toBe(2);
+    renderHook(() => usePaperDiscussions('law-114-'));
     await answerPaper([]);
 
-    // Hidden tabs never ask; coming back asks for what came due.
+    await advance(10 * MINUTE);
     setVisibility('hidden');
     await advance(3 * MINUTE);
-    expect(reads()).toBe(2);
     setVisibility('visible');
+    act(() => window.dispatchEvent(new Event('online')));
     await act(async () => {});
-    expect(reads()).toBe(3);
-    await answerPaper([]);
-
-    // 討論區 closed: no minute reads, only a tab coming back after half a minute.
-    rerender({ poll: false });
-    await advance(3 * MINUTE);
-    expect(reads()).toBe(3);
-    setVisibility('hidden');
-    setVisibility('visible');
-    expect(reads()).toBe(4);
-    await answerPaper([]);
-    setVisibility('hidden');
-    setVisibility('visible');
-    expect(reads()).toBe(4);
-  });
-
-  it('keeps the last read through failed reads, quietly', async () => {
-    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
-    const { result } = renderHook(() => usePaperDiscussions('law-114-', { poll: true }));
-    await answerPaper([post('post-1')]);
-
-    await advance(MINUTE);
-    await act(() =>
-      api.fail('GET', PAPER, 503, { code: 'unavailable', message: 'Firestore is down' }),
-    );
-    expect(result.current).toMatchObject({
-      ready: true,
-      settled: true,
-      failed: false,
-      error: '',
-    });
-    expect(result.current.posts.get('law-114-01')).toEqual([
-      expect.objectContaining({ id: 'post-1' }),
-    ]);
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
+    expect(api.waiting()).toEqual([]);
   });
 
   it("is ready, with an error, when the paper's read fails with nothing read before", async () => {
@@ -915,7 +799,7 @@ describe('usePaperDiscussions', () => {
       ready: true,
       settled: true,
       failed: true,
-      error: '今天的雲端額度已用完，暫時無法讀取共享投稿。',
+      error: '今天的雲端額度已用完，暫時無法讀取共享投稿，額度恢復後重新整理網頁即可。',
     });
 
     rerender({ prefix: 'law-113-' });
@@ -943,19 +827,18 @@ describe('usePaperDiscussions', () => {
 describe('discussion writes', () => {
   function renderPage(questionId = 'law-114-01') {
     return renderHook(() => {
-      const paper = usePaperDiscussions('law-114-', { poll: true });
+      const paper = usePaperDiscussions('law-114-');
       return {
         paper,
         question: useSharedDiscussions(questionId, {
           paper,
           reactions: true,
-          poll: true,
         }),
       };
     });
   }
 
-  it('posts through the API and shows the stored post over every read for eight minutes', async () => {
+  it('posts through the API and shows the stored post until the page loads again', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     signIn();
     const { result } = renderPage();
@@ -985,57 +868,14 @@ describe('discussion writes', () => {
       'mine',
     );
 
-    // The CDN's copy is still the one from before the post: it stays on top of it.
-    await advance(MINUTE);
-    await answerPaper([]);
+    // The page reads the posts no more, so the post stays over its one read, past the eight
+    // minutes a page load would still show it for.
+    await advance(20 * MINUTE);
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
     expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
-
-    await advance(MINUTE);
-    await answerPaper([stored]);
-    expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
-    // An older copy may still come after one that had it (another server instance's, or the
-    // CDN's stale one): the post stays.
-    await advance(MINUTE);
-    await answerPaper([]);
-    expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
-    // Eight minutes after the post, every older copy is gone: the reads alone show it.
-    for (let minute = 0; minute < 5; minute += 1) {
-      await advance(MINUTE);
-      await answerPaper([stored]);
-    }
-    expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toBeNull();
-    expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
-  });
-
-  it('ends the eight minutes when their timer runs while the clock reads just before', async () => {
-    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
-    signIn();
-    const { result } = renderPage();
-    await answerPaper([]);
-    let done: Promise<void> = Promise.resolve();
-    act(() => {
-      done = result.current.question.addPost('explanation', '新的詳解');
-    });
-    await act(() => settleCloud());
-    const stored = post('mine', { content: '新的詳解', authorId: 'reader-1' });
-    await act(() => api.answer('POST', '/discussions/posts', { post: stored }));
-    await act(() => done);
-    const overlay = () => window.sessionStorage.getItem('shaneweb:discussion-overlay');
-    const at = (JSON.parse(overlay() ?? '{}') as { posts: { mine: { at: number } } })
-      .posts.mine.at;
-    // A timer and Date.now() round differently, and a clock being corrected can fall behind, so
-    // the timer for the eighth minute can run while the clock still reads just before it.
-    const clock = Date.now;
-    const behind = vi.spyOn(Date, 'now').mockImplementation(() => clock() - 1);
-    for (let minute = 0; minute < 7; minute += 1) {
-      await advance(MINUTE);
-      await answerPaper([stored]);
-    }
-    await advance(at + 8 * MINUTE - clock());
-    expect(overlay()).toContain('mine');
-    behind.mockRestore();
-    await advance(1);
-    expect(overlay()).toBeNull();
+    expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toContain(
+      'mine',
+    );
   });
 
   it("keeps this tab's own posts across a page load, for eight minutes", () => {
@@ -1159,43 +999,45 @@ describe('discussion writes', () => {
     expect(result.current.question.posts).toEqual([]);
   });
 
-  it("reads each post's replies and likes, and the reader's own, once per page load", async () => {
+  it("reads the posts, each post's replies and likes, and the reader's own, once per page load", async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     signIn();
     const { result } = renderPage();
-    await answerPaper([post('post-1')]);
-    await answerReactions({ 'post-1': { likedBy: ['reader-1'] } });
+    await answerPaper([
+      post('post-1', { createdAt: '2026-11-04T00:00:00.000Z' }),
+      post('post-2', { createdAt: '2026-11-03T00:00:00.000Z' }),
+      post('post-3', { createdAt: '2026-11-02T00:00:00.000Z' }),
+      post('post-4', { createdAt: '2026-11-01T00:00:00.000Z' }),
+    ]);
+    await answerReactions({ 'post-1': { likedBy: ['reader-1'] }, 'post-2': {}, 'post-3': {} });
     await act(() =>
       api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: ['post-1'] }),
     );
 
-    // Ten minutes with 討論區 open, then the page hidden and shown again: the posts are read
-    // again; the replies, the likes and the reader's own like and report are not.
-    for (let minute = 0; minute < 10; minute += 1) {
-      await advance(MINUTE);
-      if (api.waiting().includes(`GET ${PAPER}`)) await answerPaper([post('post-1')]);
-    }
+    // Ten minutes with 討論區 open, then the page hidden and shown again: nothing is read
+    // again, neither the posts nor their replies, likes or the reader's own like and report.
+    await advance(10 * MINUTE);
     setVisibility('hidden');
     await advance(5 * MINUTE);
     setVisibility('visible');
-    await advance(0);
-    if (api.waiting().includes(`GET ${PAPER}`)) await answerPaper([post('post-1')]);
-    expect(api.callsTo('GET', PAPER).length).toBeGreaterThan(5);
+    await act(async () => {});
+    expect(api.waiting()).toEqual([]);
+    expect(api.callsTo('GET', PAPER)).toHaveLength(1);
     expect(api.callsTo('GET', REACTIONS)).toHaveLength(1);
     expect(api.callsTo('POST', '/discussions/my-reports')).toHaveLength(1);
     expect(result.current.question.posts[0]).toMatchObject({
+      id: 'post-1',
       likes: 1,
       likedByCurrentUser: true,
     });
 
-    // A post that shows for the first time is read once, alone; the first is not read again.
-    await advance(MINUTE);
-    await answerPaper([post('post-2', { createdAt: '2026-11-05T00:00:00.000Z' }), post('post-1')]);
-    expect(api.waiting()).toEqual([`GET ${reactionsPath('post-2')}`]);
-    await answerReactions({ 'post-2': {} });
+    // An older post opened on request is read once, alone.
+    act(() => result.current.question.openReactions('post-4'));
+    expect(api.waiting()).toEqual([`GET ${reactionsPath('post-4')}`]);
+    await answerReactions({ 'post-4': {} });
     expect(api.calls.at(-1)).toMatchObject({
       path: '/discussions/my-reports',
-      body: { postIds: ['post-2'] },
+      body: { postIds: ['post-4'] },
     });
     expect(api.callsTo('GET', REACTIONS)).toHaveLength(1);
   });
@@ -1571,9 +1413,8 @@ describe('discussion writes', () => {
     // The list keeps what it read.
     expect(result.current.question.posts.map((item) => item.id)).toEqual(['post-1']);
 
-    // Reads go on, and the CDN's copy answers them whatever the budget: they lift nothing.
+    // No read comes in the page to lift it: each is made once per page load.
     await advance(MINUTE);
-    await answerPaper([post('post-1')]);
     expect(result.current.question.paused).toBe(true);
     expect(publisher.result.current.paused).toBe(true);
 
@@ -1602,7 +1443,7 @@ describe('discussion writes', () => {
     );
     // The reads say the budget is spent; posting runs on the rest of it and stays on.
     expect(result.current.question).toMatchObject({
-      error: '今天的雲端額度已用完，暫時無法讀取共享投稿。',
+      error: '今天的雲端額度已用完，暫時無法讀取共享投稿，額度恢復後重新整理網頁即可。',
       paused: false,
       pausedUntil: null,
     });
@@ -1634,8 +1475,13 @@ describe('discussion writes', () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     signIn();
     const { result } = renderPage();
-    await answerPaper([post('post-1')]);
-    await answerReactions({ 'post-1': {} });
+    await answerPaper([
+      post('post-1', { createdAt: '2026-11-04T00:00:00.000Z' }),
+      post('post-2', { createdAt: '2026-11-03T00:00:00.000Z' }),
+      post('post-3', { createdAt: '2026-11-02T00:00:00.000Z' }),
+      post('post-4', { createdAt: '2026-11-01T00:00:00.000Z' }),
+    ]);
+    await answerReactions({ 'post-1': {}, 'post-2': {}, 'post-3': {} });
     await act(() =>
       api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
     );
@@ -1654,14 +1500,18 @@ describe('discussion writes', () => {
       }),
     );
     expect(result.current.question).toMatchObject({ paused: true, pausedUntil: reset });
-    // The paper's next poll misses the CDN and meets Firestore's own throttle.
-    await advance(MINUTE);
+    // An older post opened on request misses the CDN and meets Firestore's own throttle.
+    act(() => result.current.question.openReactions('post-4'));
     await act(() =>
-      api.fail('GET', PAPER, 503, {
+      api.fail('GET', reactionsPath('post-4'), 503, {
         code: 'resource-exhausted',
         reason: 'firestore-quota',
         retryAt: reset,
       }),
+    );
+    await act(() => settleCloud());
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
     );
     expect(result.current.question).toMatchObject({ paused: true, pausedUntil: reset });
     await advance(10 * MINUTE);
@@ -1681,9 +1531,8 @@ describe('discussion writes', () => {
     await act(() => settleCloud());
     await act(() => api.answer('POST', '/discussions/posts', { post: stored }));
     await act(() => done);
-    // Deleted from another device: the reads no longer have it, but the overlay keeps it.
+    // Deleted from another device: this page reads nothing again, and the overlay keeps it.
     await advance(MINUTE);
-    await answerPaper([]);
     expect(result.current.question.posts.map((item) => item.id)).toEqual(['mine']);
 
     let edit: Promise<void> = Promise.resolve();
@@ -1703,6 +1552,23 @@ describe('discussion writes', () => {
     expect(result.current.question.posts).toEqual([]);
   });
 
+  it('unmarks a question once this tab deleted every post the read had for it', async () => {
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('mine', { authorId: 'reader-1' })]);
+    expect(result.current.paper.questionIds.has('law-114-01')).toBe(true);
+
+    let pending: Promise<void> = Promise.resolve();
+    act(() => {
+      pending = result.current.question.deletePost('mine');
+    });
+    await act(async () => {});
+    await act(() => api.answer('DELETE', '/discussions/posts/mine', { ok: true }));
+    await act(() => pending);
+    expect(result.current.question.posts).toEqual([]);
+    expect(result.current.paper.questionIds.has('law-114-01')).toBe(false);
+  });
+
   it('says a read refused for the address’s daily allowance is not the connection', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     const { result } = renderHook(() => usePaperDiscussions('law-114-'));
@@ -1714,7 +1580,7 @@ describe('discussion writes', () => {
       }),
     );
     expect(result.current.error).toMatch(
-      /^這個網路今天讀取共享投稿的次數已達上限，(?:明天 )?\d{2}:\d{2} 後可以再試。$/,
+      /^這個網路今天讀取共享投稿的次數已達上限，(?:明天 )?\d{2}:\d{2} 後重新整理網頁即可讀取。$/,
     );
   });
 
@@ -1888,5 +1754,30 @@ describe('discussion first-page cache', () => {
     open(id);
     expect(api.callsTo('GET', path(id))).toHaveLength(2);
     await answer(id);
+  });
+
+  it('waits for a read the page dropped again, instead of taking it for none', async () => {
+    const row = renderHook(
+      ({ id }: { id: string | null }) =>
+        useSharedDiscussions(id, { reactions: false, questionOnly: true, waitForServer: true }),
+      { initialProps: { id: 'law-114-01' as string | null } },
+    );
+    await answer('law-114-01', [post('p1')]);
+    expect(row.result.current.posts).toHaveLength(1);
+
+    // Closed, and 37 other questions read since: the page dropped its read.
+    row.rerender({ id: null });
+    for (let number = 2; number <= 38; number++) {
+      const id = 'law-114-' + String(number).padStart(2, '0');
+      const other = open(id);
+      await answer(id);
+      other.unmount();
+    }
+    row.rerender({ id: 'law-114-01' });
+    expect(api.callsTo('GET', path('law-114-01'))).toHaveLength(2);
+    expect(row.result.current).toMatchObject({ loading: true, posts: [] });
+    await answer('law-114-01', [post('p1')]);
+    expect(row.result.current.loading).toBe(false);
+    expect(row.result.current.posts).toHaveLength(1);
   });
 });

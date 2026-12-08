@@ -225,13 +225,11 @@ export function ExamsPage({
   // Small papers share one bounded read. Beyond it the active question has its own pages.
   const paperDiscussions = usePaperDiscussions(
     currentEntry ? `${currentEntry.subject}-${currentEntry.year}-` : null,
-    { poll: tab === 'discussion' },
   );
   // The hook retains previously opened replies and likes when the discussion tab closes.
   const shared = useSharedDiscussions(currentQuestionId ?? null, {
     paper: paperDiscussions,
     reactions: tab === 'discussion',
-    poll: tab === 'discussion',
   });
   // A spent daily budget: 送出共享投稿, 回覆, 讚 and 檢舉 wait, and say until when.
   const pausedMessage =
@@ -536,7 +534,7 @@ export function ExamsPage({
       setPostContent('');
       notify(
         '投稿完成',
-        shared.enabled ? '其他使用者約 1–2 分鐘內就會看到這則內容。' : '內容已保存在目前瀏覽器。',
+        shared.enabled ? '其他使用者重新整理網頁後就會看到這則內容。' : '內容已保存在目前瀏覽器。',
       );
     } catch (reason) {
       notify(

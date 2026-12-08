@@ -70,7 +70,7 @@ const attempt: QuizAttempt = {
   unansweredCount: 0,
 };
 
-const readFailure = '無法讀取共享投稿，請檢查網路連線後重試。';
+const readFailure = '無法讀取共享投稿，請檢查網路連線後重新整理網頁。';
 const questionPath = (id: string) => '/discussions/question/' + id + '/posts';
 let api: CloudFetchStub;
 
@@ -221,42 +221,32 @@ describe('AttemptReview discussion reads', () => {
     expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
   });
 
-  it("does not take an earlier read's none for no discussion", async () => {
+  it("takes the page's earlier read, its none too, without reading again", async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') });
     await readEarlier('law-114-02', []);
-    vi.setSystemTime(new Date('2026-11-28T12:02:00Z'));
+    vi.setSystemTime(new Date('2026-11-28T12:20:00Z'));
 
     const { row } = renderReview();
     open(row, 'law-114-02');
-    // Read minutes ago, perhaps out of date: a new read is asked for and waited for.
-    expect(api.waiting()).toEqual([`GET ${questionPath('law-114-02')}`]);
-    expect(row('law-114-02').getByRole('status')).toHaveTextContent(
-      '正在載入詳解與討論…',
-    );
-    expect(row('law-114-02').queryByText('尚未有詳解或討論。')).not.toBeInTheDocument();
-
-    await answerQuestion('law-114-02', []);
+    // Read earlier on the page, however long ago: that read stands, and only a reload reads anew.
+    await act(() => settleCloud());
+    expect(api.waiting()).toEqual([]);
     expect(row('law-114-02').getByText('尚未有詳解或討論。')).toBeInTheDocument();
     expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
+    expect(api.calls).toHaveLength(1);
   });
 
-  it("shows an earlier read's posts at once and keeps loading until the new read answers", async () => {
+  it("shows the page's earlier read of a row's posts at once, without reading again", async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') });
     await readEarlier('law-114-02', [post('post-1', 'law-114-02', '先前讀到的筆記')]);
-    vi.setSystemTime(new Date('2026-11-28T12:02:00Z'));
+    vi.setSystemTime(new Date('2026-11-28T12:20:00Z'));
 
     const { row } = renderReview();
     open(row, 'law-114-02');
+    await act(() => settleCloud());
     expect(row('law-114-02').getByText('先前讀到的筆記')).toBeInTheDocument();
-    expect(row('law-114-02').getByRole('status')).toBeInTheDocument();
-
-    await answerQuestion('law-114-02', [
-      post('post-1', 'law-114-02', '先前讀到的筆記'),
-      post('post-2', 'law-114-02', '後來分享的筆記'),
-    ]);
-    expect(row('law-114-02').getByText('先前讀到的筆記')).toBeInTheDocument();
-    expect(row('law-114-02').getByText('後來分享的筆記')).toBeInTheDocument();
     expect(row('law-114-02').queryByRole('status')).not.toBeInTheDocument();
+    expect(api.calls).toHaveLength(1);
   });
 
   it("says a failed read instead of an earlier read's none", async () => {

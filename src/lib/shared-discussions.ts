@@ -8,7 +8,6 @@ import {
 } from 'react';
 import { useOptionalCloudSync } from '@/components/cloud-sync-provider';
 import { CloudApiError, cloudFetch, isCloudPaused } from '@/lib/cloud-api';
-import { createVisiblePoller } from '@/lib/cloud-poll';
 import {
   addressLimitMessage,
   dailyLimitMessage,
@@ -56,11 +55,12 @@ export interface DiscussionPublishResult {
   imagesShared: boolean;
 }
 
-const READ_FAILURE = '無法讀取共享投稿，請檢查網路連線後重試。';
+// Each read is made once per page load (see OVERLAY_TTL_MS): a failed one says to reload.
+const READ_FAILURE = '無法讀取共享投稿，請檢查網路連線後重新整理網頁。';
 /** Nothing the network or a retry can fix: a deployment without the server's key. */
 const READ_UNAVAILABLE = '共享投稿暫時無法使用。';
-const READ_PAUSED = '今天的雲端額度已用完，暫時無法讀取共享投稿。';
-const READ_TOO_OFTEN = '讀取共享投稿太頻繁，請稍候再試。';
+const READ_PAUSED = '今天的雲端額度已用完，暫時無法讀取共享投稿，額度恢復後重新整理網頁即可。';
+const READ_TOO_OFTEN = '讀取共享投稿太頻繁，請稍候再重新整理網頁。';
 
 /** What a failed read of the posts says, by why it failed. */
 function readFailureOf(error: unknown) {
@@ -75,19 +75,16 @@ function readFailureOf(error: unknown) {
   return isCloudPaused(error) ? READ_PAUSED : READ_FAILURE;
 }
 
-/** 討論區 open and the page visible: posts read again this often (replies and likes are not). */
-const PAPER_POLL_MS = 60_000;
-/** A tab coming back reads again only when its last read is at least this old. */
-const VISIBLE_MIN_GAP_MS = 30_000;
-/** A view that opens within this long of a paper's read takes that read as current. */
-const PAPER_FRESH_MS = 60_000;
 /**
- * How long this tab shows its own writes over what it reads. A read may still be older than a
- * write for a while after one that showed it: the CDN keeps a copy 60 s and may serve it 300 s
- * past that while it fetches anew, and another server instance may hand it a copy from before
- * the write for 15 s (its copySeconds). Eight minutes covers all of it and the next poll.
- * Replies and likes are read once per page load, not polled: this tab's own stay as long as
- * the page does, and the eight minutes only decide whether the next page load shows them.
+ * Every discussion read is made once per page load: the posts of each paper or question, and
+ * each post's replies and likes. Nothing reads them again, not on a timer, not when the tab
+ * comes back, not back from another page; a reload does.
+ *
+ * How long a page load still shows this tab's own writes over what it reads: the CDN keeps a
+ * copy 60 s and may serve it 300 s past that while it fetches anew, and another server instance
+ * may hand it a copy from before the write for 15 s (its copySeconds), so a read made soon after
+ * a write may lack it. Eight minutes covers all of it. In the page itself nothing is read again,
+ * so this tab's own writes stay over the one read for as long as the page does.
  */
 const OVERLAY_TTL_MS = 8 * 60_000;
 const OVERLAY_STORAGE_KEY = 'shaneweb:discussion-overlay';
@@ -160,8 +157,8 @@ function noteFailure(error: unknown) {
 
 /**
  * A write that goes through lifts it early. Reads prove nothing: a public one may come from
- * the CDN's copy, which answers whatever the budget, so it would lift the pause every minute
- * while writes are still refused. Otherwise it lasts until the time the server named.
+ * the CDN's copy, which answers whatever the budget, so it would lift the pause while writes
+ * are still refused. Otherwise it lasts until the time the server named.
  */
 function noteWritten() {
   setPausedUntil(null);
@@ -179,7 +176,7 @@ function usePausedUntil(enabled: boolean) {
   return useSyncExternalStore(subscribePause, enabled ? currentPause : nothing, nothing);
 }
 
-// ---- The overlay: this tab's own writes, shown over every read for OVERLAY_TTL_MS ----
+// ---- The overlay: this tab's own writes, shown over the page's reads (see OVERLAY_TTL_MS) ----
 
 interface OverlayPost {
   questionId: string;
@@ -219,17 +216,13 @@ interface Overlay {
 const EMPTY_OVERLAY: Overlay = { posts: {}, replies: {}, likes: {} };
 /** Null until read from sessionStorage, which keeps it across a full page load. */
 let overlayState: Overlay | null = null;
-let overlayTimer: ReturnType<typeof setTimeout> | null = null;
 const overlayListeners = new Set<() => void>();
 
 const isTime = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 
-/**
- * Entries newer than the TTL; the same object when none expired. Replies and likes leave only at
- * a page load (`all`): the page does not read them again, so its own stay over the one read.
- */
-function pruneOverlay(current: Overlay, now: number, all = false): Overlay {
+/** Entries newer than the TTL, at a page load: the page itself keeps every entry it makes. */
+function pruneOverlay(current: Overlay, now: number): Overlay {
   const live = <T extends { at: number }>(entries: Readonly<Record<string, T>>) => {
     const kept = Object.entries(entries).filter(
       ([, entry]) => entry.at + OVERLAY_TTL_MS > now,
@@ -239,8 +232,8 @@ function pruneOverlay(current: Overlay, now: number, all = false): Overlay {
       : Object.fromEntries(kept);
   };
   const posts = live(current.posts);
-  const replies = all ? live(current.replies) : current.replies;
-  const likes = all ? live(current.likes) : current.likes;
+  const replies = live(current.replies);
+  const likes = live(current.likes);
   return posts === current.posts && replies === current.replies && likes === current.likes
     ? current
     : { posts, replies, likes };
@@ -311,36 +304,15 @@ function overlaySnapshot(): Overlay {
     overlayState =
       typeof window === 'undefined'
         ? EMPTY_OVERLAY
-        : pruneOverlay(storedOverlay(), Date.now(), true);
-    scheduleOverlayPrune();
+        : pruneOverlay(storedOverlay(), Date.now());
   }
   return overlayState;
 }
 
-function scheduleOverlayPrune() {
-  if (overlayTimer !== null) clearTimeout(overlayTimer);
-  overlayTimer = null;
-  const current = overlayState ?? EMPTY_OVERLAY;
-  // Only posts leave while the page lasts (see pruneOverlay).
-  const times = Object.values(current.posts).map((entry) => entry.at);
-  if (!times.length) return;
-  const due = Math.min(...times) + OVERLAY_TTL_MS - Date.now();
-  overlayTimer = setTimeout(
-    () => {
-      overlayTimer = null;
-      updateOverlay((value) => value);
-      // A timer and Date.now() round differently, and a clock being corrected can fall behind:
-      // run a little before its time, it pruned nothing and armed no timer, so wait again.
-      if (overlayTimer === null) scheduleOverlayPrune();
-    },
-    Math.min(2 ** 31 - 1, Math.max(0, due)),
-  );
-}
-
-/** Applies `change` (and the TTL), keeps the result for this tab's session and tells every view. */
+/** Applies `change`, keeps the result for this tab's session and tells every view. */
 function updateOverlay(change: (current: Overlay) => Overlay) {
   const current = overlaySnapshot();
-  const next = pruneOverlay(change(current), Date.now());
+  const next = change(current);
   if (next === current) return;
   overlayState = next;
   try {
@@ -356,7 +328,6 @@ function updateOverlay(change: (current: Overlay) => Overlay) {
   } catch {
     // Blocked storage: the overlay still lasts until this page goes.
   }
-  scheduleOverlayPrune();
   overlayListeners.forEach((listener) => listener());
 }
 
@@ -448,9 +419,6 @@ interface PaperRead {
 interface PaperEntry {
   /** The last successful first page for this paper or question. */
   read: PaperRead | null;
-  /** When the last good read arrived, and when a read last started. */
-  fetchedAt: number;
-  askedAt: number;
   request: Promise<PaperRead> | null;
   /** What the last read's failure says; empty once a read arrives. */
   failure: string;
@@ -458,6 +426,10 @@ interface PaperEntry {
 }
 
 const papers = new Map<string, PaperEntry>();
+/**
+ * Reads no view shows are kept within these limits. One dropped is read again when shown again:
+ * the one exception to reading each paper or question once per page load.
+ */
 const MAX_IDLE_PAGES = 32;
 // The serialized comparison key covers all retained text, including long legacy image URLs.
 const MAX_IDLE_PAGE_CHARACTERS = 2 * 1024 * 1024;
@@ -471,6 +443,8 @@ function trimIdlePages() {
     const characters = entry.read?.key.length ?? 0;
     if (pagesLeft === 0 || characters > charactersLeft) {
       papers.delete(prefix);
+      extraPages.delete(`markers:${prefix}`);
+      extraPages.delete(`posts:${prefix}`);
     } else {
       pagesLeft--;
       charactersLeft -= characters;
@@ -489,8 +463,6 @@ function paperEntry(prefix: string) {
   } else {
     entry = {
       read: null,
-      fetchedAt: -Infinity,
-      askedAt: -Infinity,
       request: null,
       failure: '',
       listeners: new Set(),
@@ -566,13 +538,11 @@ function fetchPaper(prefix: string): Promise<PaperRead> {
   if (entry.request) return entry.request;
   const path = readPath(prefix);
   if (!path) return Promise.reject(unreadable());
-  entry.askedAt = Date.now();
   const request = cloudFetch<unknown>(path)
     .then(
       (answer) => {
         const read = readPage(answer, entry.read, prefix);
         entry.read = read;
-        entry.fetchedAt = Date.now();
         entry.failure = '';
         return read;
       },
@@ -593,12 +563,10 @@ function fetchPaper(prefix: string): Promise<PaperRead> {
   return request;
 }
 
-/** The paper's read when one arrived within `maxAgeMs`, otherwise a new one. */
-function loadPaper(prefix: string, maxAgeMs: number) {
+/** The paper's read on this page when there is one, otherwise a new one: once per page load. */
+function loadPaper(prefix: string) {
   const entry = paperEntry(prefix);
-  if (!entry.request && entry.read && Date.now() - entry.fetchedAt < maxAgeMs) {
-    return Promise.resolve(entry.read);
-  }
+  if (!entry.request && entry.read) return Promise.resolve(entry.read);
   return fetchPaper(prefix);
 }
 
@@ -623,31 +591,66 @@ function usePaperCopy(prefix: string | null) {
   return useSyncExternalStore(subscribe, snapshot, nothing);
 }
 
-/** Follow marker pages in the background and load post pages on request. A refresh
- * with a different first page or a different question discards its continuations. */
+interface ExtraPages {
+  head: PaperRead;
+  pages: PaperRead[];
+  busy: boolean;
+  error: string;
+}
+
+/**
+ * Continuation pages by kind and resource, kept for the whole page as the first pages are:
+ * leaving a paper or 歷屆試題 and coming back reads none of them again.
+ */
+const extraPages = new Map<string, ExtraPages>();
+const extraListeners = new Set<() => void>();
+
+function setExtraPages(
+  key: string,
+  change: (current: ExtraPages | undefined) => ExtraPages | undefined,
+) {
+  const before = extraPages.get(key);
+  const after = change(before);
+  if (after === before) return;
+  if (after) extraPages.set(key, after);
+  else extraPages.delete(key);
+  extraListeners.forEach((listener) => listener());
+}
+
+const subscribeExtraPages = (listener: () => void) => {
+  extraListeners.add(listener);
+  return () => {
+    extraListeners.delete(listener);
+  };
+};
+const noExtraPages = () => undefined;
+
+/** Follow marker pages in the background and load post pages on request, once per page load.
+ * Another first page (one read again after the page dropped it) starts its continuations anew. */
 function useExtraPages(
   resource: string | null,
   head: PaperRead | null,
   kind: 'markers' | 'posts',
 ) {
-  const [tail, setTail] = useState<{
-    head: PaperRead;
-    pages: PaperRead[];
-    busy: boolean;
-    error: string;
-  } | null>(null);
-  const pending = useRef<PaperRead | null>(null);
+  const key = resource === null ? null : `${kind}:${resource}`;
+  const snapshot = useCallback(
+    () => (key === null ? undefined : extraPages.get(key)),
+    [key],
+  );
+  const tail = useSyncExternalStore(subscribeExtraPages, snapshot, noExtraPages);
   const current = tail?.head === head ? tail : null;
   const last = current?.pages.at(-1) ?? head;
   const cursor = last?.nextCursor ?? null;
   const load = useCallback(async (restart = false) => {
     const next = restart ? head?.nextCursor : cursor;
-    if (!resource || !next || !head || pending.current === head) return;
+    if (!resource || key === null || !next || !head) return;
+    // One load at a time for the resource, whichever view asked for it.
+    const loading = extraPages.get(key);
+    if (loading?.head === head && loading.busy) return;
     const path = readPath(resource);
     if (!path) return;
-    pending.current = head;
     const pages = restart ? [] : (current?.pages ?? []);
-    setTail({ head, pages, busy: true, error: '' });
+    setExtraPages(key, () => ({ head, pages, busy: true, error: '' }));
     try {
       const data = await cloudFetch<unknown>(
         path + (kind === 'markers' ? '/markers/' : '/page/') + next,
@@ -660,22 +663,20 @@ function useExtraPages(
       ) {
         throw unreadable();
       }
-      setTail((old) =>
+      setExtraPages(key, (old) =>
         old?.head === head
           ? { head, pages: [...pages, page], busy: false, error: '' }
           : old,
       );
     } catch (error) {
       noteFailure(error);
-      setTail((old) =>
+      setExtraPages(key, (old) =>
         old?.head === head
           ? { head, pages, busy: false, error: readFailureOf(error) }
           : old,
       );
-    } finally {
-      if (pending.current === head) pending.current = null;
     }
-  }, [current, cursor, head, kind, resource]);
+  }, [current, cursor, head, key, kind, resource]);
   useEffect(() => {
     if (kind === 'markers' && cursor && !current?.busy && !current?.error) {
       void load();
@@ -739,6 +740,13 @@ function mergePaper(read: PaperRead | null, current: Overlay, prefix: string | n
       own.filter(([, entry]) => entry.questionId === questionId),
     );
     if (list.length) posts.set(questionId, list);
+    else if (
+      read?.byQuestion.has(questionId) &&
+      (read.incompleteFrom === null || questionId < read.incompleteFrom)
+    ) {
+      // The read had all of this question's posts, and this tab deleted every one of them.
+      questionIds.delete(questionId);
+    }
     if (own.some(([, entry]) => entry.questionId === questionId && entry.post)) {
       questionIds.add(questionId);
     }
@@ -749,12 +757,9 @@ function mergePaper(read: PaperRead | null, current: Overlay, prefix: string | n
 /**
  * Share a bounded preview between the question and the tiles. The first unconsumed question
  * marks the start of uncertain coverage. Additional marker pages contain only question IDs.
- * A stale preview can show known posts while a fresh read settles.
+ * Each paper is read once per page load (see OVERLAY_TTL_MS).
  */
-export function usePaperDiscussions(
-  prefix: string | null,
-  { poll = false }: { poll?: boolean } = {},
-) {
+export function usePaperDiscussions(prefix: string | null) {
   const { state } = useAppState();
   const enabled = firebaseConfigurationAvailable();
   const unavailable = useFirebaseUnavailable(enabled);
@@ -766,8 +771,9 @@ export function usePaperDiscussions(
   // The paper whose new read has answered, and the one it failed for.
   const [settledPrefix, setSettledPrefix] = useState<string | null>(null);
   const [failedPrefix, setFailedPrefix] = useState<string | null>(null);
-  // Each paper on screen is read anew, back from its overview or another paper too: until that
-  // read answers, an earlier answer or failure is not this one's.
+  // Each paper is read once per page load: back from its overview or another paper, that read
+  // shows again. Until this paper's read answers, another paper's answer or failure is not
+  // this one's.
   const [readingFor, setReadingFor] = useState(prefix);
   if (readingFor !== prefix) {
     setReadingFor(prefix);
@@ -778,7 +784,7 @@ export function usePaperDiscussions(
   useEffect(() => {
     if (readPrefix === null || !getFirebaseServices()) return;
     let active = true;
-    void fetchPaper(readPrefix).then(
+    void loadPaper(readPrefix).then(
       () => {
         if (!active) return;
         setSettledPrefix(readPrefix);
@@ -795,44 +801,6 @@ export function usePaperDiscussions(
       active = false;
     };
   }, [readPrefix]);
-
-  useEffect(() => {
-    if (readPrefix === null || !getFirebaseServices()) return;
-    let active = true;
-    // A failed refresh leaves the read on screen as it is; the poller tries again later.
-    const refresh = async () => {
-      await fetchPaper(readPrefix);
-      if (active) setFailedPrefix(null);
-    };
-    if (poll) {
-      const entry = paperEntry(readPrefix);
-      const poller = createVisiblePoller({
-        intervalMs: PAPER_POLL_MS,
-        minGapMs: VISIBLE_MIN_GAP_MS,
-        // Opening 討論區 after a while away reads at once; right after a read, a minute later.
-        immediate: entry.request === null && Date.now() - entry.askedAt >= PAPER_POLL_MS,
-        lastRunAt: entry.askedAt,
-        run: refresh,
-      });
-      poller.start();
-      return () => {
-        active = false;
-        poller.stop();
-      };
-    }
-    const onVisible = () => {
-      if (document.visibilityState !== 'visible') return;
-      if (Date.now() - paperEntry(readPrefix).askedAt < VISIBLE_MIN_GAP_MS) return;
-      refresh().catch(() => undefined);
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('online', onVisible);
-    return () => {
-      active = false;
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('online', onVisible);
-    };
-  }, [poll, readPrefix]);
 
   const merged = useMemo(
     () => mergePaper(copy, overlay, readPrefix),
@@ -1078,7 +1046,7 @@ const POST_GONE = new Set(['post-deleted', 'no-post']);
 /**
  * A signed-in write: success lifts a pause, failure explains itself in Chinese. `gone` runs when
  * the server says the post is gone, so it leaves this tab at once: the overlay would otherwise
- * keep showing this tab's own copy of it for minutes.
+ * keep showing this tab's own copy of it until the page loads again.
  */
 async function write<T extends object>(
   path: string,
@@ -1194,15 +1162,13 @@ export function useDiscussionPublisher(questionId: QuestionId) {
 /**
  * A question's posts. Passing questionOnly reads the active question without a paper overview.
  * Without either option, the posts come from the read of the question's paper, which every view of
- * the paper's questions on the page shares: a read younger than a minute is taken as it is,
- * an older one shows its posts at once while a new one is made (its "none" may be out of
- * date, so that waits for the new one), and the tab coming back reads again.
+ * the paper's questions on the page shares. Each read is made once per page load (see
+ * OVERLAY_TTL_MS): a later view takes the page's read as it is, and only a reload reads anew.
  * `reactions: false` reads the posts alone, for views that show no replies or likes:
  * otherwise the question's replies and likes are read too, and, signed in, which of them this
- * account liked or reported: once per post per page load, so what changed since shows after a
- * reload. `poll` (討論區 open, the tab visible) reads the posts alone again every minute.
- * `waitForServer` keeps `loading` until a new read (or one under a minute old) has answered,
- * beside an older read's posts too, for a view that reads on demand.
+ * account liked or reported.
+ * `waitForServer` keeps `loading` until the read has answered (one made earlier on the page
+ * counts), not ending at once on posts shown from elsewhere, for a view that reads on demand.
  * `paper` takes the posts from usePaperDiscussions: `loading` lasts until it is ready, and
  * until it has settled only posts end the wait.
  * A failed read is the question's error, unless an earlier read still shows posts of it:
@@ -1215,13 +1181,11 @@ export function useSharedDiscussions(
     waitForServer = false,
     paper,
     questionOnly = false,
-    poll = false,
   }: {
     reactions?: boolean;
     waitForServer?: boolean;
     paper?: PaperDiscussions;
     questionOnly?: boolean;
-    poll?: boolean;
   } = {},
 ) {
   const { state, dispatch } = useAppState();
@@ -1253,49 +1217,22 @@ export function useSharedDiscussions(
   useEffect(() => {
     if (resource === null || questionId === null || !getFirebaseServices()) return;
     let active = true;
-    const load = () =>
-      loadPaper(resource, PAPER_FRESH_MS).then(
-        () => {
-          if (!active) return;
-          setLoadedQuestionId(resource);
-          setFailedQuestionId(null);
-        },
-        () => {
-          if (!active) return;
-          setLoadedQuestionId(resource);
-          setFailedQuestionId(resource);
-        },
-      );
-    void load();
-    const poller =
-      direct && poll
-        ? createVisiblePoller({
-            intervalMs: PAPER_POLL_MS,
-            minGapMs: VISIBLE_MIN_GAP_MS,
-            immediate: false,
-            lastRunAt: paperEntry(resource).askedAt,
-            run: async () => {
-              await fetchPaper(resource);
-              if (active) {
-                setFailedQuestionId(null);
-                setLoadedQuestionId(resource);
-              }
-            },
-          })
-        : null;
-    poller?.start();
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void load();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('online', onVisible);
+    void loadPaper(resource).then(
+      () => {
+        if (!active) return;
+        setLoadedQuestionId(resource);
+        setFailedQuestionId(null);
+      },
+      () => {
+        if (!active) return;
+        setLoadedQuestionId(resource);
+        setFailedQuestionId(resource);
+      },
+    );
     return () => {
       active = false;
-      poller?.stop();
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('online', onVisible);
     };
-  }, [direct, poll, resource, questionId]);
+  }, [resource, questionId]);
 
   // The paper's read keeps each question's list as it is until one of its posts changes.
   const questionPosts = useMemo(() => {
@@ -1711,11 +1648,13 @@ export function useSharedDiscussions(
     [dispatch, enabled, requireUser],
   );
 
-  // An earlier read's posts end the wait at once; its "none" may be stale, so that waits.
+  // A read's posts end the wait at once; a "none" waits for the read to answer. A read the page
+  // dropped to save memory (trimIdlePages) is waited for again, not taken for none.
   const loaded =
     paper && fromPaper
       ? paper.ready && (paper.settled || questionPosts.length > 0)
-      : loadedQuestionId === resource ||
+      : (loadedQuestionId === resource &&
+          (copy !== null || failedQuestionId === resource)) ||
         (!waitForServer && copy !== null && questionPosts.length > 0);
   // Nothing to read (no question, a crawler, a question outside the catalog): no wait.
   const reading =
@@ -1769,9 +1708,8 @@ export function forgetSharedDiscussions() {
   reactionReadState = NO_REACTION_READS;
   readReactionPaths.clear();
   checkedViewerPosts.clear();
+  extraPages.clear();
   overlayState = null;
-  if (overlayTimer !== null) clearTimeout(overlayTimer);
-  overlayTimer = null;
   setPausedUntil(null);
   try {
     sessionStorage.removeItem(OVERLAY_STORAGE_KEY);

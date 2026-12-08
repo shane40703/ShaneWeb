@@ -45,7 +45,7 @@ describe('QuestionExplanationContent', () => {
   });
 
   it('shows an explicit read failure without hiding the built-in text or claiming it is empty', () => {
-    shared.error = '無法讀取共享投稿，請檢查網路連線後重試。';
+    shared.error = '無法讀取共享投稿，請檢查網路連線後重新整理網頁。';
     render(<QuestionExplanationContent question={{ ...question, explanation: '仍可讀取的內建詳解' }} />);
     expect(screen.getByRole('alert')).toHaveTextContent(shared.error);
     expect(screen.getByText('仍可讀取的內建詳解')).toBeInTheDocument();

@@ -69,7 +69,7 @@ function post(id: string, questionId: string, content: string): DiscussionPostDt
 const questions = [question('law-114-01', 1), question('law-114-02', 2)];
 const sharedPost = post('post-1', 'law-114-01', '共享的詳解');
 const secondPost = post('post-2', 'law-114-02', '第二題的詳解');
-const readFailure = '無法讀取共享投稿，請檢查網路連線後重試。';
+const readFailure = '無法讀取共享投稿，請檢查網路連線後重新整理網頁。';
 const PAPER = '/discussions/paper/law/114';
 
 let api: CloudFetchStub;
@@ -176,22 +176,19 @@ describe('ExamsPage discussion reads', () => {
     ).toBeInTheDocument();
   });
 
-  it("does not take the paper's earlier read for no explanation", async () => {
+  it("takes the page's read back from the paper's overview, its none too", async () => {
     const view = render(page());
     await answerPaper([sharedPost]);
-    // To the paper's overview and on to the second question: the paper is read anew.
+    // To the paper's overview and on to the second question: the page's read stands.
     router.query = { slug: ['law', '114'] };
     view.rerender(page());
     router.query = { slug: examsSlug('law-114-02') };
     view.rerender(page());
-    expect(api.waiting()).toEqual([`GET ${PAPER}`]);
+    await act(() => settleCloud());
+    expect(api.waiting()).toEqual([]);
 
-    // The earlier read may be stale, so it cannot say this question has none.
+    // That read has no explanation for this question, and only a reload reads anew.
     fireEvent.click(screen.getByRole('button', { name: '看解答' }));
-    expect(screen.getByText('正在載入詳解…')).toBeInTheDocument();
-    expect(screen.queryByText('目前尚無詳解。')).not.toBeInTheDocument();
-
-    await answerPaper([sharedPost]);
     expect(screen.getByText('目前尚無詳解。')).toBeInTheDocument();
     expect(screen.queryByText('正在載入詳解…')).not.toBeInTheDocument();
   });
@@ -273,27 +270,6 @@ describe('ExamsPage discussion reads', () => {
     expect(screen.queryByText('正在載入共享投稿…')).not.toBeInTheDocument();
   });
 
-  it('says a failed new read for a question the earlier read had no posts of', async () => {
-    const view = render(page());
-    await answerPaper([sharedPost]);
-    // To the paper's overview and on to the second question's 討論區: the new read fails.
-    router.query = { slug: ['law', '114'] };
-    view.rerender(page());
-    router.query = { slug: examsSlug('law-114-02'), tab: 'discussion' };
-    view.rerender(page());
-    await act(() => api.drop('GET', PAPER));
-
-    // The earlier read has nothing for this question, but it may be out of date.
-    expect(screen.getByRole('alert')).toHaveTextContent(readFailure);
-    expect(screen.queryByText('正在載入共享投稿…')).not.toBeInTheDocument();
-
-    // The first question's posts in that read still show, without the failure.
-    router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
-    view.rerender(page());
-    expect(screen.getByText('共享的詳解')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-  });
-
   it("waits for the paper's new read back from its overview, without the old failure", async () => {
     router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
     const view = render(page());
@@ -314,7 +290,7 @@ describe('ExamsPage discussion reads', () => {
     expect(screen.getByText('共享的詳解')).toBeInTheDocument();
   });
 
-  it('shows a new post at once, and says others see it within a minute', async () => {
+  it('shows a new post at once, and says others see it after a reload', async () => {
     router.query = { slug: examsSlug('law-114-01'), tab: 'discussion' };
     render(page());
     await answerPaper([]);
@@ -346,7 +322,7 @@ describe('ExamsPage discussion reads', () => {
     );
 
     expect(
-      await screen.findByText('其他使用者約 1–2 分鐘內就會看到這則內容。'),
+      await screen.findByText('其他使用者重新整理網頁後就會看到這則內容。'),
     ).toBeInTheDocument();
     expect(screen.getByText('我的共享詳解')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '編輯' })).toBeInTheDocument();

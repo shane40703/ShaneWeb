@@ -357,7 +357,7 @@ export function discussionPausedMessage(pausedUntil: number, now = Date.now()) {
  * address (a school, a carrier) share it, so it says so rather than blaming the connection.
  */
 export function addressLimitMessage(resetAt: number, now = Date.now()) {
-  return `這個網路今天讀取共享投稿的次數已達上限，${resumeClock(resetAt, now)} 後可以再試。`;
+  return `這個網路今天讀取共享投稿的次數已達上限，${resumeClock(resetAt, now)} 後重新整理網頁即可讀取。`;
 }
 
 /**
