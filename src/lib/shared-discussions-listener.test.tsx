@@ -493,7 +493,7 @@ describe("useSharedDiscussions with its paper's posts", () => {
     );
   }
 
-  it('uses the complete part of a paper, follows each cursor only on demand, and retries the same marker page', async () => {
+  it('loads marker pages automatically, retries a failed marker page on request, and loads posts on demand', async () => {
     const { result, rerender } = renderQuestion('law-114-01');
     const q2 = 'law-114-02';
     const questionPath = '/discussions/question/' + q2 + '/posts';
@@ -504,6 +504,9 @@ describe("useSharedDiscussions with its paper's posts", () => {
         nextCursor: 'markers-2',
       }),
     );
+    expect(api.waiting()).toEqual(['GET ' + PAPER + '/markers/markers-2']);
+    await act(() => api.drop('GET', PAPER + '/markers/markers-2'));
+    expect(result.current.paper.markerError).toBe(readFailure);
     expect(api.waiting()).toEqual([]);
     expect(result.current.question.posts.map((p) => p.id)).toEqual(['p1']);
 
@@ -531,16 +534,21 @@ describe("useSharedDiscussions with its paper's posts", () => {
     expect(result.current.paper.questionIds.has('law-114-03')).toBe(false);
 
     act(() => void result.current.paper.loadMoreMarkers());
-    await act(() => api.drop('GET', PAPER + '/markers/markers-2'));
-    expect(result.current.paper.markerError).toBe(readFailure);
-    act(() => void result.current.paper.loadMoreMarkers());
     await act(() =>
       api.answer('GET', PAPER + '/markers/markers-2', {
         questionIds: ['law-114-03'],
-        nextCursor: null,
+        nextCursor: 'markers-3',
       }),
     );
     expect(result.current.paper.questionIds.has('law-114-03')).toBe(true);
+    expect(api.waiting()).toEqual(['GET ' + PAPER + '/markers/markers-3']);
+    await act(() =>
+      api.answer('GET', PAPER + '/markers/markers-3', {
+        questionIds: ['law-114-05'],
+        nextCursor: null,
+      }),
+    );
+    expect(result.current.paper.questionIds.has('law-114-05')).toBe(true);
     expect(result.current.paper.hasMoreMarkers).toBe(false);
     expect(result.current.paper.canRefreshMarkers).toBe(true);
     rerender({ questionId: 'law-114-04', prefix: 'law-114-' });

@@ -133,6 +133,32 @@ describe('ExamsPage discussion reads', () => {
     expect(api.callsTo('GET', PAPER)).toHaveLength(1);
   });
 
+  it('marks other questions after loading continuation pages without a click', async () => {
+    render(page());
+    await act(() =>
+      api.answer('GET', PAPER, {
+        questionIds: ['law-114-01'],
+        posts: [sharedPost],
+        incompleteFrom: 'law-114-02',
+        nextCursor: 'markers-2',
+      }),
+    );
+    expect(screen.getAllByText('正在載入討論標記…').length).toBeGreaterThan(0);
+
+    await act(() =>
+      api.answer('GET', PAPER + '/markers/markers-2', {
+        questionIds: ['law-114-02'],
+        nextCursor: null,
+      }),
+    );
+    expect(screen.queryByText('正在載入討論標記…')).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole('group', { name: '題號' })).getByRole('link', {
+        name: '第 2 題（有詳解或討論）',
+      }),
+    ).toBeInTheDocument();
+  });
+
   it('waits for the paper before saying there is no explanation, then shows and counts its posts', async () => {
     render(page());
     fireEvent.click(screen.getByRole('button', { name: '看解答' }));

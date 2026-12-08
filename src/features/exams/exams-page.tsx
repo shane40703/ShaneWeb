@@ -458,20 +458,16 @@ export function ExamsPage({
   }));
 
   const moreMarkers = paperDiscussions.hasMoreMarkers ? (
-    <div>
-      <p>部分題號的討論標記尚未載入。</p>
-      {paperDiscussions.markerError ? (
+    paperDiscussions.markerError ? (
+      <div>
         <p role="alert">{paperDiscussions.markerError}</p>
-      ) : null}
-      <Button
-        type="button"
-        variant="ghost"
-        disabled={paperDiscussions.loadingMoreMarkers}
-        onClick={() => void paperDiscussions.loadMoreMarkers()}
-      >
-        {paperDiscussions.loadingMoreMarkers ? '正在載入標記…' : '載入更多討論標記'}
-      </Button>
-    </div>
+        <Button type="button" variant="ghost" onClick={() => void paperDiscussions.loadMoreMarkers()}>
+          重試載入討論標記
+        </Button>
+      </div>
+    ) : (
+      <p role="status">正在載入討論標記…</p>
+    )
   ) : paperDiscussions.canRefreshMarkers ? (
     <Button type="button" variant="ghost" onClick={() => void paperDiscussions.loadMoreMarkers(true)}>
       重新整理討論標記

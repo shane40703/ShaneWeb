@@ -593,8 +593,8 @@ function usePaperCopy(prefix: string | null) {
   return useSyncExternalStore(subscribe, snapshot, nothing);
 }
 
-/** Fetch one continuation only on explicit request. Each continuation belongs to its
- * exact first page. A refresh with a different head or a different question discards it. */
+/** Follow marker pages in the background and load post pages on request. A refresh
+ * with a different first page or a different question discards its continuations. */
 function useExtraPages(
   resource: string | null,
   head: PaperRead | null,
@@ -610,7 +610,7 @@ function useExtraPages(
   const current = tail?.head === head ? tail : null;
   const last = current?.pages.at(-1) ?? head;
   const cursor = last?.nextCursor ?? null;
-  const load = async (restart = false) => {
+  const load = useCallback(async (restart = false) => {
     const next = restart ? head?.nextCursor : cursor;
     if (!resource || !next || !head || pending.current === head) return;
     const path = readPath(resource);
@@ -623,7 +623,13 @@ function useExtraPages(
         path + (kind === 'markers' ? '/markers/' : '/page/') + next,
       );
       const page = readPage(data, null, kind === 'markers' ? 'markers' : resource);
-      if (page.nextCursor === next) throw unreadable();
+      if (
+        page.nextCursor !== null &&
+        (page.nextCursor === head.nextCursor ||
+          pages.some((previous) => previous.nextCursor === page.nextCursor))
+      ) {
+        throw unreadable();
+      }
       setTail((old) =>
         old?.head === head
           ? { head, pages: [...pages, page], busy: false, error: '' }
@@ -639,7 +645,12 @@ function useExtraPages(
     } finally {
       if (pending.current === head) pending.current = null;
     }
-  };
+  }, [current, cursor, head, kind, resource]);
+  useEffect(() => {
+    if (kind === 'markers' && cursor && !current?.busy && !current?.error) {
+      void load();
+    }
+  }, [current, cursor, kind, load]);
   return {
     pages: current?.pages,
     load,
@@ -819,7 +830,6 @@ export function usePaperDiscussions(
     hasMoreMarkers: markers.hasMore,
     loadMoreMarkers: markers.load,
     canRefreshMarkers: !markers.hasMore && Boolean(markers.pages?.length),
-    loadingMoreMarkers: markers.loading,
     markerError: markers.error,
     posts: merged.posts as ReadonlyMap<string, SharedDiscussionPost[]>,
     ready: !reading || settled || copy !== null,
