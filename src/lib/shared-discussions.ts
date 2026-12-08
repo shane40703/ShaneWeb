@@ -8,7 +8,7 @@ import {
 } from 'react';
 import { useOptionalCloudSync } from '@/components/cloud-sync-provider';
 import { CloudApiError, cloudFetch, isCloudPaused } from '@/lib/cloud-api';
-import { createVisiblePoller, defaultPollBackoff } from '@/lib/cloud-poll';
+import { createVisiblePoller } from '@/lib/cloud-poll';
 import {
   addressLimitMessage,
   dailyLimitMessage,
@@ -75,9 +75,8 @@ function readFailureOf(error: unknown) {
   return isCloudPaused(error) ? READ_PAUSED : READ_FAILURE;
 }
 
-/** 討論區 open and the page visible: posts and reactions read again this often. */
+/** 討論區 open and the page visible: posts read again this often (replies and likes are not). */
 const PAPER_POLL_MS = 60_000;
-const REACTIONS_POLL_MS = 60_000;
 /** A tab coming back reads again only when its last read is at least this old. */
 const VISIBLE_MIN_GAP_MS = 30_000;
 /** A view that opens within this long of a paper's read takes that read as current. */
@@ -87,6 +86,8 @@ const PAPER_FRESH_MS = 60_000;
  * write for a while after one that showed it: the CDN keeps a copy 60 s and may serve it 300 s
  * past that while it fetches anew, and another server instance may hand it a copy from before
  * the write for 15 s (its copySeconds). Eight minutes covers all of it and the next poll.
+ * Replies and likes are read once per page load, not polled: this tab's own stay as long as
+ * the page does, and the eight minutes only decide whether the next page load shows them.
  */
 const OVERLAY_TTL_MS = 8 * 60_000;
 const OVERLAY_STORAGE_KEY = 'shaneweb:discussion-overlay';
@@ -199,10 +200,12 @@ interface OverlayLike {
   uid: string;
   liked: boolean;
   /**
-   * The count shown since this like, kept while the like is: until every older copy is gone,
-   * a public count may or may not include it. None in an entry an older version wrote.
+   * The count shown since this like: the page reads no count again, and the one read at a page
+   * load may come from a copy older than the like. None in an entry an older version wrote.
    */
   likes?: number;
+  /** Not answered yet: kept off sessionStorage, so a page load shows only likes the server has. */
+  pending?: true;
   at: number;
 }
 
@@ -222,8 +225,11 @@ const overlayListeners = new Set<() => void>();
 const isTime = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 
-/** Entries newer than the TTL; the same object when none expired. */
-function pruneOverlay(current: Overlay, now: number): Overlay {
+/**
+ * Entries newer than the TTL; the same object when none expired. Replies and likes leave only at
+ * a page load (`all`): the page does not read them again, so its own stay over the one read.
+ */
+function pruneOverlay(current: Overlay, now: number, all = false): Overlay {
   const live = <T extends { at: number }>(entries: Readonly<Record<string, T>>) => {
     const kept = Object.entries(entries).filter(
       ([, entry]) => entry.at + OVERLAY_TTL_MS > now,
@@ -233,8 +239,8 @@ function pruneOverlay(current: Overlay, now: number): Overlay {
       : Object.fromEntries(kept);
   };
   const posts = live(current.posts);
-  const replies = live(current.replies);
-  const likes = live(current.likes);
+  const replies = all ? live(current.replies) : current.replies;
+  const likes = all ? live(current.likes) : current.likes;
   return posts === current.posts && replies === current.replies && likes === current.likes
     ? current
     : { posts, replies, likes };
@@ -305,7 +311,7 @@ function overlaySnapshot(): Overlay {
     overlayState =
       typeof window === 'undefined'
         ? EMPTY_OVERLAY
-        : pruneOverlay(storedOverlay(), Date.now());
+        : pruneOverlay(storedOverlay(), Date.now(), true);
     scheduleOverlayPrune();
   }
   return overlayState;
@@ -315,9 +321,8 @@ function scheduleOverlayPrune() {
   if (overlayTimer !== null) clearTimeout(overlayTimer);
   overlayTimer = null;
   const current = overlayState ?? EMPTY_OVERLAY;
-  const times = [current.posts, current.replies, current.likes].flatMap((entries) =>
-    Object.values(entries).map((entry) => entry.at),
-  );
+  // Only posts leave while the page lasts (see pruneOverlay).
+  const times = Object.values(current.posts).map((entry) => entry.at);
   if (!times.length) return;
   const due = Math.min(...times) + OVERLAY_TTL_MS - Date.now();
   overlayTimer = setTimeout(
@@ -339,12 +344,15 @@ function updateOverlay(change: (current: Overlay) => Overlay) {
   if (next === current) return;
   overlayState = next;
   try {
+    const likes = Object.fromEntries(
+      Object.entries(next.likes).filter(([, entry]) => !entry.pending),
+    );
     const empty =
       !Object.keys(next.posts).length &&
       !Object.keys(next.replies).length &&
-      !Object.keys(next.likes).length;
+      !Object.keys(likes).length;
     if (empty) sessionStorage.removeItem(OVERLAY_STORAGE_KEY);
-    else sessionStorage.setItem(OVERLAY_STORAGE_KEY, JSON.stringify(next));
+    else sessionStorage.setItem(OVERLAY_STORAGE_KEY, JSON.stringify({ ...next, likes }));
   } catch {
     // Blocked storage: the overlay still lasts until this page goes.
   }
@@ -388,6 +396,7 @@ function rememberLike(
   uid: string,
   liked: boolean | null,
   count?: number,
+  pending = false,
 ) {
   updateOverlay((current) => {
     const likes = { ...current.likes };
@@ -398,6 +407,7 @@ function rememberLike(
         uid,
         liked,
         ...(count === undefined ? {} : { likes: count }),
+        ...(pending ? { pending: true as const } : {}),
         at: Date.now(),
       };
     return { ...current, likes };
@@ -882,6 +892,69 @@ function reactionsPath(questionId: string, postId: string) {
   return `/discussions/question/${questionId}/posts/${discussionDocumentSegment(postId)}/reactions`;
 }
 
+// ---- What the page read of replies and likes: each post's once per page load ----
+
+/** By post id: this account's own like, for each post whose like was read, and its reports. */
+interface ViewerReads {
+  liked: ReadonlyMap<string, boolean>;
+  reported: ReadonlySet<string>;
+}
+
+interface ReactionReads {
+  /** By reactions path. */
+  posts: ReadonlyMap<string, PostReactions>;
+  /** By uid. */
+  viewers: ReadonlyMap<string, ViewerReads>;
+}
+
+const NO_REACTION_READS: ReactionReads = { posts: new Map(), viewers: new Map() };
+const NO_VIEWER: ViewerReads = { liked: new Map(), reported: new Set() };
+/**
+ * Every view shares these, and they last as long as the page, as this tab's own likes and
+ * replies in the overlay do: leaving 歷屆試題 for another page and coming back reads nothing
+ * again. Only a page load reads anew.
+ */
+let reactionReadState: ReactionReads = NO_REACTION_READS;
+/** Reaction paths read, and by uid the posts whose own like and report were read. */
+const readReactionPaths = new Set<string>();
+const checkedViewerPosts = new Map<string, Set<string>>();
+const reactionListeners = new Set<() => void>();
+
+function updateReactionReads(change: (current: ReactionReads) => ReactionReads) {
+  const next = change(reactionReadState);
+  if (next === reactionReadState) return;
+  reactionReadState = next;
+  reactionListeners.forEach((listener) => listener());
+}
+
+function updateViewerReads(uid: string, change: (current: ViewerReads) => ViewerReads) {
+  updateReactionReads((current) => {
+    const before = current.viewers.get(uid) ?? NO_VIEWER;
+    const after = change(before);
+    return after === before
+      ? current
+      : { ...current, viewers: new Map(current.viewers).set(uid, after) };
+  });
+}
+
+function checkedPostsOf(uid: string) {
+  let checked = checkedViewerPosts.get(uid);
+  if (!checked) {
+    checked = new Set();
+    checkedViewerPosts.set(uid, checked);
+  }
+  return checked;
+}
+
+const subscribeReactionReads = (listener: () => void) => {
+  reactionListeners.add(listener);
+  return () => {
+    reactionListeners.delete(listener);
+  };
+};
+const reactionReadsSnapshot = () => reactionReadState;
+const noReactionReads = () => NO_REACTION_READS;
+
 function parseReplyPage(postId: string, value: unknown): ReplyPage {
   const row = value as Record<string, unknown> | null;
   if (
@@ -925,12 +998,20 @@ function reactionsOf(
   const like = uid === null ? undefined : current.likes[`${postId}/${uid}`];
   const liked = like?.liked ?? likedByMe;
   const likes = fetched?.likes ?? 0;
+  // The count this tab last showed after a like on the post, whoever was signed in for it: the
+  // page reads no count again, and the public count has that like, signed out too.
+  let latest: OverlayLike | undefined;
+  for (const entry of Object.values(current.likes)) {
+    if (entry.postId !== postId || entry.likes === undefined) continue;
+    if (!latest || entry.at >= latest.at) latest = entry;
+  }
+  const counted = latest?.likes;
   return {
     replies: own.length ? sortOldestFirst(replies) : replies,
     likes: fetched?.likesLimited
       ? likes
-      : like?.likes !== undefined
-        ? Math.max(Number(liked), like.likes)
+      : counted !== undefined
+        ? Math.max(Number(liked), counted)
         : Math.max(Number(liked), likes + Number(liked) - Number(likedByMe)),
     likesLimited: fetched?.likesLimited ?? false,
     likedByCurrentUser: liked,
@@ -1117,9 +1198,9 @@ export function useDiscussionPublisher(questionId: QuestionId) {
  * an older one shows its posts at once while a new one is made (its "none" may be out of
  * date, so that waits for the new one), and the tab coming back reads again.
  * `reactions: false` reads the posts alone, for views that show no replies or likes:
- * otherwise the question's replies and likes are read too, again every minute while `poll` is
- * on (討論區 open, the tab visible), and, signed in, which of them this account liked or
- * reported: once per post per page load, so another device's show after a reload.
+ * otherwise the question's replies and likes are read too, and, signed in, which of them this
+ * account liked or reported: once per post per page load, so what changed since shows after a
+ * reload. `poll` (討論區 open, the tab visible) reads the posts alone again every minute.
  * `waitForServer` keeps `loading` until a new read (or one under a minute old) has answered,
  * beside an older read's posts too, for a view that reads on demand.
  * `paper` takes the posts from usePaperDiscussions: `loading` lasts until it is ready, and
@@ -1238,7 +1319,7 @@ export function useSharedDiscussions(
       overlayPostsOf(overlay, (id) => id === questionId),
     );
   }, [copy, overlay, paper, fromPaper, questionId, tail.pages]);
-  // Only three previews and one explicitly opened older post participate in the refresh.
+  // Replies and likes are read for three previews and one explicitly opened older post.
   const [selected, setSelected] = useState<{ questionId: string; postId: string } | null>(
     null,
   );
@@ -1250,33 +1331,19 @@ export function useSharedDiscussions(
   ) {
     postIds.push(selected.postId);
   }
-  // A post liked here is read on while its like shows over the reads, so that a read with the
-  // like is in by the time it stops: the count and the heart then agree.
-  if (uid !== null) {
-    for (const entry of Object.values(overlay.likes)) {
-      if (entry.uid === uid && questionPosts.some((post) => post.id === entry.postId))
-        postIds.push(entry.postId);
-    }
-  }
   const postIdsKey = [...new Set(postIds)].sort().join('/');
-  const [reactionReads, setReactionReads] = useState(
-    () => new Map<string, PostReactions>(),
+  // What the page has read of the replies and likes, and of this account's own like and report:
+  // each post's once per page load, when it first shows, shared by every view (see
+  // reactionReadState). This tab's own likes and reports show at once, another device's after
+  // a reload.
+  const readState = useSyncExternalStore(
+    subscribeReactionReads,
+    reactionReadsSnapshot,
+    noReactionReads,
   );
-  const [viewer, setViewer] = useState(() => ({
-    uid,
-    liked: new Map<string, boolean>(),
-    reported: new Set<string>(),
-  }));
-  if (viewer.uid !== uid) {
-    setViewer({ uid, liked: new Map(), reported: new Set() });
-  }
-  const fetchedAt = useRef(new Map<string, number>());
-  /**
-   * Posts whose like and report by this account have been read: once each, when it first
-   * shows. Polls and coming back read neither again; a page load does. This tab's own likes
-   * and reports keep them current, another device's show after a reload.
-   */
-  const viewerChecked = useMemo(() => (uid === null ? null : new Set<string>()), [uid]);
+  const reactionReads = readState.posts;
+  const viewer = (uid !== null && readState.viewers.get(uid)) || NO_VIEWER;
+  const viewerChecked = uid === null ? null : checkedPostsOf(uid);
   const [readAttempt, setReadAttempt] = useState(0);
   const readingReactions =
     enabled && !unavailable && reactions && questionId !== null && postIdsKey !== '';
@@ -1293,22 +1360,16 @@ export function useSharedDiscussions(
     if (!readingReactions || !questionId || !getFirebaseServices()) return;
     const ids = postIdsKey.split('/');
     const paths = ids.map((id) => reactionsPath(questionId, id));
-    const times = paths.map((path) => fetchedAt.current.get(path) ?? -Infinity);
-
-    // A post whose own like and report are not known yet is read at once.
-    if (viewerChecked && ids.some((id) => !viewerChecked.has(id))) times.push(-Infinity);
-    const last = Math.min(...times);
-    // Polls refresh the active previews; opening one more post reuses already-fetched heads.
-    let firstRun = true;
+    // Each post's replies and likes, and this account's own like and report, are read once per
+    // page load, when the post first shows: nothing reads them again until the page loads anew.
+    const unread =
+      paths.some((path) => !readReactionPaths.has(path)) ||
+      (viewerChecked !== null && ids.some((id) => !viewerChecked.has(id)));
+    if (!unread) return;
     const run = async (signal: AbortSignal) => {
-      const at = Date.now();
-      const refresh = !firstRun || (poll && at - last >= REACTIONS_POLL_MS);
-      firstRun = false;
       const heads = await Promise.allSettled(
         paths.map(async (path, i) => {
-          const cached = fetchedAt.current.get(path);
-          if (cached !== undefined && (!refresh || at - cached < VISIBLE_MIN_GAP_MS))
-            return;
+          if (readReactionPaths.has(path)) return;
           const value = await cloudFetch<{ likes: number; likesLimited?: boolean }>(
             path,
             { signal },
@@ -1316,9 +1377,9 @@ export function useSharedDiscussions(
           const head = parseReplyPage(ids[i], value);
           if (!Number.isSafeInteger(value.likes) || value.likes < 0) throw unreadable();
           if (signal.aborted) return;
-          fetchedAt.current.set(path, at);
-          setReactionReads((current) => {
-            const existing = current.get(path);
+          readReactionPaths.add(path);
+          updateReactionReads((current) => {
+            const existing = current.posts.get(path);
             // A moving boundary invalidates older pages. Unchanged boundaries retain them.
             const preserve = existing && existing.head.nextCursor === head.nextCursor;
             const older = preserve
@@ -1327,13 +1388,16 @@ export function useSharedDiscussions(
                     !existing.head.replies.some((previous) => previous.id === reply.id),
                 )
               : [];
-            return new Map(current).set(path, {
-              head,
-              replies: [...older, ...head.replies],
-              nextCursor: preserve ? existing.nextCursor : head.nextCursor,
-              likes: value.likes,
-              likesLimited: value.likesLimited === true,
-            });
+            return {
+              ...current,
+              posts: new Map(current.posts).set(path, {
+                head,
+                replies: [...older, ...head.replies],
+                nextCursor: preserve ? existing.nextCursor : head.nextCursor,
+                likes: value.likes,
+                likesLimited: value.likesLimited === true,
+              }),
+            };
           });
         }),
       );
@@ -1361,37 +1425,20 @@ export function useSharedDiscussions(
       if (!Array.isArray(answer?.reportedPostIds) || !Array.isArray(answer.likedPostIds))
         throw unreadable();
       missing.forEach((id) => viewerChecked.add(id));
-      setViewer((current) => {
-        if (current.uid !== uid) return current;
+      updateViewerReads(uid, (current) => {
         const liked = new Map(current.liked);
         for (const id of missing) liked.set(id, answer.likedPostIds.includes(id));
         return {
-          uid,
           liked,
           reported: new Set([...current.reported, ...answer.reportedPostIds]),
         };
       });
       if (failed) throw failed.reason;
     };
-    if (poll) {
-      const poller = createVisiblePoller({
-        intervalMs: REACTIONS_POLL_MS,
-        minGapMs: VISIBLE_MIN_GAP_MS,
-        immediate: Date.now() - last >= REACTIONS_POLL_MS,
-        lastRunAt: last,
-        run,
-        onError(error, failures) {
-          noteFailure(error);
-          return defaultPollBackoff(error, failures);
-        },
-      });
-      poller.start();
-      return () => poller.stop();
-    }
     const controller = new AbortController();
-    if (last === -Infinity) run(controller.signal).catch(noteFailure);
+    run(controller.signal).catch(noteFailure);
     return () => controller.abort();
-  }, [poll, postIdsKey, questionId, readingReactions, uid, viewerChecked, readAttempt]);
+  }, [postIdsKey, questionId, readingReactions, uid, viewerChecked, readAttempt]);
 
   const pendingPages = useRef(new Set<string>());
   const loadMoreReplies = useCallback(
@@ -1404,18 +1451,21 @@ export function useSharedDiscussions(
       try {
         const answer = await cloudFetch<unknown>(`${path}/${cursor}`);
         const page = parseReplyPage(postId, answer);
-        setReactionReads((current) => {
-          const existing = current.get(path);
+        updateReactionReads((current) => {
+          const existing = current.posts.get(path);
           if (!existing || existing.nextCursor !== cursor) return current;
           const ids = new Set(existing.replies.map((reply) => reply.id));
-          return new Map(current).set(path, {
-            ...existing,
-            nextCursor: page.nextCursor,
-            replies: [
-              ...page.replies.filter((reply) => !ids.has(reply.id)),
-              ...existing.replies,
-            ],
-          });
+          return {
+            ...current,
+            posts: new Map(current.posts).set(path, {
+              ...existing,
+              nextCursor: page.nextCursor,
+              replies: [
+                ...page.replies.filter((reply) => !ids.has(reply.id)),
+                ...existing.replies,
+              ],
+            }),
+          };
         });
       } catch (error) {
         noteFailure(error);
@@ -1548,43 +1598,32 @@ export function useSharedDiscussions(
       const activeUser = requireUser();
       if (!getFirebaseServices()) return;
       const previous = overlay.likes[`${postId}/${activeUser.uid}`];
-      // The count as shown, give or take this like. Until every older copy is gone a public
-      // count may or may not include the like, so this one stays as long as the like is shown.
+      // The count as shown, give or take this like: the page reads no count again, and the one
+      // it read is from before the like. A heart showing an older state (changed on another
+      // device since the page loaded) counts the same way, since that read is older still.
       const shown = posts.find((candidate) => candidate.id === postId);
       const countFor = (next: boolean) =>
         shown && !shown.likesLimited
           ? Math.max(Number(next), shown.likes + Number(next) - Number(liked))
           : undefined;
-      // Shown at once, as the old listener's own writes were; put back if the server refuses.
-      rememberLike(postId, activeUser.uid, !liked, countFor(!liked));
+      // Shown at once and kept until the page loads again; put back if the server refuses. Until
+      // the server answers it stays off the stored copy: a reload meanwhile shows the server's.
+      rememberLike(postId, activeUser.uid, !liked, countFor(!liked), true);
       try {
-        const answer = await write<{ liked: unknown; changed?: unknown }>(
+        const answer = await write<{ liked: unknown }>(
           `/discussions/posts/${discussionDocumentSegment(postId)}/like`,
           { method: liked ? 'DELETE' : 'PUT' },
           goneFrom(postId),
         );
         const now = typeof answer.liked === 'boolean' ? answer.liked : !liked;
-        // The reader's own like is read again only when the page loads: once this one is no
-        // longer shown over the reads, the heart and the count go by this.
-        setViewer((current) =>
-          current.uid === activeUser.uid
-            ? { ...current, liked: new Map(current.liked).set(postId, now) }
-            : current,
-        );
-        // A heart showing an older state (changed on another device since the page loaded)
-        // asked for what already was so: nothing changed, and the reads' count stands.
-        rememberLike(
-          postId,
-          activeUser.uid,
-          now,
-          answer.changed === false ? undefined : countFor(now),
-        );
+        rememberLike(postId, activeUser.uid, now, countFor(now));
       } catch (error) {
         rememberLike(
           postId,
           activeUser.uid,
           previous ? previous.liked : null,
           previous?.likes,
+          previous?.pending === true,
         );
         throw error;
       }
@@ -1605,11 +1644,10 @@ export function useSharedDiscussions(
         { method: 'PUT' },
         goneFrom(postId),
       );
-      setViewer((current) =>
-        current.uid === account.uid
-          ? { ...current, reported: new Set([...current.reported, postId]) }
-          : current,
-      );
+      updateViewerReads(account.uid, (current) => ({
+        ...current,
+        reported: new Set([...current.reported, postId]),
+      }));
     },
     [dispatch, enabled, goneFrom, requireUser],
   );
@@ -1728,6 +1766,9 @@ export function useSharedDiscussions(
 /** Tests only: forget every read, this tab's own writes and the pause, as a new page would. */
 export function forgetSharedDiscussions() {
   papers.clear();
+  reactionReadState = NO_REACTION_READS;
+  readReactionPaths.clear();
+  checkedViewerPosts.clear();
   overlayState = null;
   if (overlayTimer !== null) clearTimeout(overlayTimer);
   overlayTimer = null;

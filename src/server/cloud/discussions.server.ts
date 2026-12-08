@@ -1053,8 +1053,7 @@ export function createDiscussionRoutes({
       { maxReads: ONE_POST_UNITS + 2, maxWrites: 2 },
     );
     if (result.wrote) refresh(reactionTags(result.questionId));
-    // changed: false when it already was as asked, from a button showing an older state.
-    return { liked: wantLiked, changed: result.wrote };
+    return { liked: wantLiked };
   }
 
   async function report(ctx: CloudContext<'required'>) {
