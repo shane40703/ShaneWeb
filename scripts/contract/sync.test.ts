@@ -29,6 +29,7 @@ import {
 } from '@/lib/sync-api';
 import { SYNC_PUSH_BODY_BYTES, SYNC_RECORD_LIMITS } from '@/lib/sync-records-limits';
 import type { QuizAttempt, SyncedNote } from '@/lib/types';
+import { SINCE_READ_OVERLAP_MS } from '@/server/cloud/sync-records.server';
 import { callsTo, sentCalls, signInAs } from './browser';
 import { adminDb, signUp } from './environment';
 
@@ -230,10 +231,9 @@ describe('作答紀錄 (sync-api.ts → /sync/attempts/*)', () => {
     expect(parsedAttempts(all.docs)).toHaveLength(205);
 
     const before = pulls().length;
-    const since = await pullAttempts({
-      mode: 'since',
-      after: Date.UTC(2026, 10, 1) + 1000,
-    });
+    // The server reads SINCE_READ_OVERLAP_MS before after: from the second group on.
+    const after = Date.UTC(2026, 10, 1) + 1000 + SINCE_READ_OVERLAP_MS;
+    const since = await pullAttempts({ mode: 'since', after });
     // From the second group on: 164 records, each once, by syncedAt then id.
     expect(ids(since.docs)).toEqual([...expected.keys()].slice(41));
     expect(since.docs.every((doc) => doc.syncedAt === expected.get(doc.id))).toBe(true);
@@ -241,7 +241,7 @@ describe('作答紀錄 (sync-api.ts → /sync/attempts/*)', () => {
     expect(sincePages).toHaveLength(2);
     expect(sincePages[1].body).toEqual({
       mode: 'since',
-      after: Date.UTC(2026, 10, 1) + 1000,
+      after,
       cursor: expect.any(String),
     });
 
@@ -598,6 +598,33 @@ describe('未完成作答進度 (progress-sync-api.ts → /sync/progress)', () =
     for (const [id, value] of Object.entries(records ?? {})) {
       expect(parseProgressRecord(id, value)).toEqual((records ?? {})[id]);
     }
+  });
+
+  it('an upload built on a version the server no longer holds gets that version back, whatever the clocks', async () => {
+    const account = await signUp('progress-base');
+    signInAs(account);
+    const path = `users/${account.uid}/progress/paper-law-114`;
+    const phone = record(paperDraft(2), 2_000, 'phone-0002');
+    await expect(
+      writeCloudProgress(account.uid, 'paper-law-114', phone),
+    ).resolves.toEqual(phone);
+    // A clock far ahead, but built on the desk's own older version: the phone's comes back.
+    const desk = record(paperDraft(3), 9_000, 'desk-0001');
+    const older = { updatedAt: 1_000, writer: 'desk-0001' };
+    await expect(
+      writeCloudProgress(account.uid, 'paper-law-114', desk, { base: older }),
+    ).resolves.toEqual(phone);
+    expect(callsTo('POST', '/sync/progress').at(-1)).toMatchObject({
+      body: { id: 'paper-law-114', record: desk, base: older },
+    });
+    expect((await stored(path))?.data).toEqual(phone);
+    // Built on the phone's (保留本機進度 sends this): the server takes it.
+    await expect(
+      writeCloudProgress(account.uid, 'paper-law-114', desk, {
+        base: { updatedAt: 2_000, writer: 'phone-0002' },
+      }),
+    ).resolves.toEqual(desk);
+    expect((await stored(path))?.data).toEqual(desk);
   });
 
   it('listen reads every record after the baseline and only changed drafts on subsequent markers', async () => {

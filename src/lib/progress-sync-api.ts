@@ -4,7 +4,11 @@ import {
   type SyncMarkerSubscription,
 } from '@/lib/cloud-sync-marker';
 import { getFirebaseServices } from '@/lib/firebase-client';
-import { parseProgressRecord, type ProgressRecord } from '@/lib/progress-sync';
+import {
+  parseProgressRecord,
+  type ProgressRecord,
+  type ProgressVersion,
+} from '@/lib/progress-sync';
 import type { FullReadReason } from '@/lib/sync-read-reasons';
 
 /**
@@ -199,14 +203,16 @@ function fitsKeepalive(body: unknown) {
 
 /**
  * The transport's write(): a compare-and-set on the server, which answers with the version it
- * keeps (this record, or a newer one). `leaving`: the page is being hidden or closed, so a small
- * upload may outlive it; a large one stays in the journal for the next visit.
+ * keeps (this record, a newer one, or another device's one this record was not built on).
+ * `base`: the server version the record was built on, null for none; left out, the versions
+ * alone decide. `leaving`: the page is being hidden or closed, so a small upload may outlive
+ * it; a large one stays in the journal for the next visit.
  */
 export async function writeCloudProgress(
   uid: string,
   id: string,
   record: ProgressRecord,
-  { leaving = false }: { leaving?: boolean } = {},
+  { leaving = false, base }: { leaving?: boolean; base?: ProgressVersion | null } = {},
 ): Promise<ProgressRecord> {
   if (!signedInAs(uid)) {
     throw new CloudApiError({
@@ -222,6 +228,10 @@ export async function writeCloudProgress(
       updatedAt: record.updatedAt,
       writer: record.writer,
     },
+    // Beside id and record, which are all a server from before it reads.
+    ...(base === undefined
+      ? {}
+      : { base: base && { updatedAt: base.updatedAt, writer: base.writer } }),
   };
   const answer = await cloudFetch<unknown>('/sync/progress', {
     method: 'POST',

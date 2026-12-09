@@ -15,7 +15,12 @@ import {
   readProgressUpload,
   syncSettingsRoutes,
 } from './sync-settings.server';
-import { emptyQueriesFirestore, fakeCloudDeps, fakeFirestore } from './testing';
+import {
+  emptyQueriesFirestore,
+  fakeCloudDeps,
+  fakeFirestore,
+  queryingFirestore,
+} from './testing';
 
 const NOW = new Date('2026-11-28T12:00:00Z');
 const signedIn = { authorization: 'Bearer token-user-1' };
@@ -58,12 +63,12 @@ async function send(
   init: FakeRequestInit,
   docs: Record<string, Record<string, unknown>> = {},
 ) {
-  const { db } = fakeFirestore(docs);
-  const { deps, lease } = fakeCloudDeps({ db, now: () => NOW });
+  const store = fakeFirestore(docs);
+  const { deps, lease } = fakeCloudDeps({ db: store.db, now: () => NOW });
   const router = createCloudRouter([syncSettingsRoutes], { deps: () => deps });
   const { res, sent } = fakeResponse();
   await router(fakeRequest({ headers: signedIn, ...init }), res);
-  return { sent, lease };
+  return { sent, lease, store };
 }
 
 describe('sync settings routes', () => {
@@ -417,6 +422,141 @@ describe('progress uploads', () => {
   });
 });
 
+describe('a progress upload and the version it was built on', () => {
+  const path = 'users/user-1/progress/paper-law-114';
+  const markerPath = 'users/user-1/meta/syncMarker';
+  /** The phone's newer draft, stored after the desktop last took its own version 1 000. */
+  const phone = record({
+    payload: JSON.stringify({
+      'law-114-01': { selected: 3, elapsedSeconds: 30, startedAt: '2026-11-07' },
+    }),
+    updatedAt: 2_000,
+    writer: 'phone',
+  });
+  async function upload(body: Record<string, unknown>, stored: object | null = phone) {
+    const { sent, store, lease } = await send(
+      {
+        method: 'POST',
+        path: '/sync/progress',
+        body: { id: 'paper-law-114', ...body },
+      },
+      stored ? { [path]: { ...stored, syncedAt: Timestamp.fromMillis(1) } } : {},
+    );
+    return { sent, lease, written: store.writes.map((write) => write.path), store };
+  }
+
+  it('keeps another writer’s version the upload was not built on, whatever its clock, and marks nothing', async () => {
+    // Nine seconds ahead of the phone's draft, but built on the desktop's 1 000.
+    const { sent, written } = await upload({
+      record: record({ updatedAt: 9_000 }),
+      base: { updatedAt: 1_000, writer: 'desktop' },
+    });
+    expect(sent.statusCode).toBe(200);
+    expect(sent.body).toEqual({ record: phone, written: false });
+    expect(sent.headers['x-cloud-cost']).toBe('reads=1;writes=0');
+    // Neither the record nor the sync marker.
+    expect(written).toEqual([]);
+  });
+
+  it('keeps another writer’s version when the browser has seen none', async () => {
+    const { sent, written } = await upload({
+      record: record({ updatedAt: 9_000 }),
+      base: null,
+    });
+    expect(sent.body).toEqual({ record: phone, written: false });
+    expect(written).toEqual([]);
+    // Nothing stored: nothing to keep.
+    const first = await upload({ record: record(), base: null }, null);
+    expect(first.sent.body).toEqual({ record: record(), written: true });
+  });
+
+  it('writes a newer version built on the one stored, and moves the marker', async () => {
+    const { sent, written, store } = await upload({
+      record: record({ updatedAt: 9_000 }),
+      base: { updatedAt: 2_000, writer: 'phone' },
+    });
+    expect(sent.body).toEqual({ record: record({ updatedAt: 9_000 }), written: true });
+    expect(written).toEqual([path, markerPath]);
+    expect(store.docs.get(path)).toMatchObject(record({ updatedAt: 9_000 }));
+    // Built on it, but not newer: the stored one stays, as before.
+    const older = await upload({
+      record: record({ updatedAt: 1_500 }),
+      base: { updatedAt: 2_000, writer: 'phone' },
+    });
+    expect(older.sent.body).toEqual({ record: phone, written: false });
+  });
+
+  it('lets the same writer’s newer version through whatever base it names, as after a lost answer', async () => {
+    // The desktop's own 2 000 went in, but its answer never came back.
+    const own = { ...phone, writer: 'desktop' };
+    const { sent, written } = await upload(
+      {
+        record: record({ updatedAt: 3_000 }),
+        base: { updatedAt: 1_000, writer: 'desktop' },
+      },
+      own,
+    );
+    expect(sent.body).toEqual({ record: record({ updatedAt: 3_000 }), written: true });
+    expect(written).toEqual([path, markerPath]);
+  });
+
+  it('lets another writer’s equal contents through: there is nothing to choose', async () => {
+    const { sent } = await upload({
+      record: record({ payload: phone.payload, updatedAt: 9_000 }),
+      base: { updatedAt: 1_000, writer: 'desktop' },
+    });
+    expect(sent.body).toEqual({
+      record: record({ payload: phone.payload, updatedAt: 9_000 }),
+      written: true,
+    });
+  });
+
+  it('compares the versions alone for a tab that sends no base, as before', async () => {
+    const newer = await upload({ record: record({ updatedAt: 9_000 }) });
+    expect(newer.sent.body).toEqual({
+      record: record({ updatedAt: 9_000 }),
+      written: true,
+    });
+    expect(newer.written).toEqual([path, markerPath]);
+    const older = await upload({ record: record({ updatedAt: 1_500 }) });
+    expect(older.sent.body).toEqual({ record: phone, written: false });
+  });
+
+  it('takes a base of null or exactly { updatedAt, writer }, and refuses any other before Firestore', async () => {
+    const body = { id: 'paper-law-114', record: record() };
+    expect(readProgressUpload(body).base).toBeUndefined();
+    expect(readProgressUpload({ ...body, base: null }).base).toBeNull();
+    expect(
+      readProgressUpload({ ...body, base: { updatedAt: 0, writer: 'w'.repeat(80) } })
+        .base,
+    ).toEqual({ updatedAt: 0, writer: 'w'.repeat(80) });
+    for (const base of [
+      'phone',
+      2_000,
+      [],
+      {},
+      { updatedAt: 2_000 },
+      { updatedAt: 2_000, writer: 'phone', payload: null },
+      { updatedAt: -1, writer: 'phone' },
+      { updatedAt: 1.5, writer: 'phone' },
+      { updatedAt: '2000', writer: 'phone' },
+      { updatedAt: 2 ** 53, writer: 'phone' },
+      { updatedAt: 2_000, writer: '' },
+      { updatedAt: 2_000, writer: 'w'.repeat(81) },
+      { updatedAt: 2_000, writer: 7 },
+    ]) {
+      expect(
+        refusal(() => readProgressUpload({ ...body, base })),
+        JSON.stringify(base),
+      ).toMatchObject({ code: 'invalid-argument', reason: 'invalid-progress' });
+      const { sent, lease } = await upload({ record: record(), base });
+      expect(sent.statusCode, JSON.stringify(base)).toBe(400);
+      expect(sent.headers['x-cloud-cost']).toBe('reads=0;writes=0');
+      expect(lease).not.toHaveBeenCalled();
+    }
+  });
+});
+
 describe('progress pages', () => {
   const doc = (id: string, payload: string | null = draft) => ({
     id,
@@ -559,5 +699,57 @@ describe('the request log of a progress read', () => {
       mode: 'since',
       page: 'first',
     });
+  });
+});
+
+describe('a progress read, and when its records became visible', () => {
+  const AFTER = Date.parse('2026-12-09T05:00:00Z');
+  const path = (id: string) => `users/user-1/progress/${id}`;
+  const docs = {
+    [path('paper-law-113')]: {
+      ...record(),
+      syncedAt: Timestamp.fromMillis(AFTER - 20_000),
+    },
+    [path('paper-law-114')]: { ...record(), syncedAt: Timestamp.fromMillis(AFTER) },
+  };
+  const lagMs = { [path('paper-law-113')]: 12, [path('paper-law-114')]: 7 };
+
+  /** One read over `docs`, with the request line it logged. */
+  async function read(init: FakeRequestInit) {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      const { deps } = fakeCloudDeps({
+        db: queryingFirestore(docs, { lagMs }),
+        now: () => NOW,
+      });
+      const router = createCloudRouter([syncSettingsRoutes], { deps: () => deps });
+      const { res, sent } = fakeResponse();
+      await router(fakeRequest({ ...init, headers: signedIn }), res);
+      const lines = info.mock.calls.map(([, json]) => JSON.parse(String(json)));
+      expect(lines).toHaveLength(1);
+      const { records } = sent.body as { records: { id: string }[] };
+      return {
+        ids: records.map(({ id }) => id),
+        line: lines[0] as Record<string, unknown>,
+      };
+    } finally {
+      info.mockRestore();
+    }
+  }
+
+  it('reads drafts changed from after itself, with no overlap before it', async () => {
+    const { ids, line } = await read({
+      method: 'POST',
+      path: '/sync/progress/changes',
+      body: { after: AFTER },
+    });
+    expect(ids).toEqual(['paper-law-114']);
+    expect(line).toMatchObject({ mode: 'since', syncedAtGapMs: 7 });
+  });
+
+  it('logs the largest gap of the records a full read returns', async () => {
+    const { ids, line } = await read({ path: '/sync/progress' });
+    expect(ids).toEqual(['paper-law-113', 'paper-law-114']);
+    expect(line).toMatchObject({ mode: 'all', syncedAtGapMs: 12 });
   });
 });

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connectProgressSync, trackLocalProgress, PROGRESS_BASELINE_KEY, PROGRESS_SYNC_INTERVAL_MS, type ProgressTransport } from './progress-sync-client';
-import { applyProgressRecord, captureProgress, compareProgress, parseProgressRecord, PROGRESS_JOURNAL_KEY, PROGRESS_OWNER_KEY, readLocalProgress, readProgressJournal, type ProgressRecord } from './progress-sync';
+import { applyProgressRecord, captureProgress, compareProgress, parseProgressRecord, PROGRESS_JOURNAL_KEY, PROGRESS_OWNER_KEY, readLocalProgress, readProgressJournal, type ProgressRecord, type ProgressVersion } from './progress-sync';
 import { notifyProgressChanged, PROGRESS_RESOLVE_EVENT, PROGRESS_SYNC_NOW_EVENT } from './progress-events';
 import { PRACTICE_SESSION_STORAGE_KEY, type PracticeSession } from '@/features/practice/practice-session';
 import { QUIZ_PROGRESS_STORAGE_KEY } from '@/features/practice/mock-exam-progress';
@@ -120,7 +120,8 @@ describe('cross-device unfinished practice', () => {
   it('keeps both versions when a newer server version arrives during upload', async () => {
     const storage = memoryStorage();
     const old = record(JSON.stringify(practice()), 10);
-    const newer = record(JSON.stringify(practice({ currentIndex: 0 })), 20, 'phone');
+    // A selection, not only another question open: copies that differ only there ask nothing.
+    const newer = record(JSON.stringify(practice({ currentIndex: 0, drafts: { 'law-114-02': 3 } })), 20, 'phone');
     storage.setItem(PROGRESS_OWNER_KEY, 'user');
     storage.setItem(PRACTICE_SESSION_STORAGE_KEY, old.payload!);
     storage.setItem(PROGRESS_JOURNAL_KEY + 'user', JSON.stringify({ practice: old }));
@@ -278,9 +279,9 @@ describe('cross-device unfinished practice', () => {
     storage.setItem(PRACTICE_SESSION_STORAGE_KEY, JSON.stringify(practice()));
     const cloud = server();
     let offline = true;
-    const write = vi.fn(async (id: string, next: ProgressRecord) => {
+    const write = vi.fn(async (id: string, next: ProgressRecord, base: ProgressVersion | null) => {
       if (offline) throw { code: 'unavailable' };
-      return cloud.transport.write(id, next);
+      return cloud.transport.write(id, next, base);
     });
     const report = vi.fn();
     mount(storage, { ...cloud.transport, write }, 'user', report);

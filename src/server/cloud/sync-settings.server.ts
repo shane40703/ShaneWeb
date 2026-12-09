@@ -10,11 +10,12 @@ import {
   type AccountPreferences,
 } from '@/lib/account-preferences';
 import {
-  compareProgress,
+  keepsStoredProgress,
   MAX_PROGRESS_BYTES,
   parseProgressRecord,
   validProgressId,
   type ProgressRecord,
+  type ProgressVersion,
 } from '@/lib/progress-sync';
 import { FULL_READ_REASON_HEADER, fullReadReason } from '@/lib/sync-read-reasons';
 import { subjects, years } from '@/question-bank/catalog';
@@ -28,7 +29,13 @@ import {
   type RawDoc,
 } from './metered.server';
 import type { CloudRouteTable } from './router.server';
-import { logPull, pull, readSince } from './sync-records.server';
+import {
+  logPull,
+  logSyncedAtGaps,
+  pull,
+  readSince,
+  syncedAtGap,
+} from './sync-records.server';
 import { bumpSyncMarker } from './sync.server';
 
 /**
@@ -77,6 +84,7 @@ const PREFERENCE_FIELDS = [
   'optionFontSize',
 ];
 const RECORD_FIELDS = ['version', 'payload', 'updatedAt', 'writer'];
+const BASE_FIELDS = ['updatedAt', 'writer'];
 
 function interfaceRef(db: Firestore, uid: string) {
   return db.collection('users').doc(uid).collection('settings').doc('interface');
@@ -177,6 +185,34 @@ async function writeInterface(ctx: CloudContext<'required'>, req: NextApiRequest
 export interface ProgressUpload {
   id: string;
   record: ProgressRecord;
+  /**
+   * The server version the record was built on: null when the browser has seen none, undefined
+   * from a tab that does not send one (then the versions alone decide, as before).
+   */
+  base?: ProgressVersion | null;
+}
+
+/** An upload's base, checked like the record's own updatedAt and writer. */
+function readProgressBase(value: unknown): ProgressVersion | null | undefined {
+  if (value === undefined || value === null) return value;
+  const base = value as Record<string, unknown>;
+  if (
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    !hasExactly(base, BASE_FIELDS) ||
+    typeof base.updatedAt !== 'number' ||
+    !Number.isSafeInteger(base.updatedAt) ||
+    base.updatedAt < 0 ||
+    typeof base.writer !== 'string' ||
+    base.writer.length < 1 ||
+    base.writer.length > 80
+  ) {
+    throw badRequest(
+      'invalid-progress',
+      'A progress base is null or exactly { updatedAt, writer }',
+    );
+  }
+  return { updatedAt: base.updatedAt, writer: base.writer };
 }
 
 /**
@@ -238,7 +274,11 @@ export function readProgressUpload(body: Record<string, unknown>): ProgressUploa
       `A progress payload is at most ${MAX_PROGRESS_BYTES} bytes`,
     );
   }
-  return { id, record: { version: 1, payload: parsed.payload, updatedAt, writer } };
+  return {
+    id,
+    record: { version: 1, payload: parsed.payload, updatedAt, writer },
+    base: readProgressBase(body.base),
+  };
 }
 
 /** Lost to another transaction on the same document; REST reports it as HTTP 409. */
@@ -268,13 +308,16 @@ async function inTransaction<T>(
 }
 
 /**
- * Compare-and-set on (updatedAt, then writer), as the browser's transaction did: a record the
- * server already holds a newer or equal version of is not written, and the answer carries the
- * version the server keeps. A stored document that does not parse is never overwritten.
+ * Compare-and-set on (updatedAt, then writer), as the browser's transaction did, and on the
+ * version the upload was built on (keepsStoredProgress): the server keeps a newer or equal
+ * version, and another device's version the upload never saw whatever the clocks say. Then
+ * nothing is written, the marker stays, and the answer carries the version the server keeps,
+ * which the browser takes or asks about. A stored document that does not parse is never
+ * overwritten.
  */
 async function writeProgress(
   ctx: CloudContext<'required'>,
-  { id, record }: ProgressUpload,
+  { id, record, base }: ProgressUpload,
 ) {
   const ref = progressOf(ctx.db, ctx.uid).doc(id);
   return inTransaction(
@@ -290,7 +333,7 @@ async function writeProgress(
           { reason: 'invalid-stored-progress' },
         );
       }
-      if (current && compareProgress(current, record) >= 0) {
+      if (current && keepsStoredProgress(current, record, base)) {
         return { record: current, written: false };
       }
       // A full replace with the server's time, as the rules required (syncedAt == request.time).
@@ -390,19 +433,23 @@ export function createSyncSettingsRoutes({
       next: after !== null,
       reason: fullReadReason(req.headers[FULL_READ_REASON_HEADER.toLowerCase()]),
     });
-    let query = progressOf(ctx.db, ctx.uid).orderBy(FieldPath.documentId());
+    const progress = progressOf(ctx.db, ctx.uid);
+    let query = progress.orderBy(FieldPath.documentId());
     if (after !== null) query = query.startAfter(after);
     const snapshot = await ctx.fs.query(query, {
       limit: progressPageSize,
       ...LEGACY_READ,
     });
-    return {
-      ...progressPage(snapshot.docs, {
-        full: snapshot.size >= progressPageSize,
-        budgetBytes: answerBudgetBytes,
-      }),
-      readTime: Math.floor(snapshot.readTime.toMillis()),
-    };
+    const page = progressPage(snapshot.docs, {
+      full: snapshot.size >= progressPageSize,
+      budgetBytes: answerBudgetBytes,
+    });
+    logSyncedAtGaps(
+      ctx,
+      progress.id,
+      page.records.map((record, index) => syncedAtGap(snapshot.docs[index], record)),
+    );
+    return { ...page, readTime: Math.floor(snapshot.readTime.toMillis()) };
   }
 
   return [

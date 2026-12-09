@@ -10,11 +10,17 @@ import {
   DELETION_LOG_BYTES,
   encodeCursor,
   noteProblem,
+  SINCE_READ_OVERLAP_MS,
   storedDeletionLog,
   syncRecordRoutes,
   type SyncRecordRouteOptions,
 } from './sync-records.server';
-import { emptyQueriesFirestore, fakeCloudDeps, fakeFirestore } from './testing';
+import {
+  emptyQueriesFirestore,
+  fakeCloudDeps,
+  fakeFirestore,
+  queryingFirestore,
+} from './testing';
 
 /**
  * The record routes with fake Firestore documents: what they validate before any read, and the
@@ -590,5 +596,138 @@ describe('the request log of a pull', () => {
     const { sent, line } = await logged('/sync/attempts/pull', { mode: 'every' });
     expect(sent.statusCode).toBe(400);
     expect(line).not.toHaveProperty('mode');
+  });
+});
+
+describe('a since-read of attempts or notes, and when its records became visible', () => {
+  const AFTER = Date.parse('2026-12-09T05:00:00Z');
+  const note = (questionId: string) => ({
+    questionId,
+    content: '筆記',
+    updatedAt: '2026-12-09T04:00:00.000Z',
+  });
+  const kinds: Array<[string, (id: string) => Record<string, unknown>]> = [
+    ['attempts', (id) => attempt(id)],
+    ['notes', note],
+  ];
+  /** u1's records of `kind`, each synced this long before or after AFTER (ms). */
+  const records = (
+    kind: string,
+    make: (id: string) => Record<string, unknown>,
+    synced: Record<string, number>,
+  ) =>
+    Object.fromEntries(
+      Object.entries(synced).map(([id, offset]) => [
+        `users/u1/${kind}/${id}`,
+        { ...make(id), syncedAt: Timestamp.fromMillis(AFTER + offset) },
+      ]),
+    );
+
+  /** One pull over `docs`, with the request line and the warnings it logged. */
+  async function pulled(
+    path: string,
+    body: unknown,
+    docs: Record<string, Record<string, unknown>>,
+    lagMs: Record<string, number> = {},
+  ) {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { deps } = fakeCloudDeps({ db: queryingFirestore(docs, { lagMs }) });
+      const router = createCloudRouter([createSyncRecordRoutes()], { deps: () => deps });
+      const { res, sent } = fakeResponse();
+      await router(fakeRequest({ method: 'POST', path, body, headers: AUTH }), res);
+      const lines = info.mock.calls.map(([, json]) => JSON.parse(String(json)));
+      expect(lines).toHaveLength(1);
+      return {
+        sent,
+        ids: (sent.body as { docs: { id: string }[] }).docs.map(({ id }) => id),
+        line: lines[0] as Record<string, unknown>,
+        warnings: warn.mock.calls.map((args) => args.join(' ')),
+      };
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+    }
+  }
+
+  it.each(kinds)(
+    'reads %s synced up to 30 s before after, and none from earlier',
+    async (kind, make) => {
+      expect(SINCE_READ_OVERLAP_MS).toBe(30_000);
+      const docs = records(kind, make, { old: -40_000, overlap: -20_000, new: 5 });
+      const { sent, ids } = await pulled(
+        `/sync/${kind}/pull`,
+        { mode: 'since', after: AFTER },
+        docs,
+      );
+      expect(sent.statusCode).toBe(200);
+      expect(ids).toEqual(['overlap', 'new']);
+    },
+  );
+
+  it.each(kinds)(
+    'logs the largest syncedAt gap of the %s a page returns, in every mode',
+    async (kind, make) => {
+      const docs = records(kind, make, { old: -40_000, overlap: -20_000, new: 5 });
+      const lagMs = {
+        [`users/u1/${kind}/old`]: 1_200,
+        [`users/u1/${kind}/overlap`]: 250,
+        [`users/u1/${kind}/new`]: 3,
+      };
+      const path = `/sync/${kind}/pull`;
+      const since = await pulled(path, { mode: 'since', after: AFTER }, docs, lagMs);
+      expect(since.line).toMatchObject({ mode: 'since', syncedAtGapMs: 250 });
+      expect(since.warnings).toEqual([]);
+      let { line } = await pulled(path, { mode: 'all' }, docs, lagMs);
+      expect(line).toMatchObject({ mode: 'all', syncedAtGapMs: 1_200 });
+      if (kind === 'attempts') {
+        ({ line } = await pulled(
+          path,
+          { mode: 'ids', ids: ['new', 'gone'] },
+          docs,
+          lagMs,
+        ));
+        expect(line).toMatchObject({ mode: 'ids', syncedAtGapMs: 3 });
+      }
+      // Nothing returned, nothing to measure.
+      ({ line } = await pulled(
+        path,
+        { mode: 'since', after: AFTER + 60_000 },
+        docs,
+        lagMs,
+      ));
+      expect(line).not.toHaveProperty('syncedAtGapMs');
+    },
+  );
+
+  it('warns once, without ids, when a gap reaches the overlap', async () => {
+    const docs = records('notes', note, { 'law-114-01': -10_000, 'law-114-02': 0 });
+    const lagMs = {
+      'users/u1/notes/law-114-01': SINCE_READ_OVERLAP_MS,
+      'users/u1/notes/law-114-02': 45_000,
+    };
+    const { line, warnings } = await pulled(
+      '/sync/notes/pull',
+      { mode: 'since', after: AFTER },
+      docs,
+      lagMs,
+    );
+    expect(line).toMatchObject({ syncedAtGapMs: 45_000 });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('notes');
+    expect(warnings[0]).toContain('45000');
+    expect(warnings[0]).not.toMatch(/law-114|u1/);
+    // Just short of it: no warning.
+    const short = await pulled(
+      '/sync/notes/pull',
+      { mode: 'since', after: AFTER },
+      docs,
+      {
+        'users/u1/notes/law-114-01': SINCE_READ_OVERLAP_MS - 1,
+      },
+    );
+    expect(short.line).toMatchObject({ syncedAtGapMs: SINCE_READ_OVERLAP_MS - 1 });
+    expect(short.warnings).toEqual([]);
   });
 });

@@ -451,6 +451,58 @@ test('progress: a POST is a compare-and-set on (updatedAt, then writer) that onl
   assert.equal((await stored(progressPath('paper-law-114', 'user-2')))?.updatedAt, 1);
 });
 
+test('progress: an upload built on a version the server no longer holds keeps that version, whatever the clocks', async () => {
+  const send = (body: Record<string, unknown>) =>
+    call('POST', '/sync/progress', { body: { id: 'paper-law-114', ...body } });
+  // The phone's draft, stored after the desktop last took its own 1 000.
+  const phone = record({ updatedAt: 2_000, writer: 'phone', payload: draft(3) });
+  let sent = await send({ record: phone });
+  assert.equal(sent.body.written, true);
+  const mark = (await marker())?.progress as Timestamp;
+
+  // A clock far ahead, built on an older version or on none: the phone's stays, nothing marked.
+  for (const base of [{ updatedAt: 1_000, writer: 'desktop' }, null]) {
+    sent = await send({ record: record({ updatedAt: 9_000 }), base });
+    assert.equal(sent.statusCode, 200, JSON.stringify(sent.body));
+    assert.deepEqual(sent.body, { record: phone, written: false }, JSON.stringify(base));
+    assert.equal(sent.headers['x-cloud-cost'], 'reads=1;writes=0');
+  }
+  assert.deepEqual(
+    { ...(await stored(progressPath('paper-law-114'))), syncedAt: null },
+    { ...phone, syncedAt: null },
+  );
+  assert.ok(
+    ((await marker())?.progress as Timestamp).isEqual(mark),
+    'nothing written, nothing marked',
+  );
+
+  // Built on the phone's version (保留本機進度 sends this): the newer one goes in.
+  sent = await send({
+    record: record({ updatedAt: 9_000 }),
+    base: { updatedAt: 2_000, writer: 'phone' },
+  });
+  assert.deepEqual(sent.body, { record: record({ updatedAt: 9_000 }), written: true });
+  // The same writer, naming a base older than its own stored version (its answer was lost).
+  sent = await send({
+    record: record({ updatedAt: 9_500, payload: draft(4) }),
+    base: { updatedAt: 1_000, writer: 'desktop' },
+  });
+  assert.equal(sent.body.written, true);
+  // A tab that sends no base: the versions alone decide, as before.
+  sent = await send({ record: record({ updatedAt: 9_900, writer: 'phone', payload: draft(1) }) });
+  assert.equal(sent.body.written, true);
+  assert.equal((await stored(progressPath('paper-law-114')))?.updatedAt, 9_900);
+
+  // A base that is neither null nor exactly { updatedAt, writer }: refused before Firestore.
+  for (const base of ['phone', [], { updatedAt: 1 }, { updatedAt: -1, writer: 'w' }, { updatedAt: 1, writer: 'w', payload: null }]) {
+    sent = await send({ record: record({ updatedAt: 20_000 }), base });
+    assert.equal(sent.statusCode, 400, JSON.stringify(base));
+    assert.equal(sent.body.error.reason, 'invalid-progress');
+    assert.equal(sent.headers['x-cloud-cost'], 'reads=0;writes=0');
+  }
+  assert.equal((await stored(progressPath('paper-law-114')))?.updatedAt, 9_900);
+});
+
 test('progress: rewriting a large record costs one write for what it adds, not its whole size', async () => {
   // About 80 KB: twenty units the first time it is stored.
   const big = (selected: number) =>

@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import type { DocumentData, Firestore } from 'firebase-admin/firestore';
+import { Timestamp, type DocumentData, type Firestore } from 'firebase-admin/firestore';
 import type { CloudAdmin } from './admin.server';
 import { CloudError } from './errors.server';
 import type { CloudDeps } from './handler.server';
@@ -87,6 +87,79 @@ export function emptyQueriesFirestore() {
   });
   const getAll = async (...refs: Array<{ id: string }>) =>
     refs.map(({ id }) => ({ id, exists: false, data: () => undefined }));
+  return { collection, getAll } as unknown as Firestore;
+}
+
+/**
+ * Firestore whose collection queries answer from `docs` (by path) as far as the paging routes
+ * use them: one `>=` filter on a Timestamp field, ordered by it and then the id (by the id
+ * alone without one), and a limit; no cursors. Each document's updateTime is its syncedAt plus
+ * `lagMs[path]` (0 when absent). The emulator scripts check the real queries.
+ */
+export function queryingFirestore(
+  docs: Record<string, DocumentData>,
+  {
+    lagMs = {},
+    readTime = 1_000,
+  }: { lagMs?: Record<string, number>; readTime?: number } = {},
+) {
+  const millis = (value: unknown) =>
+    value instanceof Timestamp ? value.toMillis() : null;
+  const snapshot = (path: string) => {
+    const data = docs[path];
+    const syncedAt = millis(data?.syncedAt);
+    return {
+      id: path.split('/').at(-1)!,
+      ref: { path },
+      exists: data !== undefined,
+      data: () => data,
+      get: (field: string) => data?.[field],
+      updateTime:
+        syncedAt === null
+          ? undefined
+          : Timestamp.fromMillis(syncedAt + (lagMs[path] ?? 0)),
+    };
+  };
+  const query = (
+    path: string,
+    { field = null as string | null, from = 0, limit = Infinity } = {},
+  ): Record<string, unknown> => ({
+    where(name: string, op: string, value: Timestamp) {
+      if (op !== '>=') throw new Error(`queryingFirestore has no ${op} filter`);
+      return query(path, { field: name, from: value.toMillis(), limit });
+    },
+    orderBy: () => query(path, { field, from, limit }),
+    startAfter() {
+      throw new Error('queryingFirestore has no cursors');
+    },
+    limit: (count: number) => query(path, { field, from, limit: count }),
+    async get() {
+      const at = (key: string) => (field === null ? 0 : (millis(docs[key][field]) ?? -1));
+      const found = Object.keys(docs)
+        .filter((key) => key.slice(0, key.lastIndexOf('/')) === path)
+        .filter((key) => field === null || at(key) >= from)
+        .sort((a, b) => at(a) - at(b) || (a < b ? -1 : 1))
+        .slice(0, limit)
+        .map(snapshot);
+      return {
+        docs: found,
+        size: found.length,
+        readTime: Timestamp.fromMillis(readTime),
+      };
+    },
+  });
+  const collection = (path: string): unknown => ({
+    ...query(path),
+    path,
+    id: path.split('/').at(-1)!,
+    doc: (id: string) => ({
+      path: `${path}/${id}`,
+      id,
+      collection: (name: string) => collection(`${path}/${id}/${name}`),
+    }),
+  });
+  const getAll = async (...refs: Array<{ path: string }>) =>
+    refs.map(({ path }) => snapshot(path));
   return { collection, getAll } as unknown as Firestore;
 }
 

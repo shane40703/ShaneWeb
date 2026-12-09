@@ -50,6 +50,15 @@ export const NOTES_PAGE_SIZE = 50;
 export const ANSWER_BUDGET_BYTES = 3_500_000;
 /** count() stops here, so it bills 50 reads at most; a count that reaches it is unknown. */
 export const COUNT_UP_TO = 50_000;
+/**
+ * How far before `after` a since-read of attempts or notes starts. syncedAt is the server time
+ * of a write, which may become visible to queries only after a later read time: read from
+ * exactly that time, such a note would be missed until it changes again or a full read, and
+ * such an attempt until the count check. Records read again merge as no-ops in the browser.
+ * Drafts are read from `after` itself: each is billed by its size, and the version check on
+ * upload protects them.
+ */
+export const SINCE_READ_OVERLAP_MS = 30_000;
 
 const PULL_BODY_BYTES = 64 * 1024;
 const PUSH_BODY_BYTES = 2 * 1024 * 1024;
@@ -141,7 +150,8 @@ export interface PullAnswer {
   nextCursor: string | null;
   /**
    * When the page was read (ms). A record written after it has a later syncedAt, so a whole
-   * collection read page by page is complete for anything synced before its first page.
+   * collection read page by page is complete for anything synced before its first page; the
+   * next since-read of attempts or notes still starts SINCE_READ_OVERLAP_MS before it.
    */
   readTime: number | null;
 }
@@ -392,11 +402,41 @@ export function logPull(
 }
 
 /**
- * A page of the collection. 'since': every record synced at or after `after`, by syncedAt then
- * id, so a page boundary inside a group synced at the same instant loses nothing. 'all': every
- * record by id, including ones no version of the app can read. 'ids': those records, in the
- * order asked, missing ones left out. Records are never filtered: the browser decides what it
- * can read.
+ * How long after its syncedAt (ms) a returned document's last write became visible
+ * (updateTime); null unless it carries both.
+ */
+export function syncedAtGap(snapshot: { readonly updateTime?: Timestamp }, doc: RawDoc) {
+  const updated = millisOf(snapshot.updateTime);
+  return updated === null || doc.syncedAt === null ? null : updated - doc.syncedAt;
+}
+
+/**
+ * A page's largest syncedAtGap on the request log, and a warning once it reaches the overlap
+ * a since-read of attempts or notes keeps (SINCE_READ_OVERLAP_MS): such a write could have
+ * been missed. `kind` is the collection's name, never a document's.
+ */
+export function logSyncedAtGaps(
+  ctx: CloudContext,
+  kind: string,
+  gaps: readonly (number | null)[],
+) {
+  const known = gaps.filter((gap): gap is number => gap !== null);
+  if (!known.length) return;
+  const largest = Math.max(...known);
+  ctx.log({ syncedAtGapMs: largest });
+  if (largest >= SINCE_READ_OVERLAP_MS) {
+    console.warn(
+      `[cloud] ${kind}: a record's last write became visible ${largest} ms after its syncedAt; since-reads of attempts and notes reach back ${SINCE_READ_OVERLAP_MS} ms`,
+    );
+  }
+}
+
+/**
+ * A page of the collection. 'since': every record synced at or after `after` (`overlapMs`
+ * earlier for attempts and notes, never before 0), by syncedAt then id, so a page boundary
+ * inside a group synced at the same instant loses nothing. 'all': every record by id,
+ * including ones no version of the app can read. 'ids': those records, in the order asked,
+ * missing ones left out. Records are never filtered: the browser decides what it can read.
  */
 export async function pull(
   ctx: CloudContext<'required'>,
@@ -406,7 +446,8 @@ export async function pull(
     pageSize,
     budget,
     maxDocBytes,
-  }: { pageSize: number; budget: number; maxDocBytes: number },
+    overlapMs = 0,
+  }: { pageSize: number; budget: number; maxDocBytes: number; overlapMs?: number },
 ): Promise<PullAnswer> {
   logPull(ctx, {
     mode: request.mode,
@@ -420,6 +461,7 @@ export async function pull(
       { maxDocBytes },
     );
     const docs: RawDoc[] = [];
+    const gaps: (number | null)[] = [];
     let used = 0;
     let next: number | null = null;
     for (const [index, snapshot] of snapshots.entries()) {
@@ -431,7 +473,9 @@ export async function pull(
         break;
       }
       docs.push(doc);
+      gaps.push(syncedAtGap(snapshot, doc));
     }
+    logSyncedAtGaps(ctx, collection.id, gaps);
     return {
       docs,
       nextCursor: next === null ? null : encodeCursor({ m: 'i', i: next }),
@@ -441,7 +485,11 @@ export async function pull(
   let query: Query<DocumentData> =
     request.mode === 'since'
       ? collection
-          .where('syncedAt', '>=', Timestamp.fromMillis(request.after))
+          .where(
+            'syncedAt',
+            '>=',
+            Timestamp.fromMillis(Math.max(0, request.after - overlapMs)),
+          )
           .orderBy('syncedAt')
           .orderBy(FieldPath.documentId())
       : collection.orderBy(FieldPath.documentId());
@@ -461,6 +509,11 @@ export async function pull(
   });
   const docs = snapshot.docs.map(toRawDoc);
   const kept = fitting(docs, budget);
+  logSyncedAtGaps(
+    ctx,
+    collection.id,
+    docs.slice(0, kept).map((doc, index) => syncedAtGap(snapshot.docs[index], doc)),
+  );
   const last = snapshot.docs[kept - 1];
   const more = kept < docs.length || snapshot.size === pageSize;
   return {
@@ -801,6 +854,7 @@ export function createSyncRecordRoutes({
             pageSize: attemptsPageSize,
             budget,
             maxDocBytes: ATTEMPT_DOC_BYTES,
+            overlapMs: SINCE_READ_OVERLAP_MS,
           }),
       },
     },
@@ -855,6 +909,7 @@ export function createSyncRecordRoutes({
             pageSize: notesPageSize,
             budget,
             maxDocBytes: NOTE_DOC_BYTES,
+            overlapMs: SINCE_READ_OVERLAP_MS,
           }),
       },
     },

@@ -198,7 +198,7 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
                   {cloud.progressConflicts.map((conflict) => (
                     <div className={styles.section} key={conflict.id}>
                       <p className={styles.body}>
-                        {conflict.id === 'practice' ? '每日抽題練習' : conflict.id}在本機與雲端都有不同進度，請選擇保留哪一份：
+                        {conflict.id === 'practice' ? '每日抽題練習' : conflict.id}{conflict.cleared === 'local' ? '在本機已完成或清除，雲端還有進度' : conflict.cleared === 'remote' ? '在雲端已完成或清除，本機還有進度' : '在本機與雲端都有不同進度'}，請選擇保留哪一份：
                       </p>
                       <p className={styles.note}>本機：{new Date(conflict.localUpdatedAt).toLocaleString('zh-TW')}；雲端：{new Date(conflict.remoteUpdatedAt).toLocaleString('zh-TW')}。選擇後另一份進度會被取代。</p>
                       <div className={styles.actions}>

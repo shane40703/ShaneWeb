@@ -24,6 +24,7 @@ import { AccountMeter, IpRateLimiter } from '../src/server/cloud/limits.server';
 import { createCloudRouter } from '../src/server/cloud/router.server';
 import {
   createSyncRecordRoutes,
+  SINCE_READ_OVERLAP_MS,
   type SyncRecordRouteOptions,
 } from '../src/server/cloud/sync-records.server';
 import { syncRoutes } from '../src/server/cloud/sync.server';
@@ -217,7 +218,8 @@ test('a since-read from the rounded-down syncedAt returns that record and later 
     `boundary syncedAt ${boundary.seconds}s ${boundary.nanoseconds}ns, bound ${floor} ms`,
   );
   const sent = await call('POST', '/sync/attempts/pull', {
-    body: { mode: 'since', after: floor },
+    // A since-read starts SINCE_READ_OVERLAP_MS before after: this one starts at the bound.
+    body: { mode: 'since', after: floor + SINCE_READ_OVERLAP_MS },
   });
   assert.equal(sent.statusCode, 200);
   assert.deepEqual(ids(sent.body.docs), ['boundary', 'later']);
@@ -230,6 +232,73 @@ test('a since-read from the rounded-down syncedAt returns that record and later 
   });
   assert.equal(cost(sent), 'reads=3;writes=0'); // Two documents and one index batch.
   assert.equal(sent.headers['cache-control'], 'private, no-store');
+});
+
+/** What `run`'s requests logged: their request lines' fields, and any warnings. */
+async function logged<T>(run: () => Promise<T>) {
+  const { info, warn } = console;
+  const lines: Record<string, unknown>[] = [];
+  const warnings: string[] = [];
+  console.info = (...args: unknown[]) => {
+    if (args[0] === '[cloud] request') lines.push(JSON.parse(String(args[1])));
+    else info(...args);
+  };
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.join(' '));
+  };
+  try {
+    return { result: await run(), lines, warnings };
+  } finally {
+    console.info = info;
+    console.warn = warn;
+  }
+}
+
+test('a since-read of attempts or notes reads 30 s back, and logs how long after its syncedAt each record became visible', async () => {
+  const after = Date.parse('2026-11-28T12:00:00Z');
+  const at = (offset: number) => Timestamp.fromMillis(after + offset);
+  // Stored with old syncedAt values: as if each commit became visible long after its time.
+  await Promise.all([
+    db
+      .doc('users/u1/attempts/h1-old')
+      .set({ ...attempt('h1-old'), syncedAt: at(-40_000) }),
+    db
+      .doc('users/u1/attempts/h1-recent')
+      .set({ ...attempt('h1-recent'), syncedAt: at(-20_000) }),
+    db
+      .doc('users/u1/notes/law-114-01')
+      .set({ ...note('2026-11-12T10:00:00.000Z'), syncedAt: at(-40_000) }),
+    db.doc('users/u1/notes/law-114-02').set({
+      ...note('2026-11-12T10:00:00.000Z'),
+      questionId: 'law-114-02',
+      syncedAt: at(-20_000),
+    }),
+  ]);
+  const since = (kind: 'attempts' | 'notes') =>
+    logged(() => call('POST', `/sync/${kind}/pull`, { body: { mode: 'since', after } }));
+  let { result, lines, warnings } = await since('attempts');
+  assert.deepEqual(ids(result.body.docs), ['h1-recent']);
+  // Visible now, days after that syncedAt: logged, and warned about without ids.
+  assert.ok(
+    Number(lines[0].syncedAtGapMs) > SINCE_READ_OVERLAP_MS,
+    JSON.stringify(lines[0]),
+  );
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /^\[cloud\] attempts: /);
+  assert.doesNotMatch(warnings[0], /h1-|u1/);
+  ({ result, warnings } = await since('notes'));
+  assert.deepEqual(ids(result.body.docs), ['law-114-02']);
+  assert.doesNotMatch(warnings[0], /law-114|u1/);
+
+  // Written through the route, syncedAt is the commit's own time.
+  await push(['h1-pushed']);
+  ({ lines, warnings } = await logged(() =>
+    call('POST', '/sync/attempts/pull', { body: { mode: 'ids', ids: ['h1-pushed'] } }),
+  ));
+  const gap = Number(lines[0].syncedAtGapMs);
+  console.log(`a pushed attempt became visible ${gap} ms after its syncedAt`);
+  assert.ok(gap >= 0 && gap < SINCE_READ_OVERLAP_MS, String(gap));
+  assert.deepEqual(warnings, []);
 });
 
 test('the owner counts its attempts, for a read per thousand; another account counts only its own', async () => {

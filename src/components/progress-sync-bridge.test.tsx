@@ -106,7 +106,7 @@ const draft = JSON.stringify({
   },
 });
 const uploaded = (index = -1) =>
-  uploads().at(index)!.body as { id: string; record: ProgressRecord };
+  uploads().at(index)!.body as { id: string; record: ProgressRecord; base?: unknown };
 
 it('waits for the server’s answer, uploads private progress as a compare-and-set, and stops when signed out', async () => {
   localStorage.setItem('shaneweb:quiz-progress', draft);
@@ -125,6 +125,8 @@ it('waits for the server’s answer, uploads private progress as a compare-and-s
       updatedAt: expect.any(Number),
       writer: expect.any(String),
     },
+    // The server had none of it: built on no server version.
+    base: null,
   });
   await act(() =>
     cloud.answer('POST', PROGRESS, { record: uploaded().record, written: true }),
@@ -144,6 +146,27 @@ it('stops a read in flight when the account signs out', async () => {
   expect(cloud.waiting()).toEqual([]);
   expect(onStatus).toHaveBeenLastCalledWith({ status: 'idle', error: '' });
   expect(onStatus).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }));
+});
+
+it('sends with each upload the server version it was built on', async () => {
+  const phone = {
+    version: 1,
+    payload: JSON.stringify({
+      'law-114-01': { selected: 3, elapsedSeconds: 9, startedAt: '2026-11-08' },
+    }),
+    updatedAt: 1_000,
+    writer: 'phone',
+  };
+  await mount('alice');
+  await answerRead([{ id: 'paper-law-114', data: phone, syncedAt: 2_000 }]);
+  expect(uploads()).toHaveLength(0);
+  localStorage.setItem('shaneweb:quiz-progress', draft);
+  notifyProgressChanged('shaneweb:quiz-progress');
+  await dispatch(new Event(PROGRESS_SYNC_NOW_EVENT));
+  expect(uploaded()).toMatchObject({
+    id: 'paper-law-114',
+    base: { updatedAt: 1_000, writer: 'phone' },
+  });
 });
 
 it('does not overwrite either version when the server answers with a newer one that conflicts with a local draft', async () => {

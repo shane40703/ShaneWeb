@@ -7,7 +7,7 @@ import {
   readCloudProgress,
   writeCloudProgress,
 } from './progress-sync-api';
-import type { ProgressRecord } from './progress-sync';
+import type { ProgressRecord, ProgressVersion } from './progress-sync';
 
 type User = { uid: string; getIdToken: () => Promise<string> };
 const firebase = vi.hoisted(() => ({
@@ -302,6 +302,32 @@ describe('uploading progress', () => {
     const newer = record({ updatedAt: 2_000, writer: 'phone', payload: null });
     await cloud.answer('POST', PROGRESS, { record: newer, written: false });
     await expect(written).resolves.toEqual(newer);
+  });
+
+  it('sends the version the record was built on beside it, only when given one', async () => {
+    const upload = async (base: ProgressVersion | null) => {
+      const written = writeCloudProgress('alice', 'paper-law-114', record(), { base });
+      await settleCloud();
+      const body = cloud.calls.at(-1)?.body;
+      await cloud.answer('POST', PROGRESS, { record: record(), written: true });
+      await written;
+      return body;
+    };
+    const built = {
+      updatedAt: 900,
+      writer: 'phone',
+      extra: 'kept local',
+    } as ProgressVersion;
+    expect(await upload(built)).toEqual({
+      id: 'paper-law-114',
+      record: record(),
+      base: { updatedAt: 900, writer: 'phone' },
+    });
+    expect(await upload(null)).toEqual({
+      id: 'paper-law-114',
+      record: record(),
+      base: null,
+    });
   });
 
   it('stops at a server version it cannot read, as the old transaction did', async () => {

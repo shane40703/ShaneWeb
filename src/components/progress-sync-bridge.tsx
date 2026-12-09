@@ -181,10 +181,11 @@ export function ProgressSyncBridge({ userId, onStatus }: {
               },
             }, reason);
           },
-          async write(id, record) {
+          async write(id, record, base) {
             try {
               const accepted = await writeCloudProgress(uid, id, record, {
                 leaving: leaving || document.visibilityState === 'hidden',
+                base,
               });
               resume('writes');
               return accepted;
