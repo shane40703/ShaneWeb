@@ -15,7 +15,7 @@ import {
   readProgressUpload,
   syncSettingsRoutes,
 } from './sync-settings.server';
-import { fakeCloudDeps, fakeFirestore } from './testing';
+import { emptyQueriesFirestore, fakeCloudDeps, fakeFirestore } from './testing';
 
 const NOW = new Date('2026-11-28T12:00:00Z');
 const signedIn = { authorization: 'Bearer token-user-1' };
@@ -139,7 +139,8 @@ describe('sync settings routes', () => {
     await router(fakeRequest({ headers: signedIn, path: '/sync/interface' }), res);
     expect(sent.statusCode).toBe(200);
     expect(sent.headers['x-cloud-cost']).toBe('reads=235;writes=0');
-    expect(reserve).toHaveBeenCalledWith({ reads: 256, writes: 0 });
+    // The second argument hears of the leases it starts, for the request log.
+    expect(reserve).toHaveBeenCalledWith({ reads: 256, writes: 0 }, expect.any(Function));
   });
 
   it('needs a signed-in account and answers 405 with the methods each path has', async () => {
@@ -492,5 +493,71 @@ describe('progress pages', () => {
         'invalid-cursor',
       );
     }
+  });
+});
+
+describe('the request log of a progress read', () => {
+  /** The line one request logged, with every query answering no documents. */
+  async function logged(init: FakeRequestInit) {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const { deps } = fakeCloudDeps({ db: emptyQueriesFirestore(), now: () => NOW });
+    const router = createCloudRouter([syncSettingsRoutes], { deps: () => deps });
+    const { res, sent } = fakeResponse();
+    await router(
+      fakeRequest({ ...init, headers: { ...signedIn, ...init.headers } }),
+      res,
+    );
+    const lines = info.mock.calls.map(([, json]) => JSON.parse(String(json)));
+    info.mockRestore();
+    expect(lines).toHaveLength(1);
+    return { sent, line: lines[0] as Record<string, unknown> };
+  }
+
+  it('logs each page of a full read with the reason its header gives, and only one of the list', async () => {
+    let { sent, line } = await logged({
+      path: '/sync/progress',
+      headers: { 'x-sync-reason': 'relisten' },
+    });
+    expect(sent.statusCode).toBe(200);
+    expect(line).toMatchObject({
+      route: 'GET /sync/progress',
+      mode: 'all',
+      page: 'first',
+      reason: 'relisten',
+    });
+    const cursor = encodeProgressCursor('paper-law-114');
+    ({ line } = await logged({
+      path: `/sync/progress/after/${cursor}`,
+      headers: { 'x-sync-reason': 'listen' },
+    }));
+    expect(line).toMatchObject({
+      route: 'GET /sync/progress/after/:cursor',
+      mode: 'all',
+      page: 'next',
+      reason: 'listen',
+    });
+    // Neither the cursor nor the progress id in it.
+    expect(JSON.stringify(line)).not.toMatch(new RegExp(`${cursor}|paper-law-114`));
+    const others: Array<Record<string, string>> = [{ 'x-sync-reason': 'users/u1' }, {}];
+    for (const headers of others) {
+      ({ sent, line } = await logged({ path: '/sync/progress', headers }));
+      expect(sent.statusCode).toBe(200);
+      expect(line).toMatchObject({ mode: 'all', page: 'first' });
+      expect(line).not.toHaveProperty('reason');
+    }
+  });
+
+  it('logs a read of changes as since', async () => {
+    const { sent, line } = await logged({
+      method: 'POST',
+      path: '/sync/progress/changes',
+      body: { after: 0 },
+    });
+    expect(sent.statusCode).toBe(200);
+    expect(line).toMatchObject({
+      route: 'POST /sync/progress/changes',
+      mode: 'since',
+      page: 'first',
+    });
   });
 });

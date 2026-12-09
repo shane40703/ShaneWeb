@@ -32,7 +32,7 @@ import {
 import {
   attemptsGoneFromServer,
   CLOUD_SYNC_CHECKPOINT_PREFIX,
-  cloudSyncCheckpointIsValid,
+  cloudSyncCheckpointGap,
   loadCloudSyncCheckpoint,
   otherAttemptsDue,
   saveCloudSyncCheckpoint,
@@ -992,18 +992,21 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
           attemptIds: stored.attemptIds.filter((attemptId) => !deleted.has(attemptId)),
           otherAttemptIds: stored.otherAttemptIds.filter((attemptId) => !deleted.has(attemptId)),
         };
-        const checkpoint = known && cloudSyncCheckpointIsValid(known, {
+        const gap = known && cloudSyncCheckpointGap(known, {
           attempts: localAttempts.current,
           deletedAttemptIds: localDeletedAttemptIds.current,
           noteUpdatedAt: localNotes.current.noteUpdatedAt,
-        }) ? known : null;
+        });
+        const checkpoint = known && !gap ? known : null;
+        // For the full reads: why there is no checkpoint to go by, which the server logs.
+        const fullRead = { mode: 'all', reason: gap || 'no-checkpoint' } as const;
         checkpoint?.attemptIds.forEach((attemptId) => syncedAttemptIds.current.add(attemptId));
         Object.entries(checkpoint?.noteVersions ?? {}).forEach(([questionId, updatedAt]) =>
           syncedNoteVersions.current.set(questionId, updatedAt),
         );
 
         // Every page of it, or a failure: a read that broke off part-way removes nothing.
-        const answer = await pullAttempts(checkpoint ? { mode: 'since', after: checkpoint.attemptsAfter } : { mode: 'all' }, signal);
+        const answer = await pullAttempts(checkpoint ? { mode: 'since', after: checkpoint.attemptsAfter } : fullRead, signal);
         if (!current()) return;
         const read = mergeRead(answer);
         let attemptsSeen = serverAttempts(read, deleted);
@@ -1025,7 +1028,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
           // this read found is on the server, and counted there.
           const expected = new Set([...checkpoint.attemptIds, ...checkpoint.otherAttemptIds, ...readIds]).size;
           if (count !== null && count !== expected) {
-            const whole = await pullAttempts({ mode: 'all' }, signal);
+            const whole = await pullAttempts({ mode: 'all', reason: 'count-differs' }, signal);
             if (!current()) return;
             full = mergeRead(whole);
           } else if (count !== null && otherAttemptsDue(checkpoint, Date.now())) {
@@ -1082,7 +1085,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
         }
         deleteAgain(sentBack);
 
-        const noteAnswer = await pullNotes(checkpoint ? { mode: 'since', after: checkpoint.notesAfter } : { mode: 'all' }, signal);
+        const noteAnswer = await pullNotes(checkpoint ? { mode: 'since', after: checkpoint.notesAfter } : fullRead, signal);
         if (!current()) return;
         const noteRead = decodeRead(noteAnswer, parseCloudNote);
         const remoteNotes = readValues(noteRead);

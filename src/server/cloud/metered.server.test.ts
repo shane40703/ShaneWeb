@@ -22,7 +22,7 @@ import {
   toRawDoc,
   type MeteredTransaction,
 } from './metered.server';
-import type { Usage } from './usage-ledger.server';
+import type { LeaseKind, Usage } from './usage-ledger.server';
 
 /** Records every reservation and what it was settled with. */
 function fakeLedger() {
@@ -680,6 +680,82 @@ describe('metered Firestore access', () => {
     const fs = new Metered({ db: fakeDb().db, ledger });
     await fs.getDoc(fakeRef('pushMessages/a') as never);
     expect(reservations).toHaveLength(1);
+  });
+});
+
+describe('operations by count, for the request log', () => {
+  it('counts documents as Firestore bills them, whatever their size in units', async () => {
+    const { fs } = setup({ abortedCommits: 1 });
+    await fs.query(fakeQuery(3).query as never, { limit: 10 });
+    // A query that returns nothing is billed one read.
+    await fs.query(fakeQuery(0).query as never, { limit: 10 });
+    await fs.getDoc(fakeRef('a/missing') as never);
+    await fs.getDocs([fakeRef('a/1'), fakeRef('a/2')] as never);
+    await fs.count(fakeQuery(2_345).query as never, { upTo: 10_000 });
+    await fs.set(fakeRef('a/1') as never, { n: 1 });
+    await fs.delete(fakeRef('a/2') as never);
+    await fs.commitBatch(
+      (batch) => {
+        batch.set(fakeRef('c/1') as never, { n: 1 });
+        batch.update(fakeRef('c/2') as never, { n: 2 });
+        batch.delete(fakeRef('c/3') as never);
+      },
+      { writes: 3 },
+    );
+    // Its first attempt aborts: both attempts read, only the last one's writes are made.
+    await fs.transaction(
+      async (transaction) => {
+        await transaction.get(fakeRef('b/1') as never);
+        transaction.set(fakeRef('b/1') as never, { n: 1 });
+        transaction.delete(fakeRef('b/2') as never);
+      },
+      { maxAttempts: 2, maxReads: 1, maxWrites: 2 },
+    );
+    expect(fs.operations()).toEqual({
+      reads: 3 + 1 + 1 + 2 + 2,
+      writes: 1 + 2 + 1,
+      deletes: 1 + 1 + 1,
+      attempts: 2,
+      // Its reads (three per 1,000 index entries) are in the units only.
+      counts: 1,
+    });
+    expect(fs.cost().reads).toBe(3 + 1 + 1 + 2 + 3 + 2);
+  });
+
+  it('counts no write whose commit Firestore did not confirm, but every read', async () => {
+    const { fs } = setup({ lostCommitAnswer: true });
+    const run = fs.transaction(
+      async (transaction) => {
+        await transaction.getAll([fakeRef('b/1'), fakeRef('b/2')] as never);
+        await transaction.query(fakeQuery(9).query as never, { limit: 5 });
+        transaction.set(fakeRef('b/1') as never, { n: 1 });
+      },
+      { maxAttempts: 1, maxReads: 10, maxWrites: 1 },
+    );
+    await expect(run).rejects.toMatchObject({ code: 14 });
+    // The fake's query in a transaction returns two documents.
+    expect(fs.operations()).toEqual({
+      reads: 2 + 2,
+      writes: 0,
+      deletes: 0,
+      attempts: 1,
+      counts: 0,
+    });
+  });
+
+  it('lists the leases its reservations started, in order', async () => {
+    const kinds: LeaseKind[] = ['new', 'renewal'];
+    const reserve = vi.fn(async (cost: Usage, onLease?: (kind: LeaseKind) => void) => {
+      const kind = kinds.shift();
+      if (kind) onLease?.(kind);
+      return { reserved: cost, settle: async () => {} };
+    });
+    const fs = new Metered({ db: fakeDb().db, ledger: { reserve } });
+    expect(fs.leases()).toEqual([]);
+    await fs.getDoc(fakeRef('a/1') as never);
+    await fs.set(fakeRef('a/1') as never, { n: 1 });
+    await fs.getDoc(fakeRef('a/1') as never);
+    expect(fs.leases()).toEqual(['new', 'renewal']);
   });
 });
 

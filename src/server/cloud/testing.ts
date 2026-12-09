@@ -67,6 +67,29 @@ export function fakeFirestore(initial: Record<string, DocumentData> = {}) {
   return { db: db as unknown as Firestore, docs, writes, commits };
 }
 
+/**
+ * Firestore whose every query answers no documents and whose documents are all missing: enough
+ * for a paging route to answer (the emulator scripts check what queries return).
+ */
+export function emptyQueriesFirestore() {
+  const answer = { docs: [], size: 0, readTime: { toMillis: () => 1_000 } };
+  const query: Record<string, () => unknown> = { get: async () => answer };
+  for (const step of ['where', 'orderBy', 'startAfter', 'limit'])
+    query[step] = () => query;
+  const collection = (path: string): unknown => ({
+    ...query,
+    path,
+    doc: (id: string) => ({
+      path: `${path}/${id}`,
+      id,
+      collection: (name: string) => collection(`${path}/${id}/${name}`),
+    }),
+  });
+  const getAll = async (...refs: Array<{ id: string }>) =>
+    refs.map(({ id }) => ({ id, exists: false, data: () => undefined }));
+  return { collection, getAll } as unknown as Firestore;
+}
+
 export interface FakeDepsOptions {
   db?: Firestore;
   /** null: cloud not configured. */

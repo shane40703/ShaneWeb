@@ -1,3 +1,5 @@
+import type { FullReadReason } from './sync-read-reasons';
+
 /**
  * What this browser already holds of one account's cloud 作答紀錄 and 筆記, so a page load
  * asks the server only for what was synced since, not for both whole collections. It keeps
@@ -183,23 +185,33 @@ export function mergeCloudSyncCheckpoint(
 
 /**
  * A checkpoint stands only for records this browser still holds. Another tab may have saved
- * older app data over the newer, or storage was cleared: then everything is read again.
+ * older app data over the newer, or storage was cleared: then everything is read again. Null
+ * while it holds them all, or which part it lacks first, as the full read's reason. One no read
+ * has finished into (both watermarks 0: deletions saved before the first full read ended) is
+ * none: reading since 0 would read everything too, without telling the server why.
  */
-export function cloudSyncCheckpointIsValid(
+export function cloudSyncCheckpointGap(
   checkpoint: CloudSyncCheckpoint,
   local: CloudSyncLocalRecords,
-) {
+): Extract<
+  FullReadReason,
+  'no-checkpoint' | 'attempt-not-held' | 'note-not-held'
+> | null {
+  if (!checkpoint.attemptsAfter && !checkpoint.notesAfter) return 'no-checkpoint';
   const held = new Set([
     ...local.attempts.map((attempt) => attempt.id),
     ...local.deletedAttemptIds,
   ]);
-  return (
-    checkpoint.attemptIds.every((attemptId) => held.has(attemptId)) &&
-    Object.entries(checkpoint.noteVersions).every(([questionId, updatedAt]) => {
+  if (!checkpoint.attemptIds.every((attemptId) => held.has(attemptId))) {
+    return 'attempt-not-held';
+  }
+  const notesHeld = Object.entries(checkpoint.noteVersions).every(
+    ([questionId, updatedAt]) => {
       const localVersion = local.noteUpdatedAt[questionId];
       return typeof localVersion === 'string' && updatedAt <= localVersion;
-    })
+    },
   );
+  return notesHeld ? null : 'note-not-held';
 }
 
 /**

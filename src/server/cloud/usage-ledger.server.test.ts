@@ -8,6 +8,7 @@ import {
   LEASE_COST,
   leaseReserve,
   UsageLedger,
+  type LeaseKind,
   type LeaseResult,
   type LedgerStore,
   type Usage,
@@ -605,6 +606,42 @@ describe('usage ledger pool', () => {
     time.set(new Date(START.getTime() + 75 * 60_000));
     await ledger.reserve({ reads: 500, writes: 0 });
     expect(await probe(75.5, 3)).toEqual([75.5, 76.5, 78.5]);
+  });
+
+  it('tells the reservation that starts a lease what it is: new, renewal, probe or repay', async () => {
+    const time = clock();
+    const { store } = grantingStore({ reads: 1_000, writes: 1_000 });
+    const ledger = new UsageLedger(store, { defaults: DEFAULTS, now: time.now });
+    const heard: LeaseKind[] = [];
+    const onLease = (kind: LeaseKind) => heard.push(kind);
+    // The instance's first lease of the day (500 reads), while another reservation waits for it.
+    const waiter: LeaseKind[] = [];
+    await Promise.all([
+      ledger.reserve({ reads: 400, writes: 0 }, onLease),
+      ledger.reserve({ reads: 100, writes: 0 }, (kind) => waiter.push(kind)),
+    ]);
+    expect(heard).toEqual(['new']);
+    expect(waiter).toEqual([]);
+    // The pool ran out: a renewal, granted only in part (500 of 1,000), so reads are spent.
+    await ledger.reserve({ reads: 100, writes: 0 }, onLease);
+    expect(heard).toEqual(['new', 'renewal']);
+    // Refused without asking while the wait lasts, then asked again: a probe.
+    await expect(
+      ledger.reserve({ reads: 500, writes: 0 }, onLease),
+    ).rejects.toMatchObject({
+      reason: 'daily-budget',
+    });
+    time.advance(60_001);
+    await expect(
+      ledger.reserve({ reads: 500, writes: 0 }, onLease),
+    ).rejects.toMatchObject({
+      reason: 'daily-budget',
+    });
+    expect(heard).toEqual(['new', 'renewal', 'probe']);
+    // A document bigger than reserved: its settle records the excess.
+    const reservation = await ledger.reserve({ reads: 100, writes: 0 }, onLease);
+    await reservation.settle({ reads: 600, writes: 0 });
+    expect(heard).toEqual(['new', 'renewal', 'probe', 'repay']);
   });
 
   it('fails closed when a lease takes too long, starts no other meanwhile, and keeps its late grant', async () => {

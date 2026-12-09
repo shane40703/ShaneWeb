@@ -49,6 +49,16 @@ export interface LedgerStore {
   ): Promise<LeaseResult>;
 }
 
+/**
+ * What a lease a request started was, for its log line: the pool's first of the day ('new': a
+ * cold start or a new Pacific day; an instance has one pool per scope, see getUsageLedger),
+ * more for a pool that ran low ('renewal'), asking again about a kind found spent or paused
+ * once its wait is over ('probe'), or recording what a settle spent past its reservation
+ * ('repay'). Each attempt costs LEASE_COST at most (see there).
+ */
+export type LeaseKind = 'new' | 'renewal' | 'probe' | 'repay';
+export type LeaseObserver = (kind: LeaseKind) => void;
+
 export interface Reservation {
   readonly reserved: Usage;
   /**
@@ -382,15 +392,17 @@ export class UsageLedger {
    * (ledger) when the ledger cannot be reached, or, rarely, when this call's
    * MAX_LEASES_PER_RESERVE leases still left it short (another request's overrun can do that):
    * the operation must not run either way. Each lease waits LEASE_TIMEOUT_MS at most.
+   * `onLease` hears of each lease this reservation starts, and of each one its settle starts
+   * (see repay).
    */
-  async reserve(cost: Usage): Promise<Reservation> {
+  async reserve(cost: Usage, onLease?: LeaseObserver): Promise<Reservation> {
     assertUsage(cost, 'cost');
     let leased = 0;
     for (;;) {
       const now = this.now();
       const day = usageDay(now);
       this.rollTo(day);
-      if (this.covers(cost)) return this.take(day, cost);
+      if (this.covers(cost)) return this.take(day, cost, onLease);
       // One lease at a time per instance; whoever waited checks the pool again.
       if (this.inflight) {
         await this.inflight;
@@ -408,7 +420,7 @@ export class UsageLedger {
       // Leasing again asks for the whole cost of each kind, not just what the pool lacks: the
       // requests queued behind the last lease take what the pool holds now, but this call is
       // the first in line when its own next lease lands.
-      const lease = this.lease(day, cost, now.getTime(), leased > 1);
+      const lease = this.lease(day, cost, now.getTime(), leased > 1, onLease);
       this.inflight = lease;
       try {
         await lease;
@@ -455,7 +467,7 @@ export class UsageLedger {
     );
   }
 
-  private take(day: string, cost: Usage): Reservation {
+  private take(day: string, cost: Usage, onLease?: LeaseObserver): Reservation {
     this.pool.reads -= cost.reads;
     this.pool.writes -= cost.writes;
     let settled = false;
@@ -473,7 +485,7 @@ export class UsageLedger {
               : cost[kind];
           this.pool[kind] += cost[kind] - spentAmount;
         }
-        return this.owes() ? this.repay(day) : SETTLED;
+        return this.owes() ? this.repay(day, onLease) : SETTLED;
       },
     };
   }
@@ -497,7 +509,7 @@ export class UsageLedger {
    * started; whatever is owed after it is recorded next. A store that fails or is slow leaves
    * it owed for the next lease.
    */
-  private async repay(day: string) {
+  private async repay(day: string, onLease?: LeaseObserver) {
     let late = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<void>((resolve) => {
@@ -513,7 +525,7 @@ export class UsageLedger {
           await this.inflight.catch(() => undefined);
           continue;
         }
-        const lease = this.lease(day, zero(), this.now().getTime());
+        const lease = this.lease(day, zero(), this.now().getTime(), false, onLease);
         this.inflight = lease;
         try {
           await lease;
@@ -574,8 +586,15 @@ export class UsageLedger {
    * keeps the instance from starting another until it settles; its grant, already recorded,
    * still goes into the pool.
    */
-  private async lease(day: string, cost: Usage, at: number, whole = false) {
+  private async lease(
+    day: string,
+    cost: Usage,
+    at: number,
+    whole = false,
+    onLease?: LeaseObserver,
+  ) {
     if (this.storeCall) throw ledgerUnavailable();
+    onLease?.(this.leaseKind(cost));
     const { want, sizes } = this.nextSizes(cost, at, whole);
     const owed = this.owed();
     let started: Promise<LeaseResult>;
@@ -652,6 +671,18 @@ export class UsageLedger {
       else this.shortLeases[kind] = 0;
     }
     this.leases += 1;
+  }
+
+  /** See LeaseKind; only a settle that went past its reservation leases for nothing. */
+  private leaseKind(cost: Usage): LeaseKind {
+    if (!cost.reads && !cost.writes) return 'repay';
+    if (!this.leases) return 'new';
+    // A kind this cost needs that the pool lacks, and whose last lease came back short.
+    return KINDS.some(
+      (kind) => this.pool[kind] < cost[kind] && this.shortLeases[kind] > 0,
+    )
+      ? 'probe'
+      : 'renewal';
   }
 
   /** Probes of a spent kind wait 1, 2, 4, 8, then 15 minutes. */

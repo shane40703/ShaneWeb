@@ -182,6 +182,42 @@ describe('listening to progress', () => {
     stop();
   });
 
+  it('tells the server why on every page of the full read, and not on reads of changes', async () => {
+    const stop = listenCloudProgress(
+      'alice',
+      { receive: vi.fn(), fail: vi.fn() },
+      'relisten',
+    );
+    await settleCloud();
+    await cloud.answer('GET', PROGRESS, {
+      records: [raw('paper-law-114')],
+      nextCursor: 'c1',
+      readTime: 10,
+    });
+    await cloud.answer('GET', '/sync/progress/after/c1', {
+      records: [],
+      nextCursor: null,
+      readTime: 12,
+    });
+    await changed(['progress']);
+    await cloud.answer('POST', '/sync/progress/changes', {
+      records: [],
+      nextCursor: null,
+      readTime: 15,
+    });
+    expect(cloud.calls.map((call) => [call.method, call.path, call.readReason])).toEqual([
+      ['GET', PROGRESS, 'relisten'],
+      ['GET', '/sync/progress/after/c1', 'relisten'],
+      ['POST', '/sync/progress/changes', undefined],
+    ]);
+    stop();
+    // A listen says it is a new one unless told otherwise.
+    const again = listenCloudProgress('alice', { receive: vi.fn(), fail: vi.fn() });
+    await settleCloud();
+    expect(cloud.calls.at(-1)?.readReason).toBe('listen');
+    again();
+  });
+
   it('reads once the marker’s first read is in, then on each progress change', async () => {
     let settleBaseline!: () => void;
     marker.baseline = new Promise((resolve) => {

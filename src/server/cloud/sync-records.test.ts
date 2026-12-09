@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { fakeRequest, fakeResponse } from '@/test/cloud-route';
 import { createCloudRouter } from './router.server';
@@ -14,7 +14,7 @@ import {
   syncRecordRoutes,
   type SyncRecordRouteOptions,
 } from './sync-records.server';
-import { fakeCloudDeps, fakeFirestore } from './testing';
+import { emptyQueriesFirestore, fakeCloudDeps, fakeFirestore } from './testing';
 
 /**
  * The record routes with fake Firestore documents: what they validate before any read, and the
@@ -500,4 +500,95 @@ describe('what the record routes accept', () => {
       expect(lease).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('the request log of a pull', () => {
+  /** The line one pull logged, with every query answering no documents. */
+  async function logged(path: string, body: unknown) {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const { deps } = fakeCloudDeps({ db: emptyQueriesFirestore() });
+    const router = createCloudRouter([createSyncRecordRoutes()], { deps: () => deps });
+    const { res, sent } = fakeResponse();
+    await router(fakeRequest({ method: 'POST', path, body, headers: AUTH }), res);
+    const lines = info.mock.calls.map(([, json]) => JSON.parse(String(json)));
+    info.mockRestore();
+    expect(lines).toHaveLength(1);
+    return { sent, line: lines[0] as Record<string, unknown> };
+  }
+
+  it("logs a full read's reason when it is one the browser sends, and ignores any other", async () => {
+    let { sent, line } = await logged('/sync/attempts/pull', {
+      mode: 'all',
+      reason: 'no-checkpoint',
+    });
+    expect(sent.statusCode).toBe(200);
+    expect(line).toMatchObject({
+      route: 'POST /sync/attempts/pull',
+      mode: 'all',
+      page: 'first',
+      reason: 'no-checkpoint',
+    });
+    for (const reason of [
+      'users/u1',
+      42,
+      ['no-checkpoint'],
+      { why: 'x' },
+      null,
+      undefined,
+    ]) {
+      ({ sent, line } = await logged('/sync/attempts/pull', { mode: 'all', reason }));
+      // Never refused: tabs on either side of a deploy send what they know.
+      expect(sent.statusCode, JSON.stringify(reason)).toBe(200);
+      expect(line.mode).toBe('all');
+      expect(line).not.toHaveProperty('reason');
+    }
+    ({ line } = await logged('/sync/notes/pull', {
+      mode: 'all',
+      reason: 'note-not-held',
+      cursor: encodeCursor({ m: 'a', id: 'law-114-01' }),
+    }));
+    expect(line).toMatchObject({
+      route: 'POST /sync/notes/pull',
+      mode: 'all',
+      page: 'next',
+      reason: 'note-not-held',
+    });
+    // The cursor and the id in it stay out of the log.
+    expect(JSON.stringify(line)).not.toContain('law-114-01');
+  });
+
+  it('logs the mode and page of every pull', async () => {
+    const pulls: Array<[unknown, Record<string, unknown>]> = [
+      [
+        { mode: 'since', after: 0 },
+        { mode: 'since', page: 'first' },
+      ],
+      [
+        {
+          mode: 'since',
+          after: 0,
+          cursor: encodeCursor({ m: 's', s: 1, n: 0, id: 'a1' }),
+        },
+        { mode: 'since', page: 'next' },
+      ],
+      [
+        { mode: 'ids', ids: ['a1', 'a2'] },
+        { mode: 'ids', page: 'first' },
+      ],
+      [
+        { mode: 'ids', ids: ['a1', 'a2'], cursor: encodeCursor({ m: 'i', i: 1 }) },
+        { mode: 'ids', page: 'next' },
+      ],
+    ];
+    for (const [body, fields] of pulls) {
+      const { sent, line } = await logged('/sync/attempts/pull', body);
+      expect(sent.statusCode, JSON.stringify(body)).toBe(200);
+      expect(line).toMatchObject(fields);
+      expect(line).not.toHaveProperty('reason');
+    }
+    // A refused pull has no mode to log.
+    const { sent, line } = await logged('/sync/attempts/pull', { mode: 'every' });
+    expect(sent.statusCode).toBe(400);
+    expect(line).not.toHaveProperty('mode');
+  });
 });

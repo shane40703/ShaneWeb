@@ -3,6 +3,7 @@ import {
   getFirebaseServices,
   type FirebaseServices,
 } from '@/lib/firebase-client';
+import { FULL_READ_REASON_HEADER, type FullReadReason } from '@/lib/sync-read-reasons';
 
 /**
  * The browser's only way to the site's Firestore data: /api/cloud. Errors keep Firestore's
@@ -184,6 +185,8 @@ export interface CloudFetchOptions {
   timeoutMs?: number;
   /** Lets the request outlive the page (pagehide); the body must stay under 64 KB. */
   keepalive?: boolean;
+  /** Why a whole collection is read, for the server's log: a header, as a GET has no body. */
+  readReason?: FullReadReason;
 }
 
 function offline(error: unknown) {
@@ -256,6 +259,7 @@ async function request(
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (options.readReason) headers[FULL_READ_REASON_HEADER] = options.readReason;
   try {
     const response = await fetch(`/api/cloud${path}`, {
       method,

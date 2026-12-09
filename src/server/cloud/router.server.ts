@@ -145,6 +145,7 @@ export function createCloudRouter(
       deps: current,
       params: chosen.params,
       path: parts,
+      pattern: chosen.route.path,
     });
   };
 }

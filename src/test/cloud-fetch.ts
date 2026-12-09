@@ -1,4 +1,5 @@
 import { vi } from 'vitest';
+import { FULL_READ_REASON_HEADER } from '@/lib/sync-read-reasons';
 
 /**
  * fetch for browser tests of /api/cloud callers: every call is recorded and waits until the
@@ -13,6 +14,8 @@ export interface CloudCall {
   body: unknown;
   /** The Authorization header as sent, or null. */
   authorization: string | null;
+  /** A full read's reason header, when one was sent. */
+  readReason?: string;
 }
 
 interface Waiting extends CloudCall {
@@ -53,11 +56,14 @@ export function stubCloudFetch() {
     if (!url.pathname.startsWith('/api/cloud/')) {
       return Promise.reject(new TypeError(`Unexpected fetch of ${url.pathname}`));
     }
+    const headers = new Headers(init.headers);
     const call: CloudCall = {
       method: (init.method ?? 'GET').toUpperCase(),
       path: url.pathname.slice('/api/cloud'.length) + url.search,
       body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
-      authorization: new Headers(init.headers).get('Authorization'),
+      authorization: headers.get('Authorization'),
+      // Undefined when absent, which toEqual takes as left out.
+      readReason: headers.get(FULL_READ_REASON_HEADER) ?? undefined,
     };
     calls.push(call);
     return new Promise((resolve, reject) => {

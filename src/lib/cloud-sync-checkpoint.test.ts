@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attemptsGoneFromServer,
   CLOUD_SYNC_CHECKPOINT_PREFIX,
-  cloudSyncCheckpointIsValid,
+  cloudSyncCheckpointGap,
   DELETED_ATTEMPTS_KEPT,
   loadCloudSyncCheckpoint,
   mergeCloudSyncCheckpoint,
@@ -401,41 +401,63 @@ describe('cloud sync checkpoint', () => {
     ]);
   });
 
-  describe('is valid', () => {
+  describe('gap', () => {
     const local = {
       attempts: [{ id: 'attempt-a' }],
       deletedAttemptIds: ['attempt-b'],
       noteUpdatedAt: { 'law-114-01': '2026-11-12T10:00:00.000Z' },
     };
 
-    it('while this browser holds every record it lists', () => {
-      expect(cloudSyncCheckpointIsValid(checkpoint(), local)).toBe(true);
+    it('is none while this browser holds every record it lists', () => {
+      expect(cloudSyncCheckpointGap(checkpoint(), local)).toBeNull();
       // A newer local note, or records it does not list, are fine.
       expect(
-        cloudSyncCheckpointIsValid(checkpoint(), {
+        cloudSyncCheckpointGap(checkpoint(), {
           attempts: [{ id: 'attempt-a' }, { id: 'attempt-local' }],
           deletedAttemptIds: ['attempt-b'],
           noteUpdatedAt: { 'law-114-01': '2026-11-12T11:00:00.000Z' },
         }),
-      ).toBe(true);
+      ).toBeNull();
     });
 
-    it('not when an attempt it lists is gone from this browser', () => {
+    it('names an attempt it lists that is gone from this browser, before any note', () => {
       expect(
-        cloudSyncCheckpointIsValid(checkpoint(), { ...local, deletedAttemptIds: [] }),
-      ).toBe(false);
+        cloudSyncCheckpointGap(checkpoint(), { ...local, deletedAttemptIds: [] }),
+      ).toBe('attempt-not-held');
+      expect(
+        cloudSyncCheckpointGap(checkpoint(), {
+          ...local,
+          deletedAttemptIds: [],
+          noteUpdatedAt: {},
+        }),
+      ).toBe('attempt-not-held');
     });
 
-    it('not when this browser holds an older note than it lists, or none', () => {
+    it('names a note this browser holds older than it lists, or not at all', () => {
       expect(
-        cloudSyncCheckpointIsValid(checkpoint(), {
+        cloudSyncCheckpointGap(checkpoint(), {
           ...local,
           noteUpdatedAt: { 'law-114-01': '2026-11-12T09:00:00.000Z' },
         }),
-      ).toBe(false);
+      ).toBe('note-not-held');
+      expect(cloudSyncCheckpointGap(checkpoint(), { ...local, noteUpdatedAt: {} })).toBe(
+        'note-not-held',
+      );
+    });
+
+    it('is no checkpoint while no read has finished into it, as one of deletions only', () => {
+      // What a load saves of the deletion log before its first full read.
+      const deletionsOnly = mergeCloudSyncCheckpoint(null, {
+        deletedAttemptIds: ['attempt-b'],
+      });
+      expect(cloudSyncCheckpointGap(deletionsOnly, local)).toBe('no-checkpoint');
+      // A read of either collection gives it a point to read from.
       expect(
-        cloudSyncCheckpointIsValid(checkpoint(), { ...local, noteUpdatedAt: {} }),
-      ).toBe(false);
+        cloudSyncCheckpointGap({ ...deletionsOnly, attemptsAfter: 1 }, local),
+      ).toBeNull();
+      expect(
+        cloudSyncCheckpointGap({ ...deletionsOnly, notesAfter: 1 }, local),
+      ).toBeNull();
     });
   });
 

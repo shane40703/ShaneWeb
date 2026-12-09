@@ -560,3 +560,20 @@ it('never calls the cloud without Firebase, or for an account that is not the on
   expect(lastStatus(onStatus)).toEqual({ status: 'syncing', error: '' });
   expect(cloud.calls).toEqual([]);
 });
+
+it('tells the server whether a listen follows a failed one, with its full read', async () => {
+  const lastReason = () => cloud.callsTo('GET', PROGRESS).at(-1)?.readReason;
+  const { rerender, onStatus } = await mount('alice');
+  expect(lastReason()).toBe('listen');
+  await failRead(403, { code: 'permission-denied' });
+  await dispatch(new Event('online'));
+  expect(reads()).toBe(2);
+  expect(lastReason()).toBe('relisten');
+  // Another account's listen is a new one, whatever failed before it.
+  await failRead(403, { code: 'permission-denied' });
+  signIn('bob');
+  rerender(<ProgressSyncBridge userId="bob" onStatus={onStatus} />);
+  await settle();
+  expect(reads()).toBe(3);
+  expect(lastReason()).toBe('listen');
+});

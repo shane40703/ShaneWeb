@@ -5,6 +5,7 @@ import {
 } from '@/lib/cloud-sync-marker';
 import { getFirebaseServices } from '@/lib/firebase-client';
 import { parseProgressRecord, type ProgressRecord } from '@/lib/progress-sync';
+import type { FullReadReason } from '@/lib/sync-read-reasons';
 
 /**
  * 未完成作答進度 through /api/cloud/sync/progress, for the progress bridge's ProgressTransport:
@@ -69,12 +70,14 @@ function readPage(answer: unknown) {
 
 /**
  * Start the next incremental read at the first page's read time. A write that landed behind
- * a cursor while we read later pages will then be included in the next batch.
+ * a cursor while we read later pages will then be included in the next batch. Every page of
+ * a full read (no `after`) tells the server `reason`.
  */
 async function readProgressBatch(
   uid: string,
   after: number | null,
   signal?: AbortSignal,
+  reason?: FullReadReason,
 ) {
   const records: Record<string, unknown> = {};
   let cursor: string | null = null;
@@ -86,6 +89,7 @@ async function readProgressBatch(
         ? await cloudFetch(cursor ? `/sync/progress/after/${cursor}` : '/sync/progress', {
             auth: true,
             signal,
+            readReason: reason,
           })
         : await cloudFetch('/sync/progress/changes', {
             method: 'POST',
@@ -123,9 +127,14 @@ export interface ProgressListener {
  * it is reported by a later poll), then changes whenever the marker says progress changed. A
  * failed read stops it, and the caller decides when to listen again; the returned function
  * stops it too, aborting a read in flight. Never throws: a failure to start arrives through
- * fail().
+ * fail(). `reason` says why its first read takes every record: a new listen, or one after a
+ * failed one.
  */
-export function listenCloudProgress(uid: string, listener: ProgressListener) {
+export function listenCloudProgress(
+  uid: string,
+  listener: ProgressListener,
+  reason: Extract<FullReadReason, 'listen' | 'relisten'> = 'listen',
+) {
   let open = true;
   const controller = new AbortController();
   let reading = false;
@@ -151,7 +160,7 @@ export function listenCloudProgress(uid: string, listener: ProgressListener) {
     try {
       do {
         again = false;
-        const batch = await readProgressBatch(uid, readTime, controller.signal);
+        const batch = await readProgressBatch(uid, readTime, controller.signal, reason);
         if (!open) return;
         if (batch) {
           listener.receive(batch.records);

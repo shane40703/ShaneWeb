@@ -18,11 +18,14 @@ import {
   rateLimitKey,
   type RateBudget,
 } from './limits.server';
-import { Metered } from './metered.server';
+import { Metered, type Operations } from './metered.server';
 import { getUsageLedger, type Usage, type UsageLedger } from './usage-ledger.server';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 export type AuthMode = 'required' | 'none';
+
+/** What a route adds to its request's log line: tokens and numbers, never an id or a text. */
+export type LogValue = string | number | boolean | null;
 
 export interface CloudContext<A extends AuthMode = AuthMode> {
   /** Only ever from the verified ID token, never from the request body or address. */
@@ -35,6 +38,8 @@ export interface CloudContext<A extends AuthMode = AuthMode> {
   ledger: UsageLedger;
   /** Path parameters from the router, still unvalidated. */
   params: Readonly<Record<string, string>>;
+  /** Adds fields to this request's log line (see logRequest); its own fields stay as they are. */
+  log(fields: Readonly<Record<string, LogValue>>): void;
 }
 
 export interface CloudRouteCache {
@@ -178,6 +183,62 @@ function sendKept(
   res.status(200).send(kept.body);
 }
 
+/**
+ * How the answer came about: the route's handler ran ('handler'; its Firestore operations
+ * may be none), this instance's copy of a public answer ('kept'), another request's fill of
+ * that copy, its answer or its failure ('joined'), or a refusal before any of them ('none').
+ */
+type AnswerSource = 'handler' | 'kept' | 'joined' | 'none';
+
+const NO_OPERATIONS: Operations = {
+  reads: 0,
+  writes: 0,
+  deletes: 0,
+  attempts: 0,
+  counts: 0,
+};
+
+/**
+ * One line per request, so the owner can see in Vercel's logs what each route costs and why.
+ * units are the ledger's (X-Cloud-Cost has the same), ops what Firestore bills by count, leases
+ * the ledger leases the request started. Never a uid, address, token, cursor or document id:
+ * the route is its registered pattern, and what routes add is theirs to keep to that.
+ */
+function logRequest({
+  method,
+  pattern,
+  status,
+  started,
+  source,
+  fs,
+  fields,
+}: {
+  method: string | undefined;
+  pattern: string | null;
+  status: number;
+  started: number;
+  source: AnswerSource;
+  fs: Metered | null;
+  fields: Readonly<Record<string, LogValue>>;
+}) {
+  const verb = (method ?? '').toUpperCase();
+  // Any other method is the client's text, which stays out of the log.
+  const known = METHODS.includes(verb as HttpMethod) ? verb : 'OTHER';
+  const line: Record<string, unknown> = {
+    route: `${known} ${pattern ?? '(standalone)'}`,
+    status,
+    ms: Math.round(performance.now() - started),
+    source,
+    units: fs?.cost() ?? { reads: 0, writes: 0 },
+    ops: fs?.operations() ?? NO_OPERATIONS,
+    leases: fs?.leases() ?? [],
+  };
+  for (const [key, value] of Object.entries(fields)) {
+    if (!(key in line)) line[key] = value;
+  }
+  console.info('[cloud] request', JSON.stringify(line));
+}
+
 /** Sends `error` as `{ error: { code, message, reason?, retryAt? } }`, never cached. */
 export function sendCloudError(
   res: NextApiResponse,
@@ -251,8 +312,8 @@ function checkBodySize(req: NextApiRequest, maxBodyBytes: number) {
  * The whole request pipeline: method (405 + Allow) → no-store → one-spelling address check for
  * cached routes → configuration (503 not-configured) → IP rate → this instance's copy of a
  * cached answer → auth (401) → body size → handle. Every response, error or not, carries
- * X-Cloud-Cost with the Firestore cost counted for it. Requests without an account spend the
- * anonymous pool and their address's daily allowance.
+ * X-Cloud-Cost with the Firestore cost counted for it, and is logged (logRequest). Requests
+ * without an account spend the anonymous pool and their address's daily allowance.
  */
 export async function runCloudRoute(
   route: AnyCloudRoute,
@@ -262,16 +323,22 @@ export async function runCloudRoute(
     deps = defaultCloudDeps(),
     params = {},
     path = null,
+    pattern = null,
   }: {
     deps?: CloudDeps;
     params?: Record<string, string>;
     /** The decoded segments after /api/cloud that the router matched. */
     path?: readonly string[] | null;
+    /** The path the route was registered with, for the log line. */
+    pattern?: string | null;
   } = {},
 ) {
+  const started = performance.now();
   let fs: Metered | null = null;
   let fill: ReturnType<PublicAnswerCache['begin']>;
   let sharedFailure: CloudError | undefined;
+  let source: AnswerSource = 'none';
+  const fields: Record<string, LogValue> = {};
   const cost = () => fs?.cost() ?? { reads: 0, writes: 0 };
   beforeHeaders(res, () => res.setHeader('X-Cloud-Cost', formatCloudCost(cost())));
   try {
@@ -297,10 +364,14 @@ export async function runCloudRoute(
     // Kept under the one spelling of the address, which the check above enforced.
     const address = route.cache && path ? path.join('/') : null;
     const kept = address ? deps.publicAnswers?.get(address, now.getTime()) : null;
-    if (kept && route.cache) return sendKept(res, kept, route.cache, now);
+    if (kept && route.cache) {
+      source = 'kept';
+      return sendKept(res, kept, route.cache, now);
+    }
     if (address && route.cache && deps.publicAnswers) {
       let pending = deps.publicAnswers.pending(address);
       while (pending) {
+        source = 'joined';
         const failure = await pending;
         if (failure) throw failure;
         const after = deps.now();
@@ -310,6 +381,8 @@ export async function runCloudRoute(
         // another waiter has already started before trying with our own allowance.
         pending = deps.publicAnswers.pending(address);
       }
+      // No fill answered: this request reads for itself.
+      source = 'none';
     }
     const uid = route.auth === 'required' ? await authenticate(req, admin) : null;
     if (route.maxBodyBytes !== undefined) checkBodySize(req, route.maxBodyBytes);
@@ -326,9 +399,19 @@ export async function runCloudRoute(
           ? { meter: deps.addresses, uid: `ip ${rateLimitKey(ip)}` }
           : null,
     });
-    const ctx = { uid, ip, now, fs, db: admin.db, ledger, params };
+    const ctx = {
+      uid,
+      ip,
+      now,
+      fs,
+      db: admin.db,
+      ledger,
+      params,
+      log: (added: Readonly<Record<string, LogValue>>) => Object.assign(fields, added),
+    };
     const tags = route.cache?.tags(ctx as CloudContext<'none'>);
     if (address && tags) fill = deps.publicAnswers?.begin(address, tags);
+    source = 'handler';
     const result = await (
       route.handle as (
         ctx: CloudContext,
@@ -360,6 +443,15 @@ export async function runCloudRoute(
     sendCloudError(res, error, now, cost());
   } finally {
     fill?.finish(sharedFailure);
+    logRequest({
+      method: req.method,
+      pattern,
+      status: res.statusCode,
+      started,
+      source,
+      fs,
+      fields,
+    });
   }
 }
 

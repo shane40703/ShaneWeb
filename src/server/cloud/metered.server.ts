@@ -19,7 +19,7 @@ import {
 } from 'firebase-admin/firestore';
 import { CloudError } from './errors.server';
 import type { AccountMeter } from './limits.server';
-import type { Reservation, Usage, UsageLedger } from './usage-ledger.server';
+import type { LeaseKind, Reservation, Usage, UsageLedger } from './usage-ledger.server';
 
 /**
  * The only way feature code touches Firestore. Each helper reserves an upper bound from the
@@ -49,6 +49,22 @@ export const sizeUnits = (bytes: number) =>
 export const queryReads = (documents: number) => Math.max(documents, 1);
 /** count() bills one read per batch of up to 1000 index entries, at least one. */
 export const countReads = (count: number) => Math.max(1, Math.ceil(count / 1000));
+
+/**
+ * A request's Firestore operations by count, apart from the size units the ledger charges.
+ * reads: documents read, in every transaction attempt; each fetched by reference counts, a
+ * missing one too, and a query that returns none counts one, as Firestore bills them. writes
+ * and deletes: documents in commits Firestore confirmed (the units still charge one whose
+ * outcome is unknown). attempts: transaction attempts. counts: count() queries, billed one
+ * read per 1,000 index entries (those reads are in the units only).
+ */
+export interface Operations {
+  reads: number;
+  writes: number;
+  deletes: number;
+  attempts: number;
+  counts: number;
+}
 
 /** Bigger reads need paging; a Firestore batch takes at most 500 writes. */
 export const MAX_READS_PER_CALL = 1000;
@@ -216,7 +232,9 @@ type WriteTarget = Pick<WriteBatch, 'create' | 'set' | 'update' | 'delete'>;
 /** Counts each write, in units of its data, against the allowed units before handing it on. */
 abstract class CountingWriter<Self> implements MeteredWriter<Self> {
   writes = 0;
-  private documents = 0;
+  /** Documents written, deletes among them. */
+  documents = 0;
+  deletes = 0;
 
   constructor(
     readonly db: Firestore,
@@ -288,6 +306,7 @@ abstract class CountingWriter<Self> implements MeteredWriter<Self> {
     this.count(ref);
     if (precondition) this.target.delete(ref, precondition);
     else this.target.delete(ref);
+    this.deletes += 1;
     return this.self();
   }
 }
@@ -308,6 +327,8 @@ class CountingTransaction
   implements MeteredTransaction
 {
   reads = 0;
+  /** As Operations counts reads. */
+  documentsRead = 0;
 
   constructor(
     db: Firestore,
@@ -345,6 +366,7 @@ class CountingTransaction
     this.read(most);
     const snapshot = await this.transaction.get(ref);
     this.reads += readUnits(snapshot) - most;
+    this.documentsRead += 1;
     this.remember(ref.path, snapshot);
     return snapshot;
   }
@@ -361,6 +383,7 @@ class CountingTransaction
     const snapshots = await this.transaction.getAll<A, D>(...refs);
     this.reads +=
       snapshots.reduce((sum, snapshot) => sum + readUnits(snapshot), 0) - most;
+    this.documentsRead += snapshots.length;
     snapshots.forEach((snapshot, index) => this.remember(refs[index]?.path, snapshot));
     return snapshots;
   }
@@ -375,6 +398,7 @@ class CountingTransaction
     this.read(most);
     const snapshot = await this.transaction.get(query.limit(limit));
     this.reads += queryUnits(snapshot) - most;
+    this.documentsRead += queryReads(snapshot.size);
     for (const doc of snapshot.docs ?? []) this.remember(doc.ref?.path, doc);
     return snapshot;
   }
@@ -393,6 +417,14 @@ export class Metered {
   private readonly ledger: Pick<UsageLedger, 'reserve'>;
   private readonly account: MeteredOptions['account'];
   private readonly spent: Usage = { reads: 0, writes: 0 };
+  private readonly done: Operations = {
+    reads: 0,
+    writes: 0,
+    deletes: 0,
+    attempts: 0,
+    counts: 0,
+  };
+  private readonly leased: LeaseKind[] = [];
 
   constructor({ db, ledger, account = null }: MeteredOptions) {
     this.db = db;
@@ -405,13 +437,36 @@ export class Metered {
     return { ...this.spent };
   }
 
+  /** This request's Firestore operations so far, by document (see Operations). */
+  operations(): Operations {
+    return { ...this.done };
+  }
+
+  /** The ledger leases this request's reservations started, in order. */
+  leases(): LeaseKind[] {
+    return [...this.leased];
+  }
+
+  /** A commit's documents, once it went through. */
+  private committed(writer: CountingWriter<unknown>) {
+    this.done.writes += writer.documents - writer.deletes;
+    this.done.deletes += writer.deletes;
+  }
+
+  /** One document written or deleted, once Firestore took it. */
+  private async wrote<T>(kind: 'writes' | 'deletes', write: Promise<T>) {
+    const result = await write;
+    this.done[kind] += 1;
+    return result;
+  }
+
   /** Hold both allowances before a Firestore operation. Settle once its cost is known. */
   private async reserve(usage: Usage) {
     const account = this.account;
     account?.meter.charge(account.uid, usage);
     let reservation: Reservation;
     try {
-      reservation = await this.ledger.reserve(usage);
+      reservation = await this.ledger.reserve(usage, (kind) => this.leased.push(kind));
     } catch (error) {
       account?.meter.settle(account.uid, usage, { reads: 0, writes: 0 });
       throw error;
@@ -460,6 +515,7 @@ export class Metered {
       async (actual) => {
         const snapshot = await query.limit(limit).get();
         actual.reads = queryUnits(snapshot) + indexEntryBatches;
+        this.done.reads += queryReads(snapshot.size);
         return snapshot;
       },
     );
@@ -474,6 +530,7 @@ export class Metered {
     return this.run({ reads: unitsEach(maxDocBytes), writes: 0 }, async (actual) => {
       const snapshot = await ref.get();
       actual.reads = readUnits(snapshot);
+      this.done.reads += 1;
       return snapshot;
     });
   }
@@ -494,6 +551,7 @@ export class Metered {
           ...(refs as readonly DocumentReference[]),
         )) as DocumentSnapshot<A, D>[];
         actual.reads = snapshots.reduce((sum, snapshot) => sum + readUnits(snapshot), 0);
+        this.done.reads += snapshots.length;
         return snapshots;
       },
     );
@@ -509,6 +567,7 @@ export class Metered {
       const snapshot = await query.limit(upTo).count().get();
       const { count } = snapshot.data();
       actual.reads = countReads(count);
+      this.done.counts += 1;
       return count;
     });
   }
@@ -528,9 +587,12 @@ export class Metered {
     options?: SetOptions,
   ) {
     return this.run({ reads: 0, writes: writeUnits(ref, data) }, () =>
-      options
-        ? ref.set(data as PartialWithFieldValue<A>, options)
-        : ref.set(data as WithFieldValue<A>),
+      this.wrote(
+        'writes',
+        options
+          ? ref.set(data as PartialWithFieldValue<A>, options)
+          : ref.set(data as WithFieldValue<A>),
+      ),
     );
   }
 
@@ -538,7 +600,9 @@ export class Metered {
     ref: DocumentReference<A, D>,
     data: WithFieldValue<A>,
   ) {
-    return this.run({ reads: 0, writes: writeUnits(ref, data) }, () => ref.create(data));
+    return this.run({ reads: 0, writes: writeUnits(ref, data) }, () =>
+      this.wrote('writes', ref.create(data)),
+    );
   }
 
   update<A, D extends DocumentData>(
@@ -547,14 +611,17 @@ export class Metered {
     precondition?: Precondition,
   ) {
     return this.run({ reads: 0, writes: writeUnits(ref, data) }, () =>
-      precondition ? ref.update(data, precondition) : ref.update(data),
+      this.wrote(
+        'writes',
+        precondition ? ref.update(data, precondition) : ref.update(data),
+      ),
     );
   }
 
   /** Counted as a write for the cap. */
   delete(ref: DocumentReference<unknown, DocumentData>, precondition?: Precondition) {
     return this.run({ reads: 0, writes: 1 }, () =>
-      precondition ? ref.delete(precondition) : ref.delete(),
+      this.wrote('deletes', precondition ? ref.delete(precondition) : ref.delete()),
     );
   }
 
@@ -569,7 +636,9 @@ export class Metered {
       build(batch);
       if (!batch.writes) return [];
       actual.writes = batch.writes;
-      return writeBatch.commit();
+      const results = await writeBatch.commit();
+      this.committed(batch);
+      return results;
     });
   }
 
@@ -609,8 +678,9 @@ export class Metered {
       actual.writes = 0;
       let settleWrites: ((cost: Usage) => Promise<void>) | undefined;
       let stagedWrites = 0;
+      let last: CountingTransaction | undefined;
       try {
-        return await this.db.runTransaction(
+        const answer = await this.db.runTransaction(
           async (transaction) => {
             const attempt = new CountingTransaction(
               this.db,
@@ -618,6 +688,8 @@ export class Metered {
               maxReads,
               maxWrites,
             );
+            this.done.attempts += 1;
+            last = attempt;
             try {
               const result = await run(attempt);
               if (reserveWritesOnCommit) {
@@ -632,10 +704,14 @@ export class Metered {
               return result;
             } finally {
               actual.reads += attempt.reads;
+              this.done.reads += attempt.documentsRead;
             }
           },
           { maxAttempts },
         );
+        // The commit that went through was the last attempt's.
+        if (last) this.committed(last);
+        return answer;
       } catch (error) {
         // Firestore confirmed an abort. A disconnect with an unknown outcome keeps the charge.
         const code = (error as { code?: unknown } | null)?.code;

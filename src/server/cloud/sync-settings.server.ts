@@ -16,6 +16,7 @@ import {
   validProgressId,
   type ProgressRecord,
 } from '@/lib/progress-sync';
+import { FULL_READ_REASON_HEADER, fullReadReason } from '@/lib/sync-read-reasons';
 import { subjects, years } from '@/question-bank/catalog';
 import { CloudError } from './errors.server';
 import type { CloudContext } from './handler.server';
@@ -27,7 +28,7 @@ import {
   type RawDoc,
 } from './metered.server';
 import type { CloudRouteTable } from './router.server';
-import { pull, readSince } from './sync-records.server';
+import { logPull, pull, readSince } from './sync-records.server';
 import { bumpSyncMarker } from './sync.server';
 
 /**
@@ -377,8 +378,18 @@ export function createSyncSettingsRoutes({
   progressPageSize = PROGRESS_PAGE_SIZE,
   answerBudgetBytes = PROGRESS_ANSWER_BUDGET_BYTES,
 }: SyncSettingsRouteOptions = {}): CloudRouteTable {
-  async function readProgress(ctx: CloudContext<'required'>, cursor: string | null) {
+  /** A page of every record: a listen's first read, its reason in a header (no body on a GET). */
+  async function readProgress(
+    ctx: CloudContext<'required'>,
+    req: NextApiRequest,
+    cursor: string | null,
+  ) {
     const after = cursor === null ? null : decodeProgressCursor(cursor);
+    logPull(ctx, {
+      mode: 'all',
+      next: after !== null,
+      reason: fullReadReason(req.headers[FULL_READ_REASON_HEADER.toLowerCase()]),
+    });
     let query = progressOf(ctx.db, ctx.uid).orderBy(FieldPath.documentId());
     if (after !== null) query = query.startAfter(after);
     const snapshot = await ctx.fs.query(query, {
@@ -420,7 +431,7 @@ export function createSyncSettingsRoutes({
         methods: ['GET'],
         auth: 'required',
         rate: 'authenticated',
-        handle: (ctx) => readProgress(ctx, null),
+        handle: (ctx, req) => readProgress(ctx, req, null),
       },
     },
     {
@@ -440,7 +451,7 @@ export function createSyncSettingsRoutes({
         methods: ['GET'],
         auth: 'required',
         rate: 'authenticated',
-        handle: (ctx) => readProgress(ctx, ctx.params.cursor ?? ''),
+        handle: (ctx, req) => readProgress(ctx, req, ctx.params.cursor ?? ''),
       },
     },
     {

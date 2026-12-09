@@ -16,6 +16,7 @@ import {
   MAX_DIFFICULT_QUESTIONS,
   parseCloudDifficultSettings,
 } from '@/lib/difficult-marks';
+import { fullReadReason, type FullReadReason } from '@/lib/sync-read-reasons';
 import { SYNC_RECORD_LIMITS } from '@/lib/sync-records-limits';
 import { CloudError } from './errors.server';
 import type { CloudContext } from './handler.server';
@@ -301,7 +302,7 @@ function decodeCursor(value: unknown, mode: Cursor['m']): Cursor | null {
 
 type PullRequest =
   | { mode: 'since'; after: number; cursor: SinceCursor | null }
-  | { mode: 'all'; cursor: AllCursor | null }
+  | { mode: 'all'; cursor: AllCursor | null; reason: FullReadReason | null }
   | { mode: 'ids'; ids: string[]; start: number };
 
 function readIds(value: unknown, max: number, name: string) {
@@ -332,7 +333,12 @@ export function readSince(
 function readPull(body: Record<string, unknown>, byIds: boolean): PullRequest {
   if (body.mode === 'since') return readSince(body);
   if (body.mode === 'all') {
-    return { mode: 'all', cursor: decodeCursor(body.cursor, 'a') as AllCursor | null };
+    return {
+      mode: 'all',
+      cursor: decodeCursor(body.cursor, 'a') as AllCursor | null,
+      // For the log only: anything else is ignored, never refused.
+      reason: fullReadReason(body.reason),
+    };
   }
   if (body.mode === 'ids' && byIds) {
     const ids = readIds(body.ids, SYNC_RECORD_LIMITS.idsPerPull, 'ids');
@@ -370,6 +376,22 @@ const readTimeOf = (time: Timestamp | undefined) =>
   time ? Math.floor(time.toMillis()) : null;
 
 /**
+ * A pull's fields on the request log: its mode, whether it is the first page, and why the
+ * browser reads the whole collection, when it said so (FULL_READ_REASONS).
+ */
+export function logPull(
+  ctx: CloudContext,
+  {
+    mode,
+    next,
+    reason = null,
+  }: { mode: PullRequest['mode']; next: boolean; reason?: FullReadReason | null },
+) {
+  ctx.log({ mode, page: next ? 'next' : 'first' });
+  if (reason) ctx.log({ reason });
+}
+
+/**
  * A page of the collection. 'since': every record synced at or after `after`, by syncedAt then
  * id, so a page boundary inside a group synced at the same instant loses nothing. 'all': every
  * record by id, including ones no version of the app can read. 'ids': those records, in the
@@ -386,6 +408,11 @@ export async function pull(
     maxDocBytes,
   }: { pageSize: number; budget: number; maxDocBytes: number },
 ): Promise<PullAnswer> {
+  logPull(ctx, {
+    mode: request.mode,
+    next: request.mode === 'ids' ? request.start > 0 : request.cursor !== null,
+    reason: request.mode === 'all' ? request.reason : null,
+  });
   if (request.mode === 'ids') {
     const ids = request.ids.slice(request.start);
     const snapshots = await ctx.fs.getDocs(

@@ -1,4 +1,5 @@
 import { CloudApiError, cloudFetch } from '@/lib/cloud-api';
+import type { FullReadReason } from '@/lib/sync-read-reasons';
 import { SYNC_PUSH_BODY_BYTES } from '@/lib/sync-records-limits';
 import type { QuizAttempt, SyncedNote } from '@/lib/types';
 
@@ -25,10 +26,13 @@ export interface SyncRead {
   readTime: number | null;
 }
 
-/** since: synced at or after `after` (ms); all: the whole collection; ids: these, by id. */
+/**
+ * since: synced at or after `after` (ms); all: the whole collection, with why it is read in
+ * full for the server's log (every page carries it); ids: these, by id.
+ */
 export type SyncPull =
   | { mode: 'since'; after: number }
-  | { mode: 'all' }
+  | { mode: 'all'; reason?: FullReadReason }
   | { mode: 'ids'; ids: readonly string[] };
 
 export interface AttemptPushResult {

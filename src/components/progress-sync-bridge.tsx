@@ -84,8 +84,12 @@ export function ProgressSyncBridge({ userId, onStatus }: {
     listenFailures.current = 0;
     holdUntil.current = 0;
     pauses.current = { reads: 0, writes: 0 };
+    // Another account's failed listen is not this one's.
+    listenerFailed.current = false;
   }, [userId]);
   useEffect(() => {
+    // Every listen reads all records first; the server logs whether one failed before it.
+    const reason = listenerFailed.current ? 'relisten' : 'listen';
     listenerFailed.current = false;
     if (!getFirebaseServices() || !userId) {
       lastState.current = { status: 'idle', error: '' };
@@ -175,7 +179,7 @@ export function ProgressSyncBridge({ userId, onStatus }: {
                 listenFailures.current = failures + 1;
                 reconnectTimer = setTimeout(() => setRetry((value) => value + 1), pause);
               },
-            });
+            }, reason);
           },
           async write(id, record) {
             try {

@@ -60,6 +60,18 @@ describe('reading records', () => {
     expect(cloud.calls[0].options).toMatchObject({ method: 'POST', auth: true });
   });
 
+  it("sends a full read's reason with every page, for the server's log", async () => {
+    cloud.answers = [
+      { docs: [doc('n1')], nextCursor: 'c1', readTime: 5_000 },
+      { docs: [], nextCursor: null, readTime: 6_000 },
+    ];
+    await pullNotes({ mode: 'all', reason: 'note-not-held' });
+    expect(cloud.calls.map(({ options }) => options.body)).toEqual([
+      { mode: 'all', reason: 'note-not-held' },
+      { mode: 'all', reason: 'note-not-held', cursor: 'c1' },
+    ]);
+  });
+
   it('fails as a whole when a later page fails: part of the server is not all of it', async () => {
     const failure = new CloudApiError({
       code: 'unavailable',

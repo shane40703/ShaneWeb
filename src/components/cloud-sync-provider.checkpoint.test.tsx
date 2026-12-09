@@ -25,6 +25,8 @@ const cloud = vi.hoisted(() => ({
   clock: 10_000,
   server: new Map<string, Record<string, unknown>>(),
   reads: [] as { path: string; after: number | null; ids?: string[] }[],
+  // The reason each whole-collection read gave the server, in order.
+  fullReads: [] as { path: string; reason?: string }[],
   documentsReturned: [] as number[],
   // Documents read on their own: the deletion log and 難題標記.
   docReads: [] as string[],
@@ -137,6 +139,9 @@ vi.mock('@/lib/sync-api', async (importOriginal) => {
     const after = request.mode === 'since' ? request.after : null;
     const ids = request.mode === 'ids' ? [...request.ids] : undefined;
     cloud.reads.push({ path: collection, after, ...(ids && { ids }) });
+    if (request.mode === 'all') {
+      cloud.fullReads.push({ path: collection, reason: request.reason });
+    }
     const failure = cloud.readError?.(collection, request);
     if (failure) throw failure;
     if (request.mode === 'all' && cloud.fullReadFails) throw offline();
@@ -483,6 +488,7 @@ describe('CloudSyncProvider checkpoint', () => {
     cloud.documentsReturned = [];
     cloud.server.clear();
     cloud.reads = [];
+    cloud.fullReads = [];
     cloud.docReads = [];
     cloud.counts = [];
     cloud.countFails = false;
@@ -879,6 +885,91 @@ describe('CloudSyncProvider checkpoint', () => {
         all.slice(2).map((id) => `${attemptsPath}/${id}`),
       );
       expect(savedCheckpoint().deletedAttemptIds).toEqual([]);
+    });
+  });
+
+  describe('telling the server why it reads in full', () => {
+    it('says this browser has no checkpoint, for both collections', async () => {
+      onServer('a1', 1_000);
+      await load();
+      expect(cloud.fullReads).toEqual([
+        { path: attemptsPath, reason: 'no-checkpoint' },
+        { path: notesPath, reason: 'no-checkpoint' },
+      ]);
+    });
+
+    it.each([
+      ['attempt-not-held', { attemptsAfter: 9_000, attemptIds: ['a1', 'a-gone'] }, {}],
+      [
+        'note-not-held',
+        { attemptsAfter: 9_000, attemptIds: ['a1'], noteVersions: { [NOTE]: V2 } },
+        { [NOTE]: V1 },
+      ],
+    ])(
+      'says %s when its data no longer covers the checkpoint',
+      async (reason, stale, notes) => {
+        onServer('a1', 1_000);
+        onThisDevice(['a1'], notes);
+        checkpoint(stale);
+        await load();
+        expect(cloud.fullReads).toEqual([
+          { path: attemptsPath, reason },
+          { path: notesPath, reason },
+        ]);
+      },
+    );
+
+    it('says the count differs, for the attempts alone', async () => {
+      onServer('a1', 1_000);
+      onThisDevice(['a1', 'a2']);
+      checkpoint({ attemptsAfter: 1_000, attemptIds: ['a1', 'a2'] });
+      await load();
+      expect(cloud.reads).toContainEqual({ path: notesPath, after: 0 });
+      expect(cloud.fullReads).toEqual([{ path: attemptsPath, reason: 'count-differs' }]);
+    });
+
+    it('reads nothing in full with a checkpoint this browser covers', async () => {
+      onServer('a1', 1_000);
+      onThisDevice(['a1']);
+      checkpoint({ attemptsAfter: 1_000, attemptIds: ['a1'] });
+      await load();
+      expect(cloud.fullReads).toEqual([]);
+    });
+
+    it('says there is no checkpoint while one holds only deletions saved before a read finished', async () => {
+      onServer('a1', 1_000);
+      onServer('a2', 2_000);
+      noteOnServer(NOTE, V1, 1_500);
+      logged('a0');
+      cloud.fullReadFails = true;
+      await load();
+      // The load saved the log's deletions, then its full read failed.
+      expect(savedCheckpoint()).toMatchObject({
+        attemptsAfter: 0,
+        notesAfter: 0,
+        attemptIds: [],
+        deletedAttemptIds: ['a0'],
+      });
+      cloud.fullReadFails = false;
+      cloud.fullReads = [];
+      await reload();
+      // Read in full and said so, not read since 0 without a reason.
+      expect(cloud.reads).toEqual([
+        { path: attemptsPath, after: null },
+        { path: notesPath, after: null },
+      ]);
+      expect(cloud.fullReads).toEqual([
+        { path: attemptsPath, reason: 'no-checkpoint' },
+        { path: notesPath, reason: 'no-checkpoint' },
+      ]);
+      expect(localAttemptIds()).toEqual(['a1', 'a2']);
+      expect(controls.state?.noteUpdatedAt[NOTE]).toBe(V1);
+      // The deletions stay, and the next load reads from where this one ended.
+      expect(savedCheckpoint()).toMatchObject({
+        attemptsAfter: cloud.clock,
+        notesAfter: cloud.clock,
+        deletedAttemptIds: ['a0'],
+      });
     });
   });
 
