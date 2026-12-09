@@ -49,6 +49,8 @@ const cloud = vi.hoisted(() => ({
   // Ids the next pushes answer as refused.
   refuse: new Set<string>(),
   deleteCalls: 0,
+  // The ids each deletion request carried, in order, failed ones included.
+  deleteRequests: [] as string[][],
   // Attempts deleted by a request that went through.
   deleted: [] as string[],
   deleteDelay: 100,
@@ -234,6 +236,7 @@ vi.mock('@/lib/sync-api', async (importOriginal) => {
     },
     deleteAttempts: (ids: string[]) => {
       cloud.deleteCalls += 1;
+      cloud.deleteRequests.push([...ids]);
       return answer(cloud.deleteDelay, cloud.deleteError, () => {
         // Deleted and logged in one commit, on the server's clock.
         cloud.clock += 1_000;
@@ -494,6 +497,7 @@ describe('CloudSyncProvider checkpoint', () => {
     cloud.pushError = null;
     cloud.refuse.clear();
     cloud.deleteCalls = 0;
+    cloud.deleteRequests = [];
     cloud.deleted = [];
     cloud.deleteDelay = 100;
     cloud.deleteError = null;
@@ -1138,6 +1142,71 @@ describe('CloudSyncProvider checkpoint', () => {
       expect(controls.pausedUntil).toBeNull();
       expect(Date.now()).toBeLessThan(retryAt);
     });
+
+    describe('past one request’s worth', () => {
+      // Synced attempts, deleted in this order: one more than a request carries.
+      const ids = Array.from({ length: 101 }, (_, index) => `b${index}`);
+      const storedDeletions = () =>
+        (JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as AppState)
+          .deletedAttemptIds;
+      beforeEach(() => {
+        ids.forEach((id) => onServer(id, 1_500));
+        onThisDevice(['a1', 'a2', ...ids]);
+        checkpoint({ attemptsAfter: 2_000, attemptIds: ['a1', 'a2', ...ids] });
+      });
+
+      it('keeps every deletion made offline and sends them all after a reload, oldest first', async () => {
+        await load();
+        cloud.deleteError = offline();
+        await remove(...ids);
+        await pass(500);
+        expect(cloud.deleteRequests).toEqual([ids.slice(0, 100)]);
+        expect(localAttemptIds()).toEqual(['a1', 'a2']);
+        expect(storedDeletions()).toHaveLength(101);
+        cloud.deleteError = null;
+        await reload();
+        // The oldest 100, then the last one once those are confirmed.
+        expect(cloud.deleteRequests.slice(1)).toEqual([
+          ids.slice(0, 100),
+          ids.slice(100),
+        ]);
+        expect(serverLog()).toEqual(ids);
+        expect(ids.filter((id) => cloud.server.has(`${attemptsPath}/${id}`))).toEqual([]);
+        expect(controls.state?.deletedAttemptIds).toEqual([]);
+        expect(controls.status).toBe('synced');
+        // Another device that still holds them drops them at its next load.
+        cleanup();
+        localStorage.clear();
+        onThisDevice(['a1', 'a2', ...ids]);
+        checkpoint({ attemptsAfter: 2_000, attemptIds: ['a1', 'a2', ...ids] });
+        await load();
+        expect(localAttemptIds()).toEqual(['a1', 'a2']);
+        expect(cloud.writes).toEqual([]);
+        expect(cloud.deleteRequests).toHaveLength(3);
+      });
+
+      it('keeps the deletions a failed second request leaves, and sends them at the next try', async () => {
+        cloud.deleteDelay = 1_000;
+        await load();
+        await remove(...ids);
+        // The connection drops while the first request is on its way.
+        cloud.deleteError = offline();
+        await pass(1_500);
+        expect(cloud.deleteRequests).toEqual([ids.slice(0, 100), ids.slice(100)]);
+        expect(serverLog()).toEqual(ids.slice(0, 100));
+        expect(cloud.server.has(`${attemptsPath}/${ids[100]}`)).toBe(true);
+        expect(controls.state?.deletedAttemptIds).toEqual(ids.slice(100));
+        expect(storedDeletions()).toEqual(ids.slice(100));
+        expect(controls.status).toBe('error');
+        cloud.deleteError = null;
+        await act(async () => window.dispatchEvent(new Event('online')));
+        await pass(1_500);
+        expect(cloud.deleteRequests.slice(2)).toEqual([ids.slice(100)]);
+        expect(serverLog()).toEqual(ids);
+        expect(controls.state?.deletedAttemptIds).toEqual([]);
+        expect(controls.status).toBe('synced');
+      });
+    });
   });
 
   describe('with a deletion log on the server', () => {
@@ -1579,6 +1648,53 @@ describe('CloudSyncProvider checkpoint', () => {
     // The kept version is this device's now: nothing to send again.
     await pass(2_000);
     expect(writesTo(`${notesPath}/${NOTE}`)).toBe(1);
+  });
+
+  it('sends nothing for a note saved again unchanged, and still sends an edit waiting to go', async () => {
+    const path = `${notesPath}/${NOTE}`;
+    const picture = {
+      id: 'note-image',
+      name: 'note.png',
+      type: 'image/png',
+      dataUrl: 'data:image/png;base64,dGVzdA==',
+    };
+    noteOnServer(NOTE, V1, 9_000);
+    onThisDevice([], { [NOTE]: V1 });
+    checkpoint({ notesAfter: 10_000, noteVersions: { [NOTE]: V1 } });
+    await load();
+    // Another device saved a later version, which this page has not read yet.
+    noteOnServer(NOTE, V2, 30_000);
+    // The same text again, with an image added: nothing goes up to replace it.
+    await act(async () =>
+      controls.dispatch({
+        type: 'save-note',
+        questionId: NOTE,
+        content: `筆記 ${V1} `,
+        images: [picture],
+      }),
+    );
+    await pass(500);
+    expect(writesTo(path)).toBe(0);
+    await changed('notes');
+    expect(controls.state?.notes[NOTE]).toBe(`筆記 ${V2}`);
+    expect(controls.state?.noteImages[NOTE]).toEqual([picture]);
+    // An edit that failed on its way keeps its version when saved again unchanged.
+    cloud.pushError = offline();
+    await act(async () =>
+      controls.dispatch({ type: 'save-note', questionId: NOTE, content: '新筆記' }),
+    );
+    await pass(500);
+    expect(writesTo(path)).toBe(1);
+    const edit = controls.state?.noteUpdatedAt[NOTE];
+    cloud.pushError = null;
+    await act(async () =>
+      controls.dispatch({ type: 'save-note', questionId: NOTE, content: '新筆記' }),
+    );
+    await act(async () => window.dispatchEvent(new Event('online')));
+    await pass(500);
+    expect(controls.state?.noteUpdatedAt[NOTE]).toBe(edit);
+    expect(writesTo(path)).toBe(2);
+    expect(cloud.server.get(path)).toMatchObject({ content: '新筆記', updatedAt: edit });
   });
 
   it('counts server records this app cannot read, so they cost no full read', async () => {

@@ -266,10 +266,17 @@ export function ReviewNoteEditor({ question }: { question: ReviewQuestion }) {
   const { notify } = useToast();
   const discussion = useDiscussionPublisher(question.id);
   const [sharing, setSharing] = useState(false);
-  const [content, setContent] = useState(state.notes[question.id] ?? '');
-  const [images, setImages] = useState<ImageAttachment[]>(
-    state.noteImages[question.id] ?? [],
-  );
+  // Only what the user changed: the rest shows the saved note, so a newer one from another
+  // device shows too, and saving it untouched makes no new version.
+  const [draftContent, setDraftContent] = useState<string>();
+  const [draftImages, setDraftImages] = useState<ImageAttachment[]>();
+  const content = draftContent ?? state.notes[question.id] ?? '';
+  const images = draftImages ?? state.noteImages[question.id] ?? [];
+
+  function dropDraft() {
+    setDraftContent(undefined);
+    setDraftImages(undefined);
+  }
 
   function saveNote() {
     dispatch({
@@ -278,6 +285,7 @@ export function ReviewNoteEditor({ question }: { question: ReviewQuestion }) {
       content,
       images,
     });
+    dropDraft();
     notify(content.trim() || images.length ? '筆記已儲存' : '筆記已刪除');
   }
 
@@ -294,6 +302,7 @@ export function ReviewNoteEditor({ question }: { question: ReviewQuestion }) {
       content,
       images,
     });
+    dropDraft();
     setSharing(true);
     try {
       const result = await discussion.publish('explanation', content, images);
@@ -328,12 +337,12 @@ export function ReviewNoteEditor({ question }: { question: ReviewQuestion }) {
       </header>
       <RichTextEditor
         value={content}
-        onChange={setContent}
+        onChange={setDraftContent}
         ariaContext={`第 ${question.questionNumber} 題`}
         ariaLabel={`第 ${question.questionNumber} 題筆記內容`}
         onPasteImages={(files) => {
           void appendImageFiles(images, files).then((result) => {
-            setImages(result.images);
+            setDraftImages(result.images);
             const pasted = result.images.length > images.length;
             notify(
               pasted ? '已貼上筆記圖片' : '無法貼上圖片',
@@ -346,7 +355,7 @@ export function ReviewNoteEditor({ question }: { question: ReviewQuestion }) {
       />
       <ImageAttachments
         images={images}
-        onChange={setImages}
+        onChange={setDraftImages}
         label="上傳筆記圖片"
       />
       {discussion.paused && discussion.pausedUntil != null ? (

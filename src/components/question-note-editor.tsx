@@ -25,15 +25,19 @@ import type { ImageAttachment, Question } from '@/lib/types';
 import { useAppState } from '@/state/app-state';
 import styles from './question-note-editor.module.css';
 
+/**
+ * Only what the user changed and has not saved. A part left unset shows the saved note, so a
+ * newer one from another device shows too, and saving it untouched makes no new version.
+ */
 export interface QuestionNoteDraft {
-  content: string;
-  images: ImageAttachment[];
+  content?: string;
+  images?: ImageAttachment[];
 }
 
 /**
  * The note editor shared by 我的筆記 and the 筆記 tab of 歷屆試題討論版. The page keeps the
- * unsaved draft (keyed by question id) and hands it back in; without a draft the saved note
- * is shown. Frameless: the page's panel draws the frame.
+ * unsaved draft (keyed by question id) and hands it back in; a save drops it. Frameless: the
+ * page's panel draws the frame.
  */
 export function QuestionNoteEditor({
   question,
@@ -66,6 +70,7 @@ export function QuestionNoteEditor({
 
   function saveNote() {
     dispatch({ type: 'save-note', questionId: question.id, content, images });
+    onDraftChange({});
     setEditing(!(content.trim() || images.length));
     notify(content.trim() || images.length ? '筆記已儲存' : '筆記已刪除');
   }
@@ -78,6 +83,7 @@ export function QuestionNoteEditor({
       return;
     }
     dispatch({ type: 'save-note', questionId: question.id, content, images });
+    onDraftChange({});
     setSharing(true);
     try {
       const result = await discussion.publish('explanation', content, images);
@@ -109,7 +115,7 @@ export function QuestionNoteEditor({
       content: '',
       images: [],
     });
-    onDraftChange({ content: '', images: [] });
+    onDraftChange({});
     setEditing(true);
     notify('筆記已刪除');
   }
@@ -149,11 +155,11 @@ export function QuestionNoteEditor({
             id="question-note"
             ariaLabel="我的筆記"
             value={content}
-            onChange={(nextContent) => onDraftChange({ content: nextContent, images })}
+            onChange={(nextContent) => onDraftChange({ ...draft, content: nextContent })}
             minHeight={240}
             onPasteImages={(files) => {
               void appendImageFiles(images, files).then((result) => {
-                onDraftChange({ content, images: result.images });
+                onDraftChange({ ...draft, images: result.images });
                 const pasted = result.images.length > images.length;
                 notify(
                   pasted ? '已貼上筆記圖片' : '無法貼上圖片',
@@ -166,7 +172,7 @@ export function QuestionNoteEditor({
           />
           <ImageAttachments
             images={images}
-            onChange={(nextImages) => onDraftChange({ content, images: nextImages })}
+            onChange={(nextImages) => onDraftChange({ ...draft, images: nextImages })}
             label="上傳筆記圖片"
           />
         </>

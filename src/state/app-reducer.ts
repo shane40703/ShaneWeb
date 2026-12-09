@@ -30,6 +30,7 @@ export type AppAction =
       questionId: string;
       content: string;
       images?: ImageAttachment[];
+      /** The new version's time when the text changes; now by default. */
       updatedAt?: string;
     }
   | { type: 'merge-notes'; notes: SyncedNote[] }
@@ -192,12 +193,14 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       return {
         ...state,
         attempts: state.attempts.filter((attempt) => attempt.id !== action.attemptId),
+        // Each stays until the server confirms it, however many wait: one dropped here would
+        // stay on the server and come back on every device.
         deletedAttemptIds: [
           action.attemptId,
           ...state.deletedAttemptIds.filter(
             (attemptId) => attemptId !== action.attemptId,
           ),
-        ].slice(0, 100),
+        ],
       };
     case 'confirm-attempt-deletion':
       return {
@@ -219,12 +222,18 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       const noteImages = { ...state.noteImages };
       const content = action.content.trim();
       const images = action.images ?? noteImages[action.questionId] ?? [];
+      // The cloud holds only the text, and the later version wins there. Saving the same
+      // text, or new images alone, keeps the version, so it never replaces another device's
+      // later edit; cleared text is a new version, which deletes the note everywhere.
+      const textChanged = content !== (state.notes[action.questionId] ?? '');
       if (content) notes[action.questionId] = content;
       else delete notes[action.questionId];
       if (images.length) noteImages[action.questionId] = images;
       else delete noteImages[action.questionId];
-      noteUpdatedAt[action.questionId] =
-        action.updatedAt ?? new Date().toISOString();
+      if (textChanged) {
+        noteUpdatedAt[action.questionId] =
+          action.updatedAt ?? new Date().toISOString();
+      }
       return { ...state, notes, noteUpdatedAt, noteImages };
     }
     case 'merge-notes': {
