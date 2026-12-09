@@ -259,6 +259,7 @@ test('a large paper yields a bounded preview and marker pages; a question has it
   assert.ok(preview.body.posts.length <= 2);
   assert.ok(preview.body.nextCursor);
   assert.equal(preview.headers['x-cloud-cost'], 'reads=3;writes=0');
+  assert.equal(preview.headers['vercel-cache-tag'], 'cloud-paper-law-114');
 
   const markers = new Set(preview.body.questionIds);
   let cursor = preview.body.nextCursor;
@@ -269,6 +270,8 @@ test('a large paper yields a bounded preview and marker pages; a question has it
     const page = await call('GET', `${PAPER}/markers/${cursor}`, { options });
     assert.equal(page.statusCode, 200);
     assert.equal(page.body.posts, undefined);
+    // Their own tag: a text edit purges the first page, not these.
+    assert.equal(page.headers['vercel-cache-tag'], 'cloud-paper-markers-law-114');
     for (const id of page.body.questionIds) markers.add(id);
     cursor = page.body.nextCursor;
   }
@@ -496,7 +499,10 @@ test('a new post is stored in the shape the old rules accepted, and answered as 
     content,
     'kept as typed, indentation and blank lines included',
   );
-  assert.deepEqual(invalidated, [['cloud-paper-law-114', 'cloud-question-law-114-01']]);
+  // A new post also changes which questions the paper's marker pages list.
+  assert.deepEqual(invalidated, [
+    ['cloud-paper-law-114', 'cloud-question-law-114-01', 'cloud-paper-markers-law-114'],
+  ]);
   assert.equal(sent.headers['x-cloud-cost'], 'reads=1;writes=2');
   const limits = await limitsOf('u1');
   assert.deepEqual(
@@ -629,18 +635,25 @@ test("分享到討論版 updates the author's newest explanation in one transact
   assert.equal(updated?.createdAt.toMillis(), START - 2_000, 'it keeps its place');
   assert.equal((await stored('discussionPosts/e-old'))?.content, 'e-old 的內容');
   assert.equal((await posts().get()).size, 6, 'no new post');
+  // The question had a post and still has: the marker pages keep their copies.
   assert.deepEqual(invalidated, [['cloud-paper-law-114', 'cloud-question-law-114-01']]);
 
   // The same note again (a second click): nothing to write or count.
   const again = await share('u1', '新的筆記');
   assert.equal(again.statusCode, 200);
-  assert.equal(again.headers['x-cloud-cost'], 'reads=4;writes=0');
+  // The account's three explanations on the question are read, not its question.
+  assert.equal(again.headers['x-cloud-cost'], 'reads=3;writes=0');
   assert.equal((await limitsOf('u1'))?.posts, 1);
   assert.equal(invalidated.length, 1);
 
   // No explanation yet: one is created.
   const first = await share('u3', '第一份詳解');
   assert.equal(first.body.created, true);
+  assert.deepEqual(invalidated.at(-1), [
+    'cloud-paper-law-114',
+    'cloud-question-law-114-01',
+    'cloud-paper-markers-law-114',
+  ]);
   assert.deepEqual(
     Object.keys((await stored(`discussionPosts/${first.body.post.id}`))!).sort(),
     [
@@ -660,6 +673,38 @@ test("分享到討論版 updates the author's newest explanation in one transact
   assert.deepEqual(both.map((result) => result.statusCode).sort(), [200, 429]);
   const own = await posts().where('authorId', '==', 'u4').get();
   assert.equal(own.size, 1);
+});
+
+test("分享到討論版 finds the author's explanation past more than 50 of their other posts on the question", async () => {
+  const batch = db.batch();
+  for (let i = 0; i < 55; i++) {
+    batch.set(posts().doc(`a${String(i).padStart(2, '0')}`), {
+      questionId: 'law-114-01',
+      type: i % 2 ? 'question' : 'supplement',
+      content: `投稿 ${i}`,
+      images: [],
+      authorId: 'u1',
+      authorName: ANONYMOUS,
+      createdAt: at(START - 120_000 + i),
+      deleted: false,
+    });
+  }
+  await batch.commit();
+  // After all of them in id order: a lookup of the author's first 50 posts never reaches it.
+  await seedPost('z-explanation', { authorId: 'u1' });
+
+  const sent = await call('POST', '/discussions/share', {
+    uid: 'u1',
+    body: { questionId: 'law-114-01', content: '新的筆記' },
+  });
+  assert.equal(sent.statusCode, 200);
+  assert.equal(sent.body.created, false);
+  assert.equal(sent.body.post.id, 'z-explanation');
+  assert.equal((await stored('discussionPosts/z-explanation'))?.content, '新的筆記');
+  assert.equal((await posts().get()).size, 56, 'no second explanation');
+  // The explanation and the limits are read, none of the other 55.
+  assert.equal(sent.headers['x-cloud-cost'], 'reads=2;writes=2');
+  assert.deepEqual(invalidated, [['cloud-paper-law-114', 'cloud-question-law-114-01']]);
 });
 
 test("an edit changes only the author's post, as the old client's edit did", async () => {
@@ -707,6 +752,32 @@ test("an edit changes only the author's post, as the old client's edit did", asy
   assert.equal(data?.deleted, false, 'a legacy post gets the field');
   assert.equal(data?.createdAt.toMillis(), START - 9_000);
   assert.equal((await limitsOf('u1'))?.edits, 1);
+  // No question gained or lost a post: the paper's marker pages keep their copies.
+  assert.deepEqual(invalidated, [['cloud-paper-law-114', 'cloud-question-law-114-01']]);
+
+  // Saved again unchanged: the stored post answers, read once, nothing counted, written or purged.
+  const again = await edit('legacy', 'u1', '修改後的詳解');
+  assert.equal(again.statusCode, 200);
+  assert.deepEqual(again.body.post, sent.body.post);
+  assert.equal(again.headers['x-cloud-cost'], 'reads=1;writes=0');
+  assert.equal((await limitsOf('u1'))?.edits, 1);
+  assert.equal(invalidated.length, 1);
+
+  // The same text on a post written before deleted existed still gets the field.
+  await posts()
+    .doc('legacy-same')
+    .set({
+      questionId: 'law-114-01',
+      type: 'question',
+      content: '同樣的內容',
+      images: [],
+      authorId: 'u1',
+      authorName: ANONYMOUS,
+      createdAt: at(START - 8_000),
+    });
+  assert.equal((await edit('legacy-same', 'u1', '同樣的內容')).statusCode, 200);
+  assert.equal((await stored('discussionPosts/legacy-same'))?.deleted, false);
+  assert.equal((await limitsOf('u1'))?.edits, 2);
 
   const deleted = await edit('gone', 'u1', '復活');
   assert.equal(deleted.statusCode, 409);
@@ -732,10 +803,13 @@ test("a delete is soft, only the author's, and deleting again is done", async ()
     'u1',
     'the post stays, so its subcollections never show orphaned',
   );
-  assert.deepEqual(invalidated, [['cloud-paper-law-114', 'cloud-question-law-114-05']]);
+  assert.deepEqual(invalidated, [
+    ['cloud-paper-law-114', 'cloud-question-law-114-05', 'cloud-paper-markers-law-114'],
+  ]);
 
   assert.equal((await remove('u1')).statusCode, 200);
   assert.equal((await limitsOf('u1'))?.edits, 1, 'deleting again writes nothing');
+  assert.equal(invalidated.length, 1, 'or purges');
   assert.equal(
     (
       await call('PATCH', '/discussions/posts/p1', {

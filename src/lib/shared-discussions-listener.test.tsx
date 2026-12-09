@@ -1625,6 +1625,44 @@ describe('discussion writes', () => {
     expect(result.current.question).toMatchObject({ paused: false, pausedUntil: null });
   });
 
+  it('sends nothing for an edit that leaves the text as shown, and keeps its own copy as it was', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1', { authorId: 'reader-1' })]);
+    await answerReactions({ 'post-1': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
+    );
+    const sent = api.calls.length;
+
+    // The text as the paper's read shows it: nothing sent, nothing kept.
+    await act(() => result.current.question.editPost('post-1', 'post-1 的內容'));
+    expect(api.calls).toHaveLength(sent);
+    expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toBeNull();
+
+    let pending: Promise<void> = Promise.resolve();
+    act(() => {
+      pending = result.current.question.editPost('post-1', '修改後的詳解');
+    });
+    await act(() => settleCloud());
+    await act(() =>
+      api.answer('PATCH', '/discussions/posts/post-1', {
+        post: post('post-1', { authorId: 'reader-1', content: '修改後的詳解' }),
+      }),
+    );
+    await act(() => pending);
+    const kept = window.sessionStorage.getItem('shaneweb:discussion-overlay');
+    expect(kept).toContain('修改後的詳解');
+
+    // This tab's own copy as shown: nothing sent again, and the copy keeps its time.
+    await advance(MINUTE);
+    await act(() => result.current.question.editPost('post-1', '修改後的詳解'));
+    expect(api.callsTo('PATCH', '/discussions/posts/post-1')).toHaveLength(1);
+    expect(window.sessionStorage.getItem('shaneweb:discussion-overlay')).toBe(kept);
+    expect(result.current.question.posts[0].content).toBe('修改後的詳解');
+  });
+
   it('edits, deletes, replies and reports through the API, showing each result at once', async () => {
     signIn();
     const { result } = renderPage();

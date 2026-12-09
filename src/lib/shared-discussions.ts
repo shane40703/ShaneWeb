@@ -1601,6 +1601,8 @@ export function useSharedDiscussions(
       if (!getFirebaseServices()) return;
       const post = posts.find((candidate) => candidate.id === postId);
       if (!post) throw new Error('找不到要編輯的投稿，請重新整理後再試。');
+      // Saved as shown: nothing to send, and this tab's own copy of it stays as it is.
+      if (formatted === post.content) return;
       const answer = await write<{ post: unknown }>(
         `/discussions/posts/${discussionDocumentSegment(postId)}`,
         { method: 'PATCH', body: { content: formatted } },

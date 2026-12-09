@@ -1,4 +1,5 @@
 import type { NextApiRequest } from 'next';
+import { isDeepStrictEqual } from 'node:util';
 import {
   FieldPath,
   FieldValue,
@@ -45,9 +46,10 @@ import type { CloudRouteTable } from './router.server';
 
 /**
  * 討論區 (discussionPosts and its replies, likes and reports). Reads are public and cached by
- * the CDN under a paper tag and a question tag; each write runs in one transaction with the
- * account's content limits and purges the tags whose answers it changed. Documents keep
- * exactly the shapes the old rules and parsers accept, since old tabs still read them.
+ * the CDN under a tag for the paper's first page, its marker pages or the question; each write
+ * runs in one transaction with the account's content limits and purges the tags whose answers
+ * it changed. Documents keep exactly the shapes the old rules and parsers accept, since old
+ * tabs still read them.
  */
 
 const POSTS = 'discussionPosts';
@@ -64,7 +66,7 @@ const MARKER_PAGE_SIZE = 100;
 export const REPLIES_PAGE_SIZE = 10;
 const LEGACY_REACTION_POSTS = 3;
 const LIKE_COUNT_LIMIT = 10_001;
-/** The account's own posts on one question that 分享到討論版 looks through. */
+/** The account's own 題目詳解 on one question, deleted ones too, that 分享到討論版 looks through. */
 const SHARE_LOOKUP_LIMIT = 50;
 const MY_REPORTS_LIMIT = 50;
 /** A post's text is at most 5000 characters: 3 bytes each as UTF-8, with room to spare. */
@@ -253,20 +255,32 @@ function validPostType(value: unknown): DiscussionPostType {
   return value;
 }
 
+/** The paper's first page: its first posts and the questions they mark. */
 export function paperTag(subject: string, year: number | string) {
   return `cloud-paper-${subject}-${year}`;
+}
+
+/** The paper's marker pages: only which questions have a post, never what one says. */
+export function paperMarkersTag(subject: string, year: number | string) {
+  return `cloud-paper-markers-${subject}-${year}`;
 }
 
 export function questionTag(questionId: string) {
   return `cloud-question-${questionId}`;
 }
 
-/** What a change to a post's text or existence makes stale: its paper's list and its reactions. */
-export function postTags(questionId: unknown) {
+/**
+ * What a write to a post makes stale: its paper's first page and its question's posts and
+ * reactions. Only a post that appears or goes ('existence': a new post, a share that creates
+ * one, a delete) changes the marker pages, so a text edit leaves their copies cached.
+ */
+export function postTags(questionId: unknown, change: 'text' | 'existence') {
   const paper = typeof questionId === 'string' ? discussionPaperOf(questionId) : null;
-  return paper
-    ? [paperTag(paper.subject, paper.year), questionTag(questionId as string)]
-    : [];
+  if (!paper) return [];
+  const tags = [paperTag(paper.subject, paper.year), questionTag(questionId as string)];
+  return change === 'existence'
+    ? [...tags, paperMarkersTag(paper.subject, paper.year)]
+    : tags;
 }
 
 /**
@@ -752,7 +766,9 @@ function requireOwnEditable(post: DocumentSnapshot, uid: string) {
 /**
  * 分享到討論版's target: the account's newest 題目詳解 on the question that an edit may still
  * change, by createdAt (anything else counts as 0), ties in document order, as the old
- * publisher chose it.
+ * publisher chose it. The lookup asks for the account's explanations only; the author and
+ * type are checked here too, so other posts in the list change nothing, but the answer is
+ * only as new as the newest explanation the list holds.
  */
 export function newestOwnExplanation<T extends Readable>(
   docs: readonly T[],
@@ -833,7 +849,7 @@ export function createDiscussionRoutes({
       },
       { maxReads: 1, maxWrites: POST_UNITS + 1 },
     );
-    await purge(postTags(questionId));
+    await purge(postTags(questionId, 'existence'));
     return { post: postDto(ref.id, data) };
   }
 
@@ -846,11 +862,14 @@ export function createDiscussionRoutes({
     const result = await inTransaction(
       ctx,
       async (transaction) => {
-        // Equality on two fields merges single-field indexes: no composite index needed.
+        // Explanations only: the author's other posts on the question would otherwise fill the
+        // limit and leave the target out. Equality on three fields merges single-field
+        // indexes: no composite index needed.
         const own = await transaction.query(
           postsOf(ctx.db)
             .where('questionId', '==', questionId)
-            .where('authorId', '==', ctx.uid),
+            .where('authorId', '==', ctx.uid)
+            .where('type', '==', 'explanation'),
           { limit: SHARE_LOOKUP_LIMIT, ...POST },
         );
         const target = newestOwnExplanation(own.docs, ctx.uid);
@@ -896,7 +915,9 @@ export function createDiscussionRoutes({
       },
       { maxReads: SHARE_LOOKUP_LIMIT * POST_UNITS + 1, maxWrites: POST_UNITS + 1 },
     );
-    if (result.wrote) await purge(postTags(questionId));
+    if (result.wrote) {
+      await purge(postTags(questionId, result.created ? 'existence' : 'text'));
+    }
     return { post: result.post, created: result.created };
   }
 
@@ -910,21 +931,29 @@ export function createDiscussionRoutes({
       async (transaction) => {
         const post = await transaction.get(ref, ONE_POST);
         const data = requireOwnEditable(post, ctx.uid);
-        const limits = await transaction.get(limitsRef);
-        const counted = chargeContentLimit(limits.data(), 'edits', ctx.now);
         // As the old client's edit: the shown images kept, and deleted: false for a legacy post.
         const update = createCloudDiscussionPostEditData(
           content,
           publicImages(data.images),
         );
+        // Saved unchanged (or a retry): nothing to count, write or purge.
+        if (
+          Object.entries(update).every(([field, value]) =>
+            isDeepStrictEqual(data[field], value),
+          )
+        ) {
+          return { stored: data, createTime: post.createTime, wrote: false };
+        }
+        const limits = await transaction.get(limitsRef);
+        const counted = chargeContentLimit(limits.data(), 'edits', ctx.now);
         transaction.update(ref, update);
         transaction.set(limitsRef, counted);
         const stored: DocumentData = { ...data, ...update };
-        return { stored, createTime: post.createTime };
+        return { stored, createTime: post.createTime, wrote: true };
       },
       { maxReads: ONE_POST_UNITS + 1, maxWrites: POST_UNITS + 1 },
     );
-    await purge(postTags(edited.stored.questionId));
+    if (edited.wrote) await purge(postTags(edited.stored.questionId, 'text'));
     return { post: postDto(postId, edited.stored, edited.createTime) };
   }
 
@@ -958,7 +987,7 @@ export function createDiscussionRoutes({
       },
       { maxReads: ONE_POST_UNITS + 1, maxWrites: 2 },
     );
-    if (result.wrote) await purge(postTags(result.questionId));
+    if (result.wrote) await purge(postTags(result.questionId, 'existence'));
     return { ok: true };
   }
 
@@ -1109,11 +1138,14 @@ export function createDiscussionRoutes({
   }
 
   return [
-    ...[
-      '/discussions/paper/:subject/:year',
-      '/discussions/paper/:subject/:year/markers/:cursor',
-    ].map(
-      (path) =>
+    ...(
+      [
+        ['/discussions/paper/:subject/:year', paperTag],
+        // Their own tag: an edit changes no marker, so it leaves these copies (postTags).
+        ['/discussions/paper/:subject/:year/markers/:cursor', paperMarkersTag],
+      ] as const
+    ).map(
+      ([path, tag]) =>
         ({
           path,
           route: {
@@ -1122,7 +1154,7 @@ export function createDiscussionRoutes({
             rate: 'anonymous',
             cache: {
               ...CACHE,
-              tags: (ctx) => [paperTag(ctx.params.subject, ctx.params.year)],
+              tags: (ctx) => [tag(ctx.params.subject, ctx.params.year)],
             },
             async handle(ctx) {
               const paper = discussionPaper(

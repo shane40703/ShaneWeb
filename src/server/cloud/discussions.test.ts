@@ -5,9 +5,11 @@ import { discussionDocumentSegment } from '@/lib/discussion-posts';
 import { fakeRequest, fakeResponse, type FakeRequestInit } from '@/test/cloud-route';
 import { decodeDiscussionCursor, encodeDiscussionCursor } from './discussion-cursor.server';
 import { nextUsageReset } from './day.server';
+import { publicAnswers } from './cdn.server';
 import {
   CONTENT_LIMITS,
   chargeContentLimit,
+  createDiscussionRoutes,
   discussionRoutes,
   newestOwnExplanation,
   paperAnswer,
@@ -17,6 +19,7 @@ import {
   ANSWER_BUDGET_BYTES,
 } from './discussions.server';
 import { CloudError } from './errors.server';
+import type { CloudContext } from './handler.server';
 import { createCloudRouter } from './router.server';
 import { fakeCloudDeps, fakeFirestore } from './testing';
 
@@ -321,16 +324,52 @@ describe('分享到討論版 target', () => {
   });
 });
 
+const PAPER_TAG = 'cloud-paper-law-114';
+const MARKERS_TAG = 'cloud-paper-markers-law-114';
+const QUESTION_TAG = 'cloud-question-law-114-01';
+
 describe('cache tags', () => {
-  it("purges a post's paper and question, but only the question for replies and likes", () => {
-    expect(postTags('law-114-written-01')).toEqual([
+  it("purges a post's paper and question, its paper's markers only when it comes or goes, and only the question for replies and likes", () => {
+    expect(postTags('law-114-written-01', 'text')).toEqual([
       'cloud-paper-law-114',
       'cloud-question-law-114-written-01',
     ]);
+    expect(postTags('law-114-written-01', 'existence')).toEqual([
+      'cloud-paper-law-114',
+      'cloud-question-law-114-written-01',
+      'cloud-paper-markers-law-114',
+    ]);
     expect(reactionTags('env-100-03')).toEqual(['cloud-question-env-100-03']);
     // A stored id outside the catalog has no cached answer to purge.
-    expect(postTags('law-099-01')).toEqual([]);
+    expect(postTags('law-099-01', 'existence')).toEqual([]);
     expect(reactionTags(undefined)).toEqual([]);
+  });
+
+  it("tags each cached read: the paper's first page, its marker pages, or the question", () => {
+    const tagsOf = (path: string, params: Record<string, string>) =>
+      discussionRoutes
+        .find((entry) => entry.path === path)
+        ?.route.cache?.tags({ params } as unknown as CloudContext<'none'>);
+    const paper = { subject: 'law', year: '114' };
+    expect(tagsOf('/discussions/paper/:subject/:year', paper)).toEqual([PAPER_TAG]);
+    expect(
+      tagsOf('/discussions/paper/:subject/:year/markers/:cursor', {
+        ...paper,
+        cursor: 'c',
+      }),
+    ).toEqual([MARKERS_TAG]);
+    for (const path of [
+      '/discussions/question/:questionId/posts',
+      '/discussions/question/:questionId/posts/page/:cursor',
+      '/discussions/question/:questionId/reactions',
+      '/discussions/question/:questionId/posts/:postId/reactions',
+      '/discussions/question/:questionId/posts/:postId/reactions/:cursor',
+    ]) {
+      expect(
+        tagsOf(path, { questionId: 'law-114-01', postId: 'p1', cursor: 'c' }),
+        path,
+      ).toEqual([QUESTION_TAG]);
+    }
   });
 });
 
@@ -595,6 +634,237 @@ describe('discussion routes', () => {
         headers: signedIn,
       });
       expect(refused.sent.statusCode).toBe(400);
+    }
+  });
+});
+
+describe('what each write purges', () => {
+  const post = (fields: Record<string, unknown> = {}): Record<string, unknown> => ({
+    questionId: 'law-114-01',
+    type: 'explanation',
+    content: '詳解',
+    images: [],
+    authorId: 'u1',
+    authorName: '匿名使用者',
+    createdAt: at(-60_000),
+    deleted: false,
+    ...fields,
+  });
+  const https = {
+    id: 'i1',
+    name: 'a.png',
+    type: 'image/png',
+    dataUrl: 'https://x.test/a.png',
+  };
+
+  /** One signed-in write; what it purged from the CDN, and from this instance's own copies. */
+  async function write(
+    init: FakeRequestInit,
+    docs: Record<string, Record<string, unknown>> = {},
+  ) {
+    const store = fakeFirestore(docs);
+    const { deps } = fakeCloudDeps({ db: store.db, now: () => NOW });
+    const purged: string[][] = [];
+    const routes = createDiscussionRoutes({
+      invalidate: async (tags) => {
+        purged.push([...tags]);
+      },
+    });
+    const router = createCloudRouter([routes], { deps: () => deps });
+    const forget = vi.spyOn(publicAnswers, 'forget');
+    const { res, sent } = fakeResponse();
+    await router(
+      fakeRequest({ headers: { authorization: 'Bearer token-u1' }, ...init }),
+      res,
+    );
+    const forgotten = forget.mock.calls.map(([tags]) => [...tags]);
+    forget.mockRestore();
+    return { sent, purged, forgotten, store };
+  }
+
+  const edit = (data: Record<string, unknown>, content: string) =>
+    write(
+      { method: 'PATCH', path: '/discussions/posts/p1', body: { content } },
+      { 'discussionPosts/p1': data },
+    );
+  const share = (content: string, docs: Record<string, Record<string, unknown>> = {}) =>
+    write(
+      {
+        method: 'POST',
+        path: '/discussions/share',
+        body: { questionId: 'law-114-01', content },
+      },
+      docs,
+    );
+
+  it("purges the paper's markers with its first page and the question for a new post", async () => {
+    const { sent, purged } = await write({
+      method: 'POST',
+      path: '/discussions/posts',
+      body: { questionId: 'law-114-01', type: 'question', content: '提問' },
+    });
+    expect(sent.statusCode).toBe(200);
+    expect(purged).toEqual([[PAPER_TAG, QUESTION_TAG, MARKERS_TAG]]);
+  });
+
+  it('purges the markers for a share that creates the explanation, not for one that updates it', async () => {
+    const created = await share('筆記');
+    expect(created.sent.body).toMatchObject({ created: true });
+    expect(created.purged).toEqual([[PAPER_TAG, QUESTION_TAG, MARKERS_TAG]]);
+
+    const updated = await share('筆記', {
+      'discussionPosts/e1': post({ content: '舊筆記' }),
+    });
+    expect(updated.sent.body).toMatchObject({
+      created: false,
+      post: { id: 'e1', content: '筆記' },
+    });
+    expect(updated.purged).toEqual([[PAPER_TAG, QUESTION_TAG]]);
+
+    // The same note again: nothing written, so nothing purged.
+    const again = await share('筆記', {
+      'discussionPosts/e1': post({ content: '筆記' }),
+    });
+    expect(again.sent.headers['x-cloud-cost']).toBe('reads=1;writes=0');
+    expect(again.purged).toEqual([]);
+  });
+
+  it("updates the author's explanation past more than 50 of their other posts on the question", async () => {
+    const docs: Record<string, Record<string, unknown>> = {};
+    for (let i = 0; i < 55; i++) {
+      docs[`discussionPosts/a${String(i).padStart(2, '0')}`] = post({
+        type: i % 2 ? 'question' : 'supplement',
+        content: `投稿 ${i}`,
+      });
+    }
+    // Last in id order: the author's first 50 posts on the question leave it out.
+    docs['discussionPosts/z-explanation'] = post({ content: '舊筆記' });
+    const { sent, purged, store } = await share('新筆記', docs);
+    expect(sent.body).toMatchObject({
+      created: false,
+      post: { id: 'z-explanation', content: '新筆記' },
+    });
+    expect(store.docs.get('discussionPosts/z-explanation')).toMatchObject({
+      content: '新筆記',
+    });
+    expect([...store.docs.keys()].filter((key) => key.includes('/auto-'))).toEqual([]);
+    // The explanation and the limits read, none of the other 55.
+    expect(sent.headers['x-cloud-cost']).toBe('reads=2;writes=2');
+    expect(purged).toEqual([[PAPER_TAG, QUESTION_TAG]]);
+  });
+
+  it('purges the first page and the question for an edit, and nothing for one that changes nothing', async () => {
+    const edited = await edit(post({ content: '舊' }), '新');
+    expect(edited.sent.statusCode).toBe(200);
+    expect(edited.purged).toEqual([[PAPER_TAG, QUESTION_TAG]]);
+    expect(edited.store.docs.get('users/u1/meta/discussionLimits')).toMatchObject({
+      edits: 1,
+    });
+
+    // Saved unchanged: the stored post answers, read once, with nothing counted or written.
+    const same = await edit(post({ content: '同樣', images: [https] }), '同樣');
+    expect(same.sent.statusCode).toBe(200);
+    expect(same.sent.body).toMatchObject({
+      post: { id: 'p1', content: '同樣', images: [https] },
+    });
+    expect(same.sent.headers['x-cloud-cost']).toBe('reads=1;writes=0');
+    expect(same.store.commits).toEqual([[]]);
+    expect(same.purged).toEqual([]);
+
+    // The same image with its fields stored in another order is no change either.
+    const { dataUrl, type, name, id } = https;
+    const reordered = await edit(
+      post({ content: '同樣', images: [{ dataUrl, type, name, id }] }),
+      '同樣',
+    );
+    expect(reordered.store.commits).toEqual([[]]);
+  });
+
+  it('writes unchanged text that would still change the stored post, as the old edit did', async () => {
+    const legacy = post({ content: '同樣' });
+    delete legacy.deleted;
+    const unshown = { ...https, id: 'i2', dataUrl: 'data:image/png;base64,eA==' };
+    const cases: Array<[Record<string, unknown>, unknown[]]> = [
+      // Written before the field existed: it gets deleted: false.
+      [legacy, []],
+      // An image no reader is shown (a data: URL) leaves.
+      [post({ content: '同樣', images: [https, unshown] }), [https]],
+      // So does a broken images field.
+      [post({ content: '同樣', images: 'none' }), []],
+    ];
+    for (const [data, images] of cases) {
+      const { sent, purged, store } = await edit(data, '同樣');
+      expect(sent.statusCode).toBe(200);
+      expect(purged).toEqual([[PAPER_TAG, QUESTION_TAG]]);
+      expect(store.docs.get('discussionPosts/p1')).toMatchObject({
+        content: '同樣',
+        images,
+        deleted: false,
+      });
+      expect(store.docs.get('users/u1/meta/discussionLimits')).toMatchObject({
+        edits: 1,
+      });
+    }
+  });
+
+  it("refuses another account's post, a deleted one and a missing one before comparing", async () => {
+    const theirs = await edit(post({ authorId: 'u2', content: '同樣' }), '同樣');
+    expect(theirs.sent.statusCode).toBe(403);
+    const deleted = await edit(post({ content: '同樣', deleted: true }), '同樣');
+    expect(deleted.sent.statusCode).toBe(409);
+    const missing = await write({
+      method: 'PATCH',
+      path: '/discussions/posts/p9',
+      body: { content: '同樣' },
+    });
+    expect(missing.sent.statusCode).toBe(404);
+    for (const refused of [theirs, deleted, missing]) {
+      expect(refused.purged).toEqual([]);
+      expect(refused.store.commits).toEqual([]);
+    }
+  });
+
+  it('purges the markers for a delete, and nothing for deleting again', async () => {
+    const remove = (data: Record<string, unknown>) =>
+      write(
+        { method: 'DELETE', path: '/discussions/posts/p1' },
+        { 'discussionPosts/p1': data },
+      );
+    expect((await remove(post())).purged).toEqual([
+      [PAPER_TAG, QUESTION_TAG, MARKERS_TAG],
+    ]);
+    expect((await remove(post({ content: '', deleted: true }))).purged).toEqual([]);
+  });
+
+  it("purges no CDN copy for replies, likes and reports, and drops this instance's copies of the question alone", async () => {
+    const docs = {
+      'discussionPosts/p1': post({ authorId: 'u2' }),
+      'discussionPosts/p1/replies/r1': {
+        content: '回覆',
+        authorId: 'u1',
+        authorName: '匿名使用者',
+        createdAt: at(-1_000),
+      },
+    };
+    const cases: Array<[FakeRequestInit, string[][]]> = [
+      [
+        {
+          method: 'POST',
+          path: '/discussions/posts/p1/replies',
+          body: { content: '回覆' },
+        },
+        [[QUESTION_TAG]],
+      ],
+      [{ method: 'DELETE', path: '/discussions/posts/p1/replies/r1' }, [[QUESTION_TAG]]],
+      [{ method: 'PUT', path: '/discussions/posts/p1/like' }, [[QUESTION_TAG]]],
+      // Reports are private: no public answer changed.
+      [{ method: 'PUT', path: '/discussions/posts/p1/report' }, []],
+    ];
+    for (const [init, forgotten] of cases) {
+      const result = await write(init, docs);
+      expect(result.sent.statusCode, `${init.method} ${init.path}`).toBe(200);
+      expect(result.purged).toEqual([]);
+      expect(result.forgotten).toEqual(forgotten);
     }
   });
 });

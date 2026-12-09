@@ -11,10 +11,14 @@ import { UsageLedger, type LeaseResult, type Usage } from './usage-ledger.server
  * Tokens are 'token-<uid>'; anything else fails verification like a bad Firebase ID token.
  */
 
-/** Documents by path, with just the reference API the routes use. */
+/**
+ * Documents by path, with just the reference API the routes use: queries take equality filters
+ * and a limit only, and answer in document id order, as Firestore does without an orderBy.
+ */
 export function fakeFirestore(initial: Record<string, DocumentData> = {}) {
   const docs = new Map(Object.entries(initial));
   const writes: Array<{ path: string; data: DocumentData; options?: unknown }> = [];
+  let autoIds = 0;
   const snapshot = (path: string) => ({
     id: path.split('/').at(-1)!,
     exists: docs.has(path),
@@ -31,12 +35,40 @@ export function fakeFirestore(initial: Record<string, DocumentData> = {}) {
       return {};
     }),
   });
+  const query = (
+    path: string,
+    filters: ReadonlyArray<[string, unknown]> = [],
+    limit = Infinity,
+  ) => ({
+    where(field: string, op: string, value: unknown) {
+      if (op !== '==') throw new Error(`fakeFirestore has no ${op} filter`);
+      return query(path, [...filters, [field, value]], limit);
+    },
+    limit: (count: number) => query(path, filters, count),
+    get: vi.fn(async () => {
+      const found = [...docs.keys()]
+        .filter((key) => key.slice(0, key.lastIndexOf('/')) === path)
+        .filter((key) =>
+          filters.every(([field, value]) => docs.get(key)?.[field] === value),
+        )
+        .sort()
+        .slice(0, limit)
+        .map((key) => ({ ...snapshot(key), ref: ref(key) }));
+      return { docs: found, size: found.length, empty: found.length === 0 };
+    }),
+  });
   const collection = (path: string) => ({
+    ...query(path),
     path,
-    doc: (id: string) => ref(`${path}/${id}`),
+    doc: (id = `auto-${++autoIds}`) => ref(`${path}/${id}`),
   });
   type Target = ReturnType<typeof ref>;
-  type PendingWrite = { ref: Target; data: DocumentData; options?: { merge?: boolean } };
+  /** A transaction's staged write: what to set (merged for an update), or null to delete. */
+  type PendingWrite = {
+    ref: Target;
+    data: DocumentData | null;
+    options?: { merge?: boolean };
+  };
   const commits: string[][] = [];
   const db = {
     collection,
@@ -47,8 +79,10 @@ export function fakeFirestore(initial: Record<string, DocumentData> = {}) {
     runTransaction: vi.fn(
       async (
         run: (tx: {
-          get(ref: Target): Promise<ReturnType<typeof snapshot>>;
+          get(target: { get(): Promise<unknown> }): Promise<unknown>;
           set(ref: Target, data: DocumentData, options?: { merge?: boolean }): void;
+          update(ref: Target, data: DocumentData): void;
+          delete(ref: Target): void;
         }) => Promise<unknown>,
       ) => {
         const pending: PendingWrite[] = [];
@@ -57,8 +91,18 @@ export function fakeFirestore(initial: Record<string, DocumentData> = {}) {
           set: (ref, data, options) => {
             pending.push({ ref, data, options });
           },
+          // Top-level fields only, as the routes update them.
+          update: (ref, data) => {
+            pending.push({ ref, data, options: { merge: true } });
+          },
+          delete: (ref) => {
+            pending.push({ ref, data: null });
+          },
         });
-        for (const write of pending) await write.ref.set(write.data, write.options);
+        for (const write of pending) {
+          if (write.data === null) docs.delete(write.ref.path);
+          else await write.ref.set(write.data, write.options);
+        }
         commits.push(pending.map((write) => write.ref.path));
         return result;
       },
