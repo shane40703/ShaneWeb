@@ -31,13 +31,16 @@ import {
 } from '@/lib/study';
 import type { Question, QuizAttempt, SubjectId } from '@/lib/types';
 import {
+  getMockExamQuestions,
+  hasMockExamDraft,
   isMockExamStarted,
   mockExamHref,
   mockExamQuestionId,
   mockExamScope,
-  startMockExamDraft,
+  restartMockExamDraft,
 } from '@/features/practice/mock-exam';
 import {
+  readMockExamClearedAt,
   readMockExamDraft,
   saveMockExamDraft,
 } from '@/features/practice/mock-exam-store';
@@ -51,6 +54,7 @@ import {
   PRACTICE_SESSION_STORAGE_KEY,
   practiceQuestionHref,
 } from '@/features/practice/practice-session';
+import { stampNewPracticeSet } from '@/lib/progress-sync';
 import { useAppState } from '@/state/app-state';
 import { selectHistoryAttempts } from './history-attempts';
 import styles from './history-page.module.css';
@@ -221,11 +225,17 @@ export function HistoryPage({
     ) {
       return;
     }
+    // The answers left go as one change, and a draft after 交卷 carries that clear: another
+    // device's older answers stay cleared too.
     reportPersistence(
       'quiz-progress',
       saveMockExamDraft(
         scope,
-        startMockExamDraft(mockExamQuestionId(attempt.subject, attempt.year, 1)),
+        restartMockExamDraft(
+          readMockExamDraft(scope),
+          [mockExamQuestionId(attempt.subject, attempt.year, 1), ...attempt.questionIds],
+          readMockExamClearedAt(scope),
+        ),
       ),
     );
     trackPractice('practice_start', 'mock_exam', attempt.subject);
@@ -250,11 +260,11 @@ export function HistoryPage({
     ) {
       return;
     }
-    const session = createPracticeSessionFromQuestions(
+    const session = stampNewPracticeSet(createPracticeSessionFromQuestions(
       setQuestions,
       attempt.subject,
       DEFAULT_PRACTICE_SETTINGS.shuffleOptions,
-    );
+    ));
     const saved = writeStoredValue(PRACTICE_SESSION_STORAGE_KEY, JSON.stringify(session));
     reportPersistence('practice-session', saved);
     // The practice page reads the set back from storage, so without it there is nothing to open.
@@ -776,11 +786,29 @@ export function HistoryPage({
                     }
                     onClick={() => {
                       const scope = mockExamScope(activeSubjectFilter, continuationYear);
-                      if (!Object.keys(readMockExamDraft(scope)).length) {
-                        reportPersistence('quiz-progress', saveMockExamDraft(scope,
-                          startMockExamDraft(mockExamQuestionId(activeSubjectFilter, continuationYear, 1))));
-                        trackPractice('practice_start', 'mock_exam', activeSubjectFilter);
-                      }
+                      // A draft to go on with opens as it is; one a 交卷 left, emptied and marked,
+                      // counts as none.
+                      const held = readMockExamDraft(scope);
+                      if (hasMockExamDraft(held)) return;
+                      // Every question of the paper this page knows, from its questions and this
+                      // browser's attempts at it, and those the 交卷 marked: the new draft follows
+                      // the 交卷 on each, as 開始作答 on the paper's page does, so another device's
+                      // answers from before the 交卷 stay cleared.
+                      const questionIds = [
+                        ...getMockExamQuestions(questions, activeSubjectFilter, continuationYear)
+                          .map((question) => question.id),
+                        ...filteredAttempts.flatMap((attempt) =>
+                          attempt.mode === 'paper' && attempt.year === continuationYear ? attempt.questionIds : []),
+                      ];
+                      const clearedAt = readMockExamClearedAt(scope);
+                      // After a 交卷 that left no draft (by a release that kept none), knowing none
+                      // of them (the paper's questions still loading or failed to load, and no
+                      // attempt at it), the clear is left to the paper's own 開始作答, which knows
+                      // them all: with no draft, the paper's page opens on its setup.
+                      if (clearedAt !== undefined && !questionIds.length) return;
+                      reportPersistence('quiz-progress', saveMockExamDraft(scope, restartMockExamDraft(held,
+                        [mockExamQuestionId(activeSubjectFilter, continuationYear, 1), ...questionIds], clearedAt)));
+                      trackPractice('practice_start', 'mock_exam', activeSubjectFilter);
                     }}
                   >
                     {nextPaperYear

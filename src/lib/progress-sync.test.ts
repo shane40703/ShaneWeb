@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connectProgressSync, trackLocalProgress, PROGRESS_BASELINE_KEY, PROGRESS_SYNC_INTERVAL_MS, type ProgressTransport } from './progress-sync-client';
-import { applyProgressRecord, captureProgress, compareProgress, parseProgressRecord, PROGRESS_JOURNAL_KEY, PROGRESS_OWNER_KEY, readLocalProgress, readProgressJournal, type ProgressRecord, type ProgressVersion } from './progress-sync';
-import { notifyProgressChanged, PROGRESS_RESOLVE_EVENT, PROGRESS_SYNC_NOW_EVENT } from './progress-events';
+import { applyProgressRecord, captureProgress, compareProgress, parseProgressRecord, PROGRESS_JOURNAL_KEY, PROGRESS_OWNER_KEY, PROGRESS_WRITER_KEY, readLocalProgress, readProgressJournal, type ProgressRecord, type ProgressVersion } from './progress-sync';
+import { notifyProgressChanged, PROGRESS_SYNC_NOW_EVENT } from './progress-events';
 import { PRACTICE_SESSION_STORAGE_KEY, type PracticeSession } from '@/features/practice/practice-session';
 import { QUIZ_PROGRESS_STORAGE_KEY } from '@/features/practice/mock-exam-progress';
 import { summarizeMockExamDraft } from '@/features/practice/mock-exam';
@@ -117,24 +117,23 @@ describe('cross-device unfinished practice', () => {
     expect(JSON.parse(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)!)).toEqual(practice());
   });
 
-  it('keeps both versions when a newer server version arrives during upload', async () => {
+  it('takes, without asking, a newer server version that arrives during upload with the later change', async () => {
     const storage = memoryStorage();
     const old = record(JSON.stringify(practice()), 10);
-    // A selection, not only another question open: copies that differ only there ask nothing.
-    const newer = record(JSON.stringify(practice({ currentIndex: 0, drafts: { 'law-114-02': 3 } })), 20, 'phone');
+    // A selection, not only another question open, made on the phone after this device's last change.
+    const newer = record(JSON.stringify(practice({ currentIndex: 0, drafts: { 'law-114-02': 3 }, changedAt: { 'law-114-02': 15 } })), 20, 'phone');
     storage.setItem(PROGRESS_OWNER_KEY, 'user');
     storage.setItem(PRACTICE_SESSION_STORAGE_KEY, old.payload!);
     storage.setItem(PROGRESS_JOURNAL_KEY + 'user', JSON.stringify({ practice: old }));
-    const transport: ProgressTransport = { listen(receive) { receive({}); return () => {}; }, write: vi.fn(async () => newer) };
+    const write = vi.fn(async () => newer);
+    const transport: ProgressTransport = { listen(receive) { receive({}); return () => {}; }, write };
     const report = vi.fn();
     mount(storage, transport, 'user', report);
     await settle();
-    expect(JSON.parse(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)!).currentIndex).toBe(1);
-    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'conflict' }));
-    window.dispatchEvent(new CustomEvent(PROGRESS_RESOLVE_EVENT, { detail: { id: 'practice', choice: 'remote' } }));
-    await settle();
     expect(JSON.parse(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)!).currentIndex).toBe(0);
     expect(readProgressJournal(storage, 'user').practice).toEqual(parseProgressRecord('practice', newer));
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenLastCalledWith({ status: 'synced', error: '' });
   });
 
   it('batches repeated local changes for a minute and allows an immediate sync', async () => {
@@ -208,10 +207,31 @@ describe('cross-device unfinished practice', () => {
     expect(JSON.parse(write.mock.calls[1][1].payload).currentIndex).toBe(0);
   });
 
-  it('allows the user to keep the local version when both devices changed', async () => {
+  it('merges without asking when both devices changed: each question keeps its later change', async () => {
+    const initial = record(JSON.stringify(practice()), 10, 'desktop');
+    // Here: moved to the first question and struck out an option of the second, later than the
+    // phone's change. The phone: cleared the second question's selection.
+    const local = record(JSON.stringify(practice({ currentIndex: 0, eliminated: { 'law-114-02': [0, 3] }, changedAt: { 'law-114-02': 25 } })), 30, 'desktop');
+    const remote = record(JSON.stringify(practice({ currentIndex: 1, drafts: {}, changedAt: { 'law-114-02': 20 } })), 20, 'phone');
+    const storage = memoryStorage();
+    storage.setItem(PROGRESS_OWNER_KEY, 'user');
+    storage.setItem(PRACTICE_SESSION_STORAGE_KEY, local.payload!);
+    storage.setItem(PROGRESS_JOURNAL_KEY + 'user', JSON.stringify({ practice: local }));
+    // Saved by a tab of an older release: the work in it cannot be told.
+    storage.setItem(PROGRESS_BASELINE_KEY + 'user', JSON.stringify({ practice: initial }));
+    const cloud = server({ practice: remote });
+    const report = vi.fn();
+    mount(storage, cloud.transport, 'user', report);
+    await settle();
+    expect(JSON.parse(cloud.records.practice.payload!)).toMatchObject({ currentIndex: 0, drafts: { 'law-114-02': 1 }, eliminated: { 'law-114-02': [0, 3] } });
+    expect(JSON.parse(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)!).currentIndex).toBe(0);
+    expect(report).toHaveBeenLastCalledWith({ status: 'synced', error: '' });
+  });
+
+  it('takes the other device’s change when this device only moved to another question since', async () => {
     const initial = record(JSON.stringify(practice()), 10, 'desktop');
     const local = record(JSON.stringify(practice({ currentIndex: 0 })), 20, 'desktop');
-    const remote = record(JSON.stringify(practice({ currentIndex: 1, drafts: {} })), 30, 'phone');
+    const remote = record(JSON.stringify(practice({ currentIndex: 1, drafts: {}, changedAt: { 'law-114-02': 15 } })), 30, 'phone');
     const storage = memoryStorage();
     storage.setItem(PROGRESS_OWNER_KEY, 'user');
     storage.setItem(PRACTICE_SESSION_STORAGE_KEY, local.payload!);
@@ -221,12 +241,8 @@ describe('cross-device unfinished practice', () => {
     const report = vi.fn();
     mount(storage, cloud.transport, 'user', report);
     await settle();
-    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'conflict' }));
     expect(cloud.records.practice).toEqual(remote);
-    expect(JSON.parse(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)!).currentIndex).toBe(0);
-    window.dispatchEvent(new CustomEvent(PROGRESS_RESOLVE_EVENT, { detail: { id: 'practice', choice: 'local' } }));
-    await settle();
-    expect(JSON.parse(cloud.records.practice.payload!).currentIndex).toBe(0);
+    expect(JSON.parse(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)!)).toMatchObject({ currentIndex: 1, drafts: {} });
     expect(report).toHaveBeenLastCalledWith({ status: 'synced', error: '' });
   });
 
@@ -303,24 +319,54 @@ describe('cross-device unfinished practice', () => {
     expect(report).toHaveBeenLastCalledWith({ status: 'synced', error: '' });
   });
 
-  it('uses deterministic tie breaking and durable tombstones for resets', () => {
+  it('uses deterministic tie breaking and durable tombstones for removed drafts, and uploads a set with no work as it is', () => {
     expect(compareProgress(record(null, 5, 'b'), record(null, 5, 'a'))).toBeGreaterThan(0);
     expect(captureProgress({ practice: record('old', 100) }, {}, 'phone', 50).practice).toEqual(record(null, 101, 'phone'));
     expect(parseProgressRecord('invalid', record(null))).toBeNull();
     expect(parseProgressRecord('practice', record('garbage'))).toBeNull();
     const storage = memoryStorage();
-    applyProgressRecord(storage, 'practice', record(JSON.stringify(practice({ drafts: {}, answers: {}, eliminated: {}, elapsedSeconds: {}, currentIndex: 0 }))));
-    expect(readLocalProgress(storage)).toEqual({});
+    // A set finished, abandoned or freshly drawn holds no work, and goes up as the set it is:
+    // the clear, or the draw, is the change.
+    const blank = practice({ drafts: {}, answers: {}, eliminated: {}, elapsedSeconds: {}, currentIndex: 0, startAt: 40, resetAt: 90 });
+    applyProgressRecord(storage, 'practice', record(JSON.stringify(blank)));
+    const local = readLocalProgress(storage);
+    expect(Object.keys(local)).toEqual(['practice']);
+    expect(JSON.parse(local.practice)).toEqual(blank);
   });
 
   it('does not connect or overwrite local work if its journal could not be saved', () => {
+    // No tab of this browser has kept a journal, or one has and the capture again finds storage full.
+    for (const writer of [null, 'device']) {
+      const storage = memoryStorage();
+      storage.setItem(PRACTICE_SESSION_STORAGE_KEY, JSON.stringify(practice()));
+      if (writer) {
+        storage.setItem(PROGRESS_WRITER_KEY, writer);
+        const set = storage.setItem.bind(storage);
+        vi.spyOn(storage, 'setItem').mockImplementation((key, value) => {
+          if (key.startsWith(PROGRESS_JOURNAL_KEY)) throw new DOMException('full', 'QuotaExceededError');
+          set(key, value);
+        });
+      }
+      const cloud = server({ practice: record(null, 1000) });
+      const listen = vi.fn(cloud.transport.listen);
+      expect(() => connectProgressSync(storage, 'user', { ...cloud.transport, listen }, vi.fn())).toThrow('journal');
+      expect(listen).not.toHaveBeenCalled();
+      expect(JSON.parse(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)!)).toEqual(practice());
+    }
+  });
+
+  it('captures a journal left behind this browser’s drafts again before it connects', () => {
+    // A capture failed while storage was full, or a tab of an older release rewrote the journal.
     const storage = memoryStorage();
+    storage.setItem(PROGRESS_WRITER_KEY, 'device');
     storage.setItem(PRACTICE_SESSION_STORAGE_KEY, JSON.stringify(practice()));
-    const cloud = server({ practice: record(null, 1000) });
+    const cloud = server();
     const listen = vi.fn(cloud.transport.listen);
-    expect(() => connectProgressSync(storage, 'user', { ...cloud.transport, listen }, vi.fn())).toThrow('journal');
-    expect(listen).not.toHaveBeenCalled();
-    expect(JSON.parse(storage.getItem(PRACTICE_SESSION_STORAGE_KEY)!)).toEqual(practice());
+    cleanups.push(connectProgressSync(storage, 'user', { ...cloud.transport, listen }, vi.fn()));
+    expect(listen).toHaveBeenCalledTimes(1);
+    const captured = readProgressJournal(storage, 'user').practice;
+    expect(captured.writer).toBe('device');
+    expect(JSON.parse(captured.payload!)).toEqual(practice());
   });
 
   it('rolls an unsuccessful account switch back without associating old drafts with the new account', () => {

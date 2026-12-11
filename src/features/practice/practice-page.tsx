@@ -33,11 +33,14 @@ import {
   displayPracticeQuestion,
   hasPracticeAnswers,
   hasPracticeProgress,
+  isClearedPracticeSet,
   isDefaultPracticeSettings,
+  latestPracticeStamp,
   movePracticeTo,
   parsePracticeSession,
   PRACTICE_PATH,
   PRACTICE_SESSION_STORAGE_KEY,
+  redoPracticeSet,
   resetPracticeAnswers,
   resolvePracticePool,
   selectPracticeOption,
@@ -48,12 +51,19 @@ import {
   type PracticeSettings,
 } from './practice-session';
 import { readEntryTag, readReloadedDepth, writeEntryTag } from './practice-history';
-import { keepPracticeResult, readKeptPracticeResult } from './practice-result-memory';
+import {
+  isReopenedPracticeSet,
+  keepPracticeResult,
+  keepReopenedPracticeSet,
+  readKeptPracticeResult,
+} from './practice-result-memory';
 import { createRecordablePracticeResult, dailyActivityRecord } from './daily-practice-recording';
 import { createDefaultPracticeDrawStore } from './default-practice-draw';
 import { PracticeSetup } from './practice-setup';
 import styles from './practice-page.module.css';
 import { notifyProgressChanged } from '@/lib/progress-events';
+import { stampNewPracticeSet } from '@/lib/progress-sync';
+import { readChangeStamp } from './change-stamps';
 
 type Query = Record<string, number | string>;
 type SessionChange =
@@ -82,6 +92,24 @@ function parseQuestionNumber(value: string | string[] | undefined, total: number
 function scrollToTop() {
   // 'instant' overrides the global smooth scrolling for a whole-page jump.
   window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+/**
+ * The set an address of the page shows: none for a set kept cleared (finished, abandoned or put
+ * away for a new draw, here or on another device, see isClearedPracticeSet), as when the set was
+ * gone. Except while this tab holds its own result of that set: Back from the result shows the
+ * blank set, and Forward the result again. So too, until the set is cleared again, for the set a
+ * load of the result's address showed blank, and for the set whose result went when it was
+ * answered again, here, in another tab or on another device, even once that is undone
+ * (isReopenedPracticeSet).
+ */
+function shownSet(session: PracticeSession | null, result: PracticeResult | null) {
+  return session &&
+    isClearedPracticeSet(session) &&
+    result?.session.id !== session.id &&
+    !isReopenedPracticeSet(session)
+    ? null
+    : session;
 }
 
 /**
@@ -188,8 +216,9 @@ export function PracticePage() {
         function landed() {
           window.clearTimeout(timeout);
           // The set's first entry shows whatever is current by now, which a
-          // later change from another tab may have replaced.
-          const current = sessionRef.current;
+          // later change from another tab may have replaced. Every way out of
+          // a set has dropped its result.
+          const current = shownSet(sessionRef.current, null);
           void routeTo(
             'replace',
             current ? { q: current.currentIndex + 1 } : undefined,
@@ -250,38 +279,74 @@ export function PracticePage() {
   // Only one set exists at a time: another tab's write replaces this tab's copy.
   useEffect(() => {
     if (!restored) return;
+    /** Leaves the set, as when it is gone, for the setup: `next` is the set kept, none or cleared. */
+    function leave(next: PracticeSession | null) {
+      timer.take();
+      lastWritten.current = next ? JSON.stringify(next) : null;
+      commitSession(next);
+      setSubject(null);
+      setResult(null);
+      setResultShown(false);
+      leaveSetHistory(undefined);
+    }
     function adopt(event: StorageEvent) {
       if (event.key !== null && event.key !== PRACTICE_SESSION_STORAGE_KEY) return;
       const raw = event.key === null ? null : event.newValue;
       const incoming = parsePracticeSession(raw);
       const current = sessionRef.current;
+      // Gone, or another set in its place: no longer the set reopened without its result.
+      if (incoming?.id !== current?.id) keepReopenedPracticeSet(null);
       if (!incoming) {
-        if (!current) return;
-        timer.take();
-        lastWritten.current = null;
-        commitSession(null);
-        setSubject(null);
-        setResult(null);
-        setResultShown(false);
-        leaveSetHistory(undefined);
+        if (current) leave(null);
         return;
       }
-      if (current?.id === incoming.id) {
+      const held = current?.id === incoming.id ? current : null;
+      // A tab showing the result of the set, which it finished itself, keeps showing it.
+      const showsResult = Boolean(held && result && resultShown);
+      // Finished, abandoned or redrawn in another tab or on another device (kept cleared, see
+      // isClearedPracticeSet), after anything this tab held of it: this tab leaves it as when the
+      // set is gone.
+      if (
+        isClearedPracticeSet(incoming) &&
+        !(held && readChangeStamp(incoming.resetAt) <= readChangeStamp(held.resetAt)) &&
+        !showsResult
+      ) {
+        if (current) {
+          leave(incoming);
+        } else {
+          lastWritten.current = JSON.stringify(incoming);
+          commitSession(incoming);
+        }
+        return;
+      }
+      // Redone there (重做) after anything this tab held of it: started again, so shown from its
+      // open question like a set drawn there, not as this tab's question emptied in place. Only a
+      // redo gives the start the stamp of the clear (redoPracticeSet; a merge keeps both while the
+      // redo is the last clear): a start merely later than this tab's copy, as when an old-release
+      // tab dropped the stamps from it, is no redo.
+      const restarted =
+        held !== null &&
+        !showsResult &&
+        readChangeStamp(incoming.resetAt) === readChangeStamp(incoming.startAt) &&
+        readChangeStamp(incoming.startAt) > latestPracticeStamp(held);
+      if (held && !restarted) {
         // Same set: take its answers, keep this tab on its own question.
-        const merged = { ...incoming, currentIndex: choosingRef.current ? incoming.currentIndex : current.currentIndex };
+        const merged = { ...incoming, currentIndex: choosingRef.current ? incoming.currentIndex : held.currentIndex };
         const pending = timer.peek();
         if (pending) {
           // Two visible windows on one question count its time once.
           timer.discount(
             pending.questionId,
             (incoming.elapsedSeconds[pending.questionId] ?? 0) -
-              (current.elapsedSeconds[pending.questionId] ?? 0),
+              (held.elapsedSeconds[pending.questionId] ?? 0),
           );
         }
         lastWritten.current = JSON.stringify(merged);
         commitSession(merged);
         if (result && hasPracticeAnswers(incoming)) {
-          // Answered again elsewhere: the old result's 重做 must not wipe that.
+          // Answered again elsewhere: the old result's 重做 must not wipe that. The set stays
+          // shown as with the result, even once that is undone there (shownSet).
+          keepReopenedPracticeSet(merged);
           setResult(null);
           setResultShown(false);
           if (router.query.view === 'result') {
@@ -290,6 +355,7 @@ export function PracticePage() {
         }
         return;
       }
+      // Another set, or this one started again.
       timer.take();
       lastWritten.current = JSON.stringify(incoming);
       commitSession(incoming);
@@ -306,6 +372,7 @@ export function PracticePage() {
     leaveSetHistory,
     restored,
     result,
+    resultShown,
     routeTo,
     router.query.view,
     timer,
@@ -351,8 +418,11 @@ export function PracticePage() {
     syncedPath.current = router.asPath;
     // Our own route changes already match the state; routeTo tags them.
     if (ownNavigations.current > 0) return;
-    const current = sessionRef.current;
     const { q, view, subject: chosen, category, from, to } = router.query;
+    // A load of the result's address lands on the set kept cleared all the same (see below), and
+    // the page goes on showing that set for the rest of this load, as with its result (shownSet).
+    if (firstVisit && view === 'result' && !result) keepReopenedPracticeSet(sessionRef.current);
+    const current = shownSet(sessionRef.current, result);
     if (!current || (q === undefined && view === undefined)) {
       // No set, nothing to rewind. Never count here: an own replace whose
       // promise settled before this effect ran also arrives untagged.
@@ -516,7 +586,8 @@ export function PracticePage() {
     clearResult();
     const draw = drawPracticeSet(subject);
     if (draw.isDefault) defaultDraws.record(subject, draw.session.questionIds);
-    commitSession(draw.session);
+    // Stamped after the set it replaces here, whatever the clocks say.
+    commitSession(stampNewPracticeSet(draw.session));
     trackPractice('practice_start', quizPracticeMode(), subject);
     // The setup entry becomes the set's first: Back from question 1 leaves the page.
     navigate('replace', { q: 1 }, 0);
@@ -550,9 +621,15 @@ export function PracticePage() {
     navigate('push', { q: next + 1 }, depth.current + 1);
   }
 
-  /** Answering again after going Back from a result starts over, so that result goes. */
+  /**
+   * Answering again after going Back from a result starts over, so that result goes. The set
+   * stays shown as with the result, even once the change is undone (shownSet).
+   */
   function changeAnswers(change: (current: PracticeSession) => PracticeSession) {
-    if (result) clearResult();
+    if (result) {
+      keepReopenedPracticeSet(sessionRef.current);
+      clearResult();
+    }
     commitSession((current) => (current ? change(current) : current));
   }
 
@@ -631,7 +708,9 @@ export function PracticePage() {
     timer.take();
     setSubject(null);
     clearResult();
-    commitSession(null);
+    // Kept cleared, not removed: the clear goes up as a change of every question, so another
+    // device's answers from before it do not come back (resetPracticeAnswers).
+    commitSession(resetPracticeAnswers(current));
     leaveSetHistory(undefined);
     scrollToTop();
   }
@@ -647,18 +726,21 @@ export function PracticePage() {
     }
     timer.take();
     clearResult();
-    commitSession(resetPracticeAnswers(current));
+    commitSession(redoPracticeSet(current));
     trackPractice('practice_start', quizPracticeMode(current.reviewSource), current.subject);
     navigate('replace', { q: 1 }, depth.current);
   }
 
   function newDraw() {
     const current = sessionRef.current;
-    if (current && hasPracticeAnswers(current) && !confirmDiscard()) return;
+    const answered = Boolean(current && hasPracticeAnswers(current));
+    if (answered && !confirmDiscard()) return;
     timer.take();
     setSubject(null);
     clearResult();
-    commitSession(null);
+    // A set with answers is kept cleared, as 放棄 keeps it. One without (finished already) stays
+    // as it is: clearing it again would also clear another device's answers made since.
+    if (current && answered) commitSession(resetPracticeAnswers(current));
     leaveSetHistory(undefined);
     scrollToTop();
   }
@@ -686,7 +768,7 @@ export function PracticePage() {
         onStart={startPractice}
         onMakePaper={makePaper}
         onPaperDownloaded={paperDownloaded}
-        resume={session && (hasPracticeProgress(session) || session.currentIndex > 0) ? {
+        resume={session && !isClearedPracticeSet(session) && (hasPracticeProgress(session) || session.currentIndex > 0) ? {
           subject: session.subject,
           index: session.currentIndex + 1,
           total: session.questionIds.length,

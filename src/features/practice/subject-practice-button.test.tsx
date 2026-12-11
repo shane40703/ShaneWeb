@@ -76,6 +76,17 @@ describe('SubjectPracticeButton', () => {
     expect(JSON.parse(localStorage.getItem(PRACTICE_SESSION_STORAGE_KEY)!)).toMatchObject({ reviewSource: 'difficult', drafts: {}, answers: {} });
   });
 
+  it('stamps the new set after the set it replaces, whatever the clocks say', async () => {
+    // The set here was started on a device whose clock runs ten minutes ahead.
+    const ahead = Date.now() + 10 * 60_000;
+    localStorage.setItem(PRACTICE_SESSION_STORAGE_KEY, JSON.stringify({ ...createPracticeSessionFromQuestions([question], 'law', false), startAt: ahead }));
+    renderButton();
+    await openSettings();
+    fireEvent.click(screen.getByRole('button', { name: /^開始練習/ }));
+    await waitFor(() => expect(mocks.push).toHaveBeenCalledWith('/practice/quiz?q=1'));
+    expect(parsePracticeSession(localStorage.getItem(PRACTICE_SESSION_STORAGE_KEY))).toMatchObject({ reviewSource: 'difficult', startAt: ahead + 1 });
+  });
+
   it.each([
     ['difficult', 'difficult_retry'],
     ['wrong', 'wrong_retry'],

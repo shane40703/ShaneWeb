@@ -10,6 +10,7 @@ import type { Question, QuizAttempt, SubjectId } from '@/lib/types';
 import { MISSING_QUESTION_IMAGE_NOTICE } from '@/lib/question-completeness';
 import { getSubject, years } from '@/question-bank/catalog';
 import { analysisCategoryCatalog } from '@/question-bank/schema';
+import { isChangeStamp, nextChangeStamp, readChangeStamp } from './change-stamps';
 import { practiceQuizPage } from './practice-pages';
 
 export const PRACTICE_PATH = practiceQuizPage.href;
@@ -271,6 +272,22 @@ export interface PracticeSession {
   currentIndex: number;
   /** A whole-subject review uses the same quiz as daily practice. */
   reviewSource?: 'difficult' | 'wrong';
+  /**
+   * Change stamps (see nextChangeStamp), which a merge of two devices' copies goes by. startAt:
+   * when the set was started, drawn or redone (重做). Time and moving to another question never
+   * stamp.
+   */
+  startAt?: number;
+  /**
+   * When each question's answer, selection or strike-outs last changed, where that was after
+   * resetAt: a question's last change is the later of the two.
+   */
+  changedAt?: Record<string, number>;
+  /**
+   * When the set was last cleared (resetPracticeAnswers): finished, abandoned, put away with its
+   * answers for a new draw, or redone (完成練習, 放棄, 開始新題組, 重做).
+   */
+  resetAt?: number;
 }
 
 /** All playable questions of this subject, once each and across every year. */
@@ -291,12 +308,16 @@ function createSessionId(random: () => number) {
 /**
  * A new set of exactly these questions, in this order: what 再做一次 in 歷屆試題作答履歷 starts.
  * The range and category describe the questions: a category shared by all of them, else 全部.
+ * Its start is stamped `now` (startAt): of two devices' different sets, a merge keeps the one
+ * worked on last, and a set with no work yet counts from its start. A page that starts it in place
+ * of this browser's set stamps it after that set too (stampNewPracticeSet), whatever the clocks say.
  */
 export function createPracticeSessionFromQuestions(
   questions: readonly Question[],
   subject: SubjectId,
   shuffleOptions: boolean,
   random: () => number = Math.random,
+  now = Date.now(),
 ): PracticeSession {
   const questionYears = questions.map((question) => question.year);
   const [first, ...rest] = questions;
@@ -326,6 +347,7 @@ export function createPracticeSessionFromQuestions(
     eliminated: {},
     elapsedSeconds: {},
     currentIndex: 0,
+    startAt: nextChangeStamp(undefined, now),
   };
 }
 
@@ -338,10 +360,11 @@ export function createPracticeSession(
   subject: SubjectId,
   shuffleOptions: boolean,
   random: () => number = Math.random,
+  now = Date.now(),
 ): PracticeSession {
   const picked = pickRandomItems(pool.candidates, pool.count, random);
   return {
-    ...createPracticeSessionFromQuestions(picked, subject, shuffleOptions, random),
+    ...createPracticeSessionFromQuestions(picked, subject, shuffleOptions, random, now),
     rangeStart: pool.rangeStart,
     rangeEnd: pool.rangeEnd,
     category: pool.category,
@@ -392,17 +415,38 @@ function isOpenQuestion(session: PracticeSession, questionId: string) {
   return session.questionIds.includes(questionId) && !session.answers[questionId];
 }
 
+/** The latest change stamp the set holds (see nextChangeStamp); 0 when it holds none. */
+export function latestPracticeStamp(session: PracticeSession) {
+  return Math.max(
+    readChangeStamp(session.startAt),
+    readChangeStamp(session.resetAt),
+    ...Object.values(session.changedAt ?? {}).map(readChangeStamp),
+  );
+}
+
+/** A change stamp later than every stamp the set holds (see nextChangeStamp). */
+function nextPracticeStamp(session: PracticeSession, now: number) {
+  return nextChangeStamp(latestPracticeStamp(session), now);
+}
+
+/** The stamp of a change to one question's answer, selection or strike-outs. */
+function stampQuestion(session: PracticeSession, questionId: string, now: number) {
+  const at = nextPracticeStamp(session, now);
+  return { changedAt: { ...session.changedAt, [questionId]: at } };
+}
+
 export function selectPracticeOption(
   session: PracticeSession,
   questionId: string,
   selected: number | undefined,
+  now = Date.now(),
 ) {
   if (!isOpenQuestion(session, questionId) || session.drafts[questionId] === selected)
     return session;
   const drafts = { ...session.drafts };
   if (selected === undefined) delete drafts[questionId];
   else drafts[questionId] = selected;
-  return { ...session, drafts };
+  return { ...session, drafts, ...stampQuestion(session, questionId, now) };
 }
 
 export function togglePracticeElimination(
@@ -410,6 +454,7 @@ export function togglePracticeElimination(
   questionId: string,
   option: number,
   clearSelected = false,
+  now = Date.now(),
 ) {
   if (!isOpenQuestion(session, questionId) || (session.drafts[questionId] === option && !clearSelected))
     return session;
@@ -420,18 +465,20 @@ export function togglePracticeElimination(
   const eliminated = { ...session.eliminated };
   if (next.length) eliminated[questionId] = next;
   else delete eliminated[questionId];
+  const stamps = stampQuestion(session, questionId, now);
   if (clearSelected && session.drafts[questionId] === option) {
     const drafts = { ...session.drafts };
     delete drafts[questionId];
-    return { ...session, drafts, eliminated };
+    return { ...session, drafts, eliminated, ...stamps };
   }
-  return { ...session, eliminated };
+  return { ...session, eliminated, ...stamps };
 }
 
 /** Grades the draft against the displayed (reordered) question and locks it. */
 export function confirmPracticeAnswer(
   session: PracticeSession,
   displayedQuestion: Pick<Question, 'id' | 'answerKey'>,
+  now = Date.now(),
 ) {
   const questionId = displayedQuestion.id;
   const selected = session.drafts[questionId];
@@ -445,6 +492,7 @@ export function confirmPracticeAnswer(
       ...session.answers,
       [questionId]: { selected, correct: isQuestionCorrect(displayedQuestion, selected) },
     },
+    ...stampQuestion(session, questionId, now),
   };
 }
 
@@ -535,16 +583,41 @@ export function movePracticeTo(session: PracticeSession, index: number) {
   return next === session.currentIndex ? session : { ...session, currentIndex: next };
 }
 
-/** The same questions and option order, with every trace of the attempt removed. */
-export function resetPracticeAnswers(session: PracticeSession): PracticeSession {
-  return {
+/**
+ * The same questions and option order, with every trace of the attempt removed: what 完成練習 and
+ * 放棄 leave, and 開始新題組 of a set with answers. Clearing is a change of every question, stamped
+ * as one (resetAt, which stands for each question's own stamp from before it): in a merge, what
+ * another device did before it does not come back, and what it did after it stays. The set's start
+ * stays: a set kept cleared, with no work, counts as worked on when it was started.
+ */
+export function resetPracticeAnswers(session: PracticeSession, now = Date.now()): PracticeSession {
+  const cleared: PracticeSession = {
     ...session,
     answers: {},
     drafts: {},
     eliminated: {},
     elapsedSeconds: {},
     currentIndex: 0,
+    resetAt: nextPracticeStamp(session, now),
   };
+  delete cleared.changedAt;
+  return cleared;
+}
+
+/** 重做: the set cleared as resetPracticeAnswers clears it, and started again then (startAt). */
+export function redoPracticeSet(session: PracticeSession, now = Date.now()): PracticeSession {
+  const cleared = resetPracticeAnswers(session, now);
+  return { ...cleared, startAt: cleared.resetAt };
+}
+
+/**
+ * A set finished, abandoned or put away for a new draw (完成練習, 放棄, 開始新題組), here or on
+ * another device: cleared after it was last started, and holding no answer, selection or
+ * strike-out now, though some may have been made and undone since. Not a set redone (重做), which
+ * starts again as it is cleared.
+ */
+export function isClearedPracticeSet(session: PracticeSession) {
+  return !hasPracticeAnswers(session) && readChangeStamp(session.resetAt) > readChangeStamp(session.startAt);
 }
 
 export function hasPracticeProgress(session: PracticeSession) {
@@ -804,6 +877,13 @@ export function parsePracticeSession(raw: string | null): PracticeSession | null
   for (const [questionId, seconds] of recordEntries(value.elapsedSeconds)) {
     if (known.has(questionId) && isIndex(seconds)) elapsedSeconds[questionId] = seconds;
   }
+  // Change stamps: one that does not parse is dropped, and a merge counts it as 0. A question's
+  // own stamp at or before the set's last clear is dropped too: the clear is its later change.
+  const resetAt = readChangeStamp(value.resetAt);
+  const changedAt: Record<string, number> = {};
+  for (const [questionId, stamp] of recordEntries(value.changedAt)) {
+    if (known.has(questionId) && isChangeStamp(stamp) && stamp > resetAt) changedAt[questionId] = stamp;
+  }
   const yearOf = (year: unknown, fallback: number) =>
     Number.isInteger(year) && years.includes(year as number)
       ? (year as number)
@@ -832,5 +912,8 @@ export function parsePracticeSession(raw: string | null): PracticeSession | null
     ...(value.reviewSource === 'difficult' || value.reviewSource === 'wrong'
       ? { reviewSource: value.reviewSource }
       : {}),
+    ...(readChangeStamp(value.startAt) > 0 ? { startAt: value.startAt as number } : {}),
+    ...(Object.keys(changedAt).length ? { changedAt } : {}),
+    ...(resetAt > 0 ? { resetAt } : {}),
   };
 }

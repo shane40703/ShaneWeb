@@ -209,12 +209,15 @@ describe('the real bank survives the split', () => {
       ).toEqual(ids);
       const sample = real.slice(0, 30);
       const noRandom = () => 0.42;
+      // Started at the same moment too: a new set is stamped with when it started.
+      const startedAt = Date.parse('2026-12-10T00:00:00Z');
       const session = (list: readonly Question[]) => {
         const drawn = createPracticeSessionFromQuestions(
           list,
           subject.id,
           true,
           noRandom,
+          startedAt,
         );
         return { ...drawn, id: '' };
       };

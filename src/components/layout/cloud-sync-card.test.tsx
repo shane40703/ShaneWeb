@@ -13,9 +13,7 @@ const mocks = vi.hoisted(() => ({
     status: 'signed-out' as CloudStatus,
     error: '',
     pausedUntil: null as number | null,
-    progressConflicts: [] as { id: string; localUpdatedAt: number; remoteUpdatedAt: number; cleared?: 'local' | 'remote' }[],
     syncProgressNow: vi.fn(),
-    resolveProgressConflict: vi.fn(),
     signIn: vi.fn(async () => undefined),
     signOut: vi.fn(async () => undefined),
   },
@@ -49,11 +47,10 @@ async function openCard(name: string) {
 }
 
 beforeEach(() => {
-  setCloud({ user: null, status: 'signed-out', error: '', pausedUntil: null, progressConflicts: [] });
+  setCloud({ user: null, status: 'signed-out', error: '', pausedUntil: null });
   mocks.cloud.signIn.mockClear();
   mocks.cloud.signOut.mockClear();
   mocks.cloud.syncProgressNow.mockClear();
-  mocks.cloud.resolveProgressConflict.mockClear();
   mocks.state.attempts = [{ id: 'one' }, { id: 'two' }] as QuizAttempt[];
   mocks.state.notes = { 'law-114-01': '筆記' };
   mocks.state.noteImages = {};
@@ -235,27 +232,24 @@ describe('CloudSyncCard signed in', () => {
     expect(mocks.cloud.syncProgressNow).toHaveBeenCalledOnce();
   });
 
-  it('asks which progress to retain when devices conflict', async () => {
-    setCloud({ status: 'error', error: '本機與雲端都有不同進度，請選擇要保留哪一份。',
-      progressConflicts: [{ id: 'practice', localUpdatedAt: 1000, remoteUpdatedAt: 2000 }] });
-    const { user, card } = await openCard('林建築，作答進度衝突');
-    expect(card).toHaveTextContent('每日抽題練習在本機與雲端都有不同進度，請選擇保留哪一份：');
-    expect(card).toHaveTextContent('選擇後另一份進度會被取代');
-    expect(within(card).getByRole('button', { name: '立即同步作答進度' })).toBeDisabled();
-    await user.click(within(card).getByRole('button', { name: '保留本機進度' }));
-    expect(mocks.cloud.resolveProgressConflict).toHaveBeenCalledWith('practice', 'local');
+  it('never asks which progress to keep while progress waits, and leaves 立即同步 open', async () => {
+    setCloud({ status: 'pending' });
+    const { user, card } = await openCard('林建築，作答進度待同步');
+    expect(within(card).queryByRole('button', { name: /保留/ })).toBeNull();
+    expect(card).not.toHaveTextContent('請選擇');
+    expect(card).not.toHaveTextContent('衝突');
+    await user.click(within(card).getByRole('button', { name: '立即同步作答進度' }));
+    expect(mocks.cloud.syncProgressNow).toHaveBeenCalledOnce();
   });
 
-  it('says which side was finished or cleared instead of both having progress', async () => {
-    setCloud({ status: 'error', error: '本機與雲端的進度不同，請選擇要保留哪一份。', progressConflicts: [
-      { id: 'paper-law-114', localUpdatedAt: 2000, remoteUpdatedAt: 1000, cleared: 'local' },
-      { id: 'practice', localUpdatedAt: 1000, remoteUpdatedAt: 2000, cleared: 'remote' },
-    ] });
-    const { card } = await openCard('林建築，作答進度衝突');
-    expect(card).toHaveTextContent('本機與雲端的進度不同，請選擇要保留哪一份。');
-    expect(card).toHaveTextContent('paper-law-114在本機已完成或清除，雲端還有進度，請選擇保留哪一份：');
-    expect(card).toHaveTextContent('每日抽題練習在雲端已完成或清除，本機還有進度，請選擇保留哪一份：');
-    expect(card).not.toHaveTextContent('都有不同進度');
+  it('says only that a sync failed, never which side to keep, and leaves 立即同步 open', async () => {
+    setCloud({ status: 'error', error: '未完成作答暫時無法同步，進度仍保存在本機，稍後會自動再試。' });
+    const { card } = await openCard('林建築，同步失敗');
+    expect(within(card).getByRole('alert')).toHaveTextContent('未完成作答暫時無法同步');
+    expect(within(card).queryByRole('button', { name: /保留/ })).toBeNull();
+    expect(card).not.toHaveTextContent('請選擇');
+    expect(card).not.toHaveTextContent('衝突');
+    expect(within(card).getByRole('button', { name: '立即同步作答進度' })).toBeEnabled();
   });
 
   it('reports a failed sync with its reason inside the card', async () => {

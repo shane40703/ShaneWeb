@@ -6,6 +6,7 @@ import { getFirebaseServices } from '@/lib/firebase-client';
 import { firestoreErrorCode } from '@/lib/firestore-error-code';
 import { listenRetryDelay } from '@/lib/listen-retry';
 import { PROGRESS_SYNC_NOW_EVENT } from '@/lib/progress-events';
+import { PROGRESS_WRITER_KEY } from '@/lib/progress-sync';
 import { listenCloudProgress, writeCloudProgress } from '@/lib/progress-sync-api';
 import { connectProgressSync, RESET_SKEW_RETRY_MS, RESET_SKEW_WINDOW_MS, trackLocalProgress, type ProgressSyncState } from '@/lib/progress-sync-client';
 
@@ -63,10 +64,10 @@ export function ProgressSyncBridge({ userId, onStatus }: {
   const lastState = useRef<ProgressSyncState>({ status: 'idle', error: '' });
   useEffect(() => {
     try {
-      let writer = localStorage.getItem('shaneweb:progress-writer');
+      let writer = localStorage.getItem(PROGRESS_WRITER_KEY);
       if (!writer) {
         writer = crypto.randomUUID();
-        localStorage.setItem('shaneweb:progress-writer', writer);
+        localStorage.setItem(PROGRESS_WRITER_KEY, writer);
       }
       return trackLocalProgress(localStorage, writer);
     } catch { /* Local storage failures are reported by the practice pages. */ }
@@ -106,8 +107,7 @@ export function ProgressSyncBridge({ userId, onStatus }: {
       if (!active) return;
       clearTimeout(pauseTimer);
       const until = Math.max(pauses.current.reads, pauses.current.writes);
-      // A conflict needs a choice whatever the budget.
-      if (until > Date.now() && lastState.current.status !== 'conflict') {
+      if (until > Date.now()) {
         onStatus({ status: 'paused', error: '', pausedUntil: until });
         pauseTimer = setTimeout(publish, Math.min(2 ** 31 - 1, until - Date.now() + PAUSE_GRACE_MS));
       } else {

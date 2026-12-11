@@ -1,9 +1,11 @@
 import {
+  isHandedIn,
   paperProgressScope,
   parseStoredQuizProgress,
   quizProgressReducer,
   type QuizProgressByQuestion,
 } from './mock-exam-progress';
+import { isChangeStamp, nextChangeStamp, readChangeStamp } from './change-stamps';
 import { calculateScore, createAttempt, getSubjectScoreConfig } from '@/lib/study';
 import type { Question, QuizAttempt, SubjectId } from '@/lib/types';
 import { subjects } from '@/question-bank/catalog';
@@ -122,18 +124,21 @@ export function mockExamQuestionId(subject: SubjectId, year: number, number: num
   return `${subject}-${year}-${String(number).padStart(2, '0')}`;
 }
 
+/** A draft to go on with: an entry 交卷 did not empty (see handInMockExamDraft). */
 export function hasMockExamDraft(progress: QuizProgressByQuestion) {
-  return Object.keys(progress).length > 0;
+  return Object.values(progress).some((item) => item !== undefined && !isHandedIn(item));
 }
 
 /**
  * A draft someone has worked on: an answer or a struck-out option. The original
  * 歷屆試題討論版 opened a draft just by showing a question, so merely reading a paper there
- * does not make it a paper in progress.
+ * does not make it a paper in progress. An entry 交卷 emptied holds neither.
  */
 export function isMockExamStarted(progress: QuizProgressByQuestion) {
   return Object.values(progress).some(
-    (item) => item?.selected !== undefined || Boolean(item?.eliminatedOptions?.length),
+    (item) =>
+      !isHandedIn(item) &&
+      (item?.selected !== undefined || Boolean(item?.eliminatedOptions?.length)),
   );
 }
 
@@ -220,7 +225,85 @@ export function startMockExamDraft(
   );
 }
 
-/** Adds counted seconds to a question, opening it first when needed. */
+/**
+ * The draft as 交卷 leaves it: every question of the paper (`questionIds`) and every entry held,
+ * emptied and marked handed in (handedIn), stamped as one change after every stamp the draft
+ * holds. Kept, not removed, so the 交卷 goes up as the change it is: in a merge with another
+ * device's copy an answer made before it does not come back, and one made after it stays. An
+ * emptied entry keeps only its stamp and the mark, with no time and no start.
+ */
+export function handInMockExamDraft(
+  progress: QuizProgressByQuestion,
+  questionIds: readonly string[],
+  now = Date.now(),
+): QuizProgressByQuestion {
+  const ids = [...new Set([...questionIds, ...Object.keys(progress)])];
+  const workAt = nextChangeStamp(
+    Math.max(0, ...ids.map((id) => readChangeStamp(progress[id]?.workAt))),
+    now,
+  );
+  return Object.fromEntries(
+    ids.map((id) => [id, { elapsedSeconds: 0, startedAt: '', workAt, handedIn: true as const }]),
+  );
+}
+
+/** When the paper was last handed in, as its draft tells (handInMockExamDraft); 0 when it does not. */
+export function mockExamHandedInAt(progress: QuizProgressByQuestion) {
+  return Math.max(
+    0,
+    ...Object.values(progress).map((item) => (isHandedIn(item) ? readChangeStamp(item?.workAt) : 0)),
+  );
+}
+
+/**
+ * A new draft of a paper over its old one (`previous`), for 開始作答, 重新開始 and 再做一次: the
+ * first of `questionIds`, the paper's questions, counted as opened, as startMockExamDraft gives
+ * it. When the old draft holds answers or strike-outs, clearing them is one change: every
+ * question of the paper and of the old draft is cleared, stamped workAt after every stamp the old
+ * draft holds, so in a merge with another device's copy an answer made before it does not come
+ * back and one made after it stays. With nothing to clear nothing new is stamped, but the new
+ * draft follows the paper's last 交卷: every question is stamped just after it, without the mark,
+ * unless its own stamp is later (another device's answer made before that later change does not
+ * come back either). So in a merge another device's answers made before the 交卷 stay gone, those
+ * made after it stay, and the new draft is not taken for the attempt handed in. The 交卷 is read
+ * from the entries it marked, or, for one by a release that left no draft, from `clearedAt`: the
+ * version of the copy it left in this browser's sync journal (readMockExamClearedAt). Cleared
+ * questions hold no answer, time or visit.
+ */
+export function restartMockExamDraft(
+  previous: QuizProgressByQuestion,
+  questionIds: readonly string[],
+  clearedAt?: number,
+  startedAt = new Date().toISOString(),
+  now = Date.now(),
+): QuizProgressByQuestion {
+  const [first] = questionIds;
+  if (!first) return {};
+  const cleared = (workAt: number) => ({ elapsedSeconds: 0, startedAt, workAt });
+  const ids = [...new Set([...questionIds, ...Object.keys(previous)])];
+  const handedInAt = Math.max(readChangeStamp(clearedAt), mockExamHandedInAt(previous));
+  if (isMockExamStarted(previous)) {
+    const workAt = nextChangeStamp(
+      Math.max(handedInAt, ...ids.map((id) => readChangeStamp(previous[id]?.workAt))),
+      now,
+    );
+    return Object.fromEntries(ids.map((id) => [id, cleared(workAt)]));
+  }
+  // Just after the 交卷, or 0 without one: a question keeps the later of that and its own stamp.
+  const after = handedInAt ? nextChangeStamp(handedInAt, 0) : 0;
+  const stamped = ids.flatMap((id) => {
+    const own = previous[id]?.workAt;
+    return isChangeStamp(own) || after
+      ? [[id, cleared(Math.max(readChangeStamp(own), after))] as const]
+      : [];
+  });
+  return { ...startMockExamDraft(first, startedAt), ...Object.fromEntries(stamped) };
+}
+
+/**
+ * Adds counted seconds to a question, opening it first when needed: an entry 交卷 emptied
+ * counts as none, and opens afresh with its stamp (quizProgressReducer).
+ */
 export function addMockExamTime(
   progress: QuizProgressByQuestion,
   questionId: string,
@@ -228,7 +311,11 @@ export function addMockExamTime(
   startedAt = new Date().toISOString(),
 ): QuizProgressByQuestion {
   if (seconds <= 0) return progress;
-  const current = progress[questionId] ?? { elapsedSeconds: 0, startedAt };
+  const current = quizProgressReducer(progress, {
+    type: 'visit-question',
+    questionId,
+    startedAt,
+  })[questionId]!;
   return {
     ...progress,
     [questionId]: {
@@ -239,14 +326,25 @@ export function addMockExamTime(
   };
 }
 
-/** Stamps the question just changed, so drafts list the paper worked on last first. */
+/**
+ * Stamps the question whose answer or strike-outs just changed: updatedAt, so drafts list the
+ * paper worked on last first, and workAt, the change stamp that lets the later change of the
+ * question win when two devices' copies of the paper are merged. It follows the question's own
+ * previous stamp, which the reducer kept. Time and visits never come here.
+ */
 export function touchMockExamQuestion(
   progress: QuizProgressByQuestion,
   questionId: string,
   updatedAt = new Date().toISOString(),
+  now = Date.now(),
 ): QuizProgressByQuestion {
   const current = progress[questionId];
-  return current ? { ...progress, [questionId]: { ...current, updatedAt } } : progress;
+  return current
+    ? {
+        ...progress,
+        [questionId]: { ...current, updatedAt, workAt: nextChangeStamp(current.workAt, now) },
+      }
+    : progress;
 }
 
 /** The same record the original 歷屆試題討論版 saved: answers, time and the official scoring rules. */
@@ -254,14 +352,19 @@ export function createMockExamAttempt(
   questions: readonly Question[],
   progress: QuizProgressByQuestion,
 ) {
+  // An entry 交卷 emptied is of an attempt handed in before, not of this one.
+  const open = (id: string) => {
+    const item = progress[id];
+    return item && !isHandedIn(item) ? item : undefined;
+  };
   const answers = Object.fromEntries(
     questions.flatMap((question) => {
-      const selected = progress[question.id]?.selected;
+      const selected = open(question.id)?.selected;
       return selected === undefined ? [] : [[question.id, selected] as const];
     }),
   );
   const visited = questions.flatMap((question) => {
-    const item = progress[question.id];
+    const item = open(question.id);
     return item ? [item] : [];
   });
   const now = new Date().toISOString();

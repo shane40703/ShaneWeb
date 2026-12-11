@@ -169,7 +169,10 @@ it('sends with each upload the server version it was built on', async () => {
   });
 });
 
-it('does not overwrite either version when the server answers with a newer one that conflicts with a local draft', async () => {
+it('takes, without asking, the 交卷 the server answers with over a local draft changed before it', async () => {
+  // The account's own draft, not a guest's joining it at this browser's first sign-in: a clear in
+  // the account's cloud is of none of those, which stay whole over it.
+  localStorage.setItem('shaneweb:progress-owner', 'alice');
   localStorage.setItem('shaneweb:quiz-progress', draft);
   const newer = {
     version: 1,
@@ -180,17 +183,45 @@ it('does not overwrite either version when the server answers with a newer one t
   const { onStatus } = await mount('alice');
   await answerRead();
   await act(() => cloud.answer('POST', PROGRESS, { record: newer, written: false }));
+  await settle();
   expect(uploads()).toHaveLength(1);
   expect(
     JSON.parse(localStorage.getItem('shaneweb:quiz-progress')!).scopes['paper:law:114'],
-  ).toBeDefined();
+  ).toBeUndefined();
   expect(
-    JSON.parse(localStorage.getItem(PROGRESS_JOURNAL_KEY + 'alice')!)['paper-law-114']
-      .payload,
-  ).not.toBeNull();
-  expect(onStatus).toHaveBeenLastCalledWith(
-    expect.objectContaining({ status: 'conflict' }),
-  );
+    JSON.parse(localStorage.getItem(PROGRESS_JOURNAL_KEY + 'alice')!)['paper-law-114'],
+  ).toEqual(newer);
+  expect(onStatus).toHaveBeenLastCalledWith({ status: 'synced', error: '' });
+});
+
+it('sends again, without asking, a local answer changed after the 交卷 the server answers with', async () => {
+  // The account's own draft, as above: a guest's joining draft would go again whenever changed.
+  localStorage.setItem('shaneweb:progress-owner', 'alice');
+  const at = Date.now();
+  const answered = JSON.stringify({
+    version: 2,
+    scopes: {
+      'paper:law:114': {
+        'law-114-01': { selected: 2, elapsedSeconds: 20, startedAt: '2026-11-07', workAt: at + 2000 },
+      },
+    },
+  });
+  localStorage.setItem('shaneweb:quiz-progress', answered);
+  const newer = { version: 1, payload: null, updatedAt: at + 1000, writer: 'phone' };
+  const { onStatus } = await mount('alice');
+  await answerRead();
+  await act(() => cloud.answer('POST', PROGRESS, { record: newer, written: false }));
+  await settle();
+  // Built on the 交卷 and newer than it.
+  expect(uploads()).toHaveLength(2);
+  expect(uploaded()).toMatchObject({
+    id: 'paper-law-114',
+    record: { updatedAt: newer.updatedAt + 1 },
+    base: { updatedAt: newer.updatedAt, writer: 'phone' },
+  });
+  await act(() => cloud.answer('POST', PROGRESS, { record: uploaded().record, written: true }));
+  expect(localStorage.getItem('shaneweb:quiz-progress')).toBe(answered);
+  expect(onStatus).toHaveBeenLastCalledWith({ status: 'synced', error: '' });
 });
 
 it('reports a refused read without dropping the local draft and reads again on online', async () => {

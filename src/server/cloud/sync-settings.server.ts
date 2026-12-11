@@ -312,7 +312,7 @@ async function inTransaction<T>(
  * version the upload was built on (keepsStoredProgress): the server keeps a newer or equal
  * version, and another device's version the upload never saw whatever the clocks say. Then
  * nothing is written, the marker stays, and the answer carries the version the server keeps,
- * which the browser takes or asks about. A stored document that does not parse is never
+ * which the browser takes or merges. A stored document that does not parse is never
  * overwritten.
  */
 async function writeProgress(

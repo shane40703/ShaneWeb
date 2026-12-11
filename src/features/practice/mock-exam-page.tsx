@@ -12,6 +12,7 @@ import { IconAlertTriangle, IconLoader2 } from '@tabler/icons-react';
 import { Button } from '@/components/ui/ui';
 import {
   QUIZ_PROGRESS_STORAGE_KEY,
+  isHandedIn,
   parseStoredQuizProgress,
   quizProgressReducer,
   type QuizProgressAction,
@@ -27,13 +28,14 @@ import {
   addMockExamTime,
   createMockExamAttempt,
   getMockExamQuestions,
+  handInMockExamDraft,
   hasMockExamDraft,
   listMockExamDrafts,
   mockExamHref,
   mockExamQuestionId,
   mockExamScope,
   mockExamSubmitWarning,
-  startMockExamDraft,
+  restartMockExamDraft,
   touchMockExamQuestion,
   summarizeMockExamDraft,
   type MockExamPaper,
@@ -42,6 +44,7 @@ import { MockExamQuiz } from './mock-exam-quiz';
 import { MockExamResult } from './mock-exam-result';
 import { MockExamSetup } from './mock-exam-setup';
 import {
+  readMockExamClearedAt,
   readMockExamDraft,
   readMockExamDrafts,
   saveMockExamDraft,
@@ -265,7 +268,8 @@ export function MockExamPage({ papers }: { papers: MockExamPaper[] }) {
     const stored = readMockExamDraft(scope);
     if (!hasMockExamDraft(stored)) return;
     let entry = stored[currentId];
-    if (!entry) {
+    // An entry a 交卷 emptied counts as none, as for the answers it keeps (quizProgressReducer).
+    if (!entry || isHandedIn(entry)) {
       const next = quizProgressReducer(stored, {
         type: 'visit-question',
         questionId: currentId,
@@ -344,7 +348,9 @@ export function MockExamPage({ papers }: { papers: MockExamPaper[] }) {
 
   function start() {
     if (!paper || !scope || !firstQuestionId) return;
-    save(scope, startMockExamDraft(firstQuestionId));
+    // The answers 重新開始 clears go as one change, and a draft after 交卷 carries that clear:
+    // another device's older answers stay cleared too.
+    save(scope, restartMockExamDraft(readMockExamDraft(scope), questionIds, readMockExamClearedAt(scope)));
     trackPractice('practice_start', 'mock_exam', paper.subject);
     void navigate(
       'push',
@@ -404,7 +410,9 @@ export function MockExamPage({ papers }: { papers: MockExamPaper[] }) {
       'replace',
       mockExamHref({ subject: paper.subject, year: paper.year, result: submitted.id }),
     );
-    save(scope, {});
+    // Kept emptied and marked, not removed: the 交卷 goes up as a change of every question, so
+    // another device's answers from before it do not come back (handInMockExamDraft).
+    save(scope, handInMockExamDraft(stored, questionIds));
     scrollToTop();
   }
 

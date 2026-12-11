@@ -97,7 +97,7 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
   const failed = cloud.status === 'error';
   const paused = cloud.status === 'paused';
   const name = user?.displayName || '已登入';
-  const statusText = syncing ? '同步中' : pending ? '作答進度待同步' : cloud.progressConflicts.length ? '作答進度衝突' : failed ? '同步失敗' : paused ? '同步暫停' : '已同步';
+  const statusText = syncing ? '同步中' : pending ? '作答進度待同步' : failed ? '同步失敗' : paused ? '同步暫停' : '已同步';
   const triggerLabel = user
     ? `${name}，${statusText}`
     : syncing
@@ -191,22 +191,10 @@ export function CloudSyncCard({ defaultOpen = false }: { defaultOpen?: boolean }
                   </div>
                   <p className={styles.note}>作答進度先保存在本機，<Phrase>有變更時約每分鐘同步；</Phrase><Phrase>有很大的進度要傳時，改為約每 5 分鐘一次。</Phrase><Phrase>換裝置或登出前請按「立即同步」並等待完成。</Phrase></p>
                   <div className={styles.actions}>
-                    <Button fullWidth disabled={syncing || cloud.progressConflicts.length > 0} onClick={cloud.syncProgressNow}>
+                    <Button fullWidth disabled={syncing} onClick={cloud.syncProgressNow}>
                       立即同步作答進度
                     </Button>
                   </div>
-                  {cloud.progressConflicts.map((conflict) => (
-                    <div className={styles.section} key={conflict.id}>
-                      <p className={styles.body}>
-                        {conflict.id === 'practice' ? '每日抽題練習' : conflict.id}{conflict.cleared === 'local' ? '在本機已完成或清除，雲端還有進度' : conflict.cleared === 'remote' ? '在雲端已完成或清除，本機還有進度' : '在本機與雲端都有不同進度'}，請選擇保留哪一份：
-                      </p>
-                      <p className={styles.note}>本機：{new Date(conflict.localUpdatedAt).toLocaleString('zh-TW')}；雲端：{new Date(conflict.remoteUpdatedAt).toLocaleString('zh-TW')}。選擇後另一份進度會被取代。</p>
-                      <div className={styles.actions}>
-                        <Button fullWidth onClick={() => cloud.resolveProgressConflict(conflict.id, 'local')}>保留本機進度</Button>
-                        <Button fullWidth onClick={() => cloud.resolveProgressConflict(conflict.id, 'remote')}>保留雲端進度</Button>
-                      </div>
-                    </div>
-                  ))}
                   <SyncedContents label="同步的內容" />
                   <div className={styles.section}>
                     <p className={styles.body}>

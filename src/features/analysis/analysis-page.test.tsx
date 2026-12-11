@@ -5,6 +5,7 @@ import { AnalysisPage } from '@/features/analysis/analysis-page';
 import { buildForecastRanking, DetailedTrendAnalysis } from '@/features/analysis/detailed-trend-analysis';
 import { getExamCountdown, getTaipeiDate } from '@/features/home/exam-countdown';
 import { chartColors } from '@/lib/chart-colors';
+import { PROGRESS_JOURNAL_KEY } from '@/lib/progress-sync';
 import type { Question, QuestionSummary } from '@/lib/types';
 
 const router = vi.hoisted(() => ({
@@ -157,6 +158,24 @@ describe('AnalysisPage category quiz', () => {
     fireEvent.click(screen.getByRole('button', { name: '作答此分類所有題目' }));
     expect(JSON.parse(window.localStorage.getItem('shaneweb:practice-session')!).questionIds).toEqual(['law-114-01']);
     expect(router.push).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByRole('button', { name: '作答此分類所有題目' })).toBeEnabled());
+  });
+
+  it('stamps the new set after the finish this browser took, whatever the clocks say', async () => {
+    // Finished, by a release that kept no finished set, on a device whose clock runs ten minutes
+    // ahead.
+    const clearedAt = Date.now() + 10 * 60_000;
+    window.localStorage.setItem(PROGRESS_JOURNAL_KEY, JSON.stringify({
+      practice: { version: 1, payload: null, updatedAt: clearedAt, writer: 'phone' },
+    }));
+    const first = question('law-114-01', 1);
+    render(<AnalysisPage questions={[first]} practiceQuestions={[playable(first)]} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '作答此分類所有題目' }));
+    expect(router.push).toHaveBeenCalledWith('/practice/quiz?q=1');
+    expect(JSON.parse(window.localStorage.getItem('shaneweb:practice-session')!)).toMatchObject({
+      questionIds: ['law-114-01'], startAt: clearedAt + 1,
+    });
     await waitFor(() => expect(screen.getByRole('button', { name: '作答此分類所有題目' })).toBeEnabled());
   });
 

@@ -15,9 +15,11 @@ import {
   DEFAULT_PRACTICE_SETTINGS,
   getDisplayedQuestion,
   hasPracticeProgress,
+  isClearedPracticeSet,
   isDefaultPracticeSettings,
   movePracticeTo,
   parsePracticeSession,
+  redoPracticeSet,
   resetPracticeAnswers,
   resolvePracticePool,
   selectPracticeOption,
@@ -442,8 +444,8 @@ describe('createPracticePaper', () => {
     const session = sessionWith([question], {
       drafts: { [question.id]: 1 }, eliminated: { [question.id]: [2] }, elapsedSeconds: { [question.id]: 8 },
     });
-    const cleared = selectPracticeOption(session, question.id, undefined);
-    expect(cleared).toEqual({ ...session, drafts: {} });
+    const cleared = selectPracticeOption(session, question.id, undefined, 5_000);
+    expect(cleared).toEqual({ ...session, drafts: {}, changedAt: { [question.id]: 5_000 } });
     expect(parsePracticeSession(JSON.stringify(cleared))?.drafts).toEqual({});
     const locked = confirmPracticeAnswer(selectPracticeOption(cleared, question.id, 0), question);
     expect(selectPracticeOption(locked, question.id, undefined)).toBe(locked);
@@ -753,5 +755,90 @@ describe('displayPracticeQuestion', () => {
     expect(displayPracticeQuestion(question, [0, 0, 1, 2])).toBe(question);
     expect(displayPracticeQuestion(question, [1, 0])).toBe(question);
     expect(displayPracticeQuestion(question, undefined)).toBe(question);
+  });
+});
+
+describe('practice change stamps', () => {
+  const first = makeQuestion('law-114-01');
+  const second = makeQuestion('law-114-02');
+
+  it('stamps a new set when it starts, and no question yet', () => {
+    const set = createPracticeSessionFromQuestions([first, second], 'law', false, seeded(1), 7_000);
+    expect(set.startAt).toBe(7_000);
+    expect(set).not.toHaveProperty('changedAt');
+    expect(set).not.toHaveProperty('resetAt');
+    const pool = resolvePracticePool(range(60, index => makeQuestion(`law-114-${index + 1}`)), 'law', DEFAULT_PRACTICE_SETTINGS);
+    expect(createPracticeSession(pool, 'law', true, seeded(1), 8_000).startAt).toBe(8_000);
+  });
+
+  it('stamps the question a selection, a strike-out or a confirmed answer changed, and not the start', () => {
+    const session = sessionWith([first, second], { startAt: 1_000 });
+    const selected = selectPracticeOption(session, first.id, 1, 2_000);
+    expect(selected).toMatchObject({ startAt: 1_000, changedAt: { [first.id]: 2_000 } });
+    const struck = togglePracticeElimination(selected, second.id, 3, false, 3_000);
+    expect(struck).toMatchObject({ startAt: 1_000, changedAt: { [first.id]: 2_000, [second.id]: 3_000 } });
+    const confirmed = confirmPracticeAnswer(struck, first, 4_000);
+    expect(confirmed).toMatchObject({ startAt: 1_000, changedAt: { [first.id]: 4_000, [second.id]: 3_000 } });
+    const cleared = togglePracticeElimination(selectPracticeOption(confirmed, second.id, 2, 5_000), second.id, 2, true, 6_000);
+    expect(cleared.drafts[second.id]).toBeUndefined();
+    expect(cleared).toMatchObject({ startAt: 1_000, changedAt: { [second.id]: 6_000 } });
+    // What changes nothing stamps nothing.
+    expect(selectPracticeOption(cleared, second.id, undefined, 9_000)).toBe(cleared);
+    expect(selectPracticeOption(cleared, first.id, 0, 9_000)).toBe(cleared);
+  });
+
+  it('never stamps for time or for moving to another question', () => {
+    const session = selectPracticeOption(sessionWith([first, second], { startAt: 1_000 }), first.id, 1, 2_000);
+    const timed = addPracticeTime(tickPracticeTimer(session, first.id, 5), { questionId: first.id, seconds: 3 });
+    expect(timed.elapsedSeconds[first.id]).toBe(8);
+    expect(movePracticeTo(timed, 1)).toEqual({ ...timed, currentIndex: 1 });
+  });
+
+  it('stamps after the latest stamp the set holds, even with the clock behind', () => {
+    // A merge brought another device's later stamp in; this clock is ten minutes behind it.
+    const session = sessionWith([first, second], { startAt: 500_000, changedAt: { [second.id]: 600_000 } });
+    expect(selectPracticeOption(session, first.id, 1, 0)).toMatchObject({
+      startAt: 500_000, changedAt: { [first.id]: 600_001, [second.id]: 600_000 },
+    });
+    expect(resetPracticeAnswers(sessionWith([first, second], { resetAt: 700_000 }), 0).resetAt).toBe(700_001);
+    expect(resetPracticeAnswers(session, 0).resetAt).toBe(600_001);
+  });
+
+  it('stamps 完成練習 and 放棄 as one change of every question, and keeps the start', () => {
+    const answered = confirmPracticeAnswer(selectPracticeOption(sessionWith([first, second], { startAt: 1_000 }), first.id, 0, 2_000), first, 3_000);
+    const cleared = resetPracticeAnswers(answered, 9_000);
+    expect(cleared).toEqual({ ...answered, answers: {}, drafts: {}, eliminated: {}, elapsedSeconds: {}, currentIndex: 0, changedAt: undefined, resetAt: 9_000 });
+    // resetAt stands for every question's own stamp from before it: none is left.
+    expect(cleared).not.toHaveProperty('changedAt');
+    expect(isClearedPracticeSet(cleared)).toBe(true);
+    expect(isClearedPracticeSet(answered)).toBe(false);
+    // Answered again after it, the set is no longer kept cleared.
+    expect(isClearedPracticeSet(selectPracticeOption(cleared, second.id, 1, 9_500))).toBe(false);
+  });
+
+  it('stamps 重做 as a clear of every question and a new start', () => {
+    const answered = confirmPracticeAnswer(selectPracticeOption(sessionWith([first, second], { startAt: 1_000 }), first.id, 0, 2_000), first, 3_000);
+    const redone = redoPracticeSet(answered, 9_000);
+    expect(redone).toMatchObject({ answers: {}, currentIndex: 0, startAt: 9_000, resetAt: 9_000 });
+    expect(redone).not.toHaveProperty('changedAt');
+    expect(isClearedPracticeSet(redone)).toBe(false);
+  });
+
+  it('keeps the stamps that parse, and a question’s own stamp only when later than the last clear', () => {
+    const session = sessionWith([first, second]);
+    expect(parsePracticeSession(JSON.stringify({ ...session, startAt: 1, changedAt: { [first.id]: 3, [second.id]: 4 }, resetAt: 2 }))).toEqual({
+      ...session, startAt: 1, changedAt: { [first.id]: 3, [second.id]: 4 }, resetAt: 2,
+    });
+    // A stamp at or before the clear is the clear's: one state of the stamps, one spelling.
+    expect(parsePracticeSession(JSON.stringify({ ...session, changedAt: { [first.id]: 2, [second.id]: 4 }, resetAt: 3 }))).toEqual({
+      ...session, changedAt: { [second.id]: 4 }, resetAt: 3,
+    });
+    expect(parsePracticeSession(JSON.stringify({ ...session, changedAt: { [first.id]: 3 }, resetAt: 3 }))).toEqual({ ...session, resetAt: 3 });
+    expect(parsePracticeSession(JSON.stringify({
+      ...session, startAt: -1, changedAt: { [first.id]: 1.5, [second.id]: 'x', 'law-113-09': 4 }, resetAt: Number.MAX_SAFE_INTEGER + 2,
+    }))).toEqual(session);
+    expect(parsePracticeSession(JSON.stringify({ ...session, changedAt: [1, 2] }))).toEqual(session);
+    // workAt, kept by no release that shipped, is no start.
+    expect(parsePracticeSession(JSON.stringify({ ...session, workAt: 5 }))).toEqual(session);
   });
 });

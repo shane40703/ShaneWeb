@@ -24,6 +24,7 @@ import {
 import { examsQuestionHref } from '@/lib/question-path';
 import type { Question, QuestionSummary, SubjectId } from '@/lib/types';
 import { readStoredValue, removeStoredValue, writeStoredValue } from '@/lib/storage';
+import { stampNewPracticeSet } from '@/lib/progress-sync';
 import { trackPractice } from '@/lib/analytics';
 import { chartColors } from '@/lib/chart-colors';
 import {
@@ -244,13 +245,13 @@ export function AnalysisPage({
     }
     startingPracticeRef.current = true;
     setStartingPractice(true);
-    const session = createPracticeSession({
+    const session = stampNewPracticeSet(createPracticeSession({
       candidates,
       count: candidates.length,
       rangeStart: rangeFrom,
       rangeEnd: rangeTo,
       category: selectedCategory,
-    }, subjectId, DEFAULT_PRACTICE_SETTINGS.shuffleOptions);
+    }, subjectId, DEFAULT_PRACTICE_SETTINGS.shuffleOptions));
     const stored = JSON.stringify(session);
     if (writeStoredValue(PRACTICE_SESSION_STORAGE_KEY, stored) !== 'saved') {
       setPracticeError('瀏覽器無法儲存練習進度，請檢查儲存空間或瀏覽器設定。');

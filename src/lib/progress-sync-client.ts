@@ -1,25 +1,30 @@
 import {
-  applyProgressRecord, captureProgress, compareProgress, MAX_PROGRESS_BYTES,
-  parseProgressRecord, PROGRESS_JOURNAL_KEY, PROGRESS_OWNER_KEY, progressWorkKey,
-  readLocalProgress, readProgressJournal, type ProgressRecord, type ProgressVersion,
+  applyProgressRecord, captureProgress, compareProgress, MAX_PROGRESS_BYTES, mergeProgress,
+  parseProgressRecord, PROGRESS_JOURNAL_KEY, PROGRESS_OWNER_KEY, PROGRESS_WRITER_KEY, progressHoldsWork,
+  progressStampKey, progressWorkKey, readLocalProgress, readProgressJournal, unstampedProgressKey,
+  type ProgressRecord, type ProgressVersion,
 } from './progress-sync';
 import { isBudgetReason } from './cloud-api';
 import { firestoreErrorCode } from './firestore-error-code';
-import { PROGRESS_CHANGED_EVENT, PROGRESS_RESOLVE_EVENT, PROGRESS_SYNC_NOW_EVENT, REMOTE_PROGRESS_URL } from './progress-events';
+import { PROGRESS_CHANGED_EVENT, PROGRESS_SYNC_NOW_EVENT, REMOTE_PROGRESS_URL } from './progress-events';
 
-export interface ProgressConflict { id: string; localUpdatedAt: number; remoteUpdatedAt: number; /** The side whose copy is a cleared draft (finished, abandoned, or a daily set redone), if either is. */ cleared?: 'local' | 'remote' }
-export interface ProgressSyncState { status: 'idle' | 'pending' | 'syncing' | 'synced' | 'error' | 'conflict' | 'paused'; error: string; conflicts?: ProgressConflict[]; /** With status 'paused': when the day's cloud budget comes back (epoch ms). */ pausedUntil?: number }
+export interface ProgressSyncState { status: 'idle' | 'pending' | 'syncing' | 'synced' | 'error' | 'paused'; error: string; /** With status 'paused': when the day's cloud budget comes back (epoch ms). */ pausedUntil?: number }
 export const PROGRESS_SYNC_INTERVAL_MS = 60_000;
 /**
  * Each upload reads the stored record and replaces it whole, both billed by size: a record past
  * this (a whole category's daily set reaches 200 KB) goes at most every five minutes, and still
- * at once when the page is hidden or closed, or on 立即同步.
+ * at once when the page is hidden or closed, or on 立即同步. A whole paper stays under it and goes
+ * every minute: all 80 questions answered, struck out, timed, opened and change-stamped come to
+ * about 17,000 characters.
  */
-export const LARGE_PROGRESS_CHARACTERS = 16 * 1024;
+export const LARGE_PROGRESS_CHARACTERS = 20 * 1024;
 export const LARGE_PROGRESS_INTERVAL_MS = 5 * 60_000;
 export const PROGRESS_BASELINE_KEY = 'shaneweb:progress-baseline:';
-/** A version this browser took, with the work in it (progressWorkKey) when that could be told. */
-type TakenVersion = ProgressVersion & { work?: string };
+/**
+ * A version this browser took, with the work in it (progressWorkKey) and its change stamps
+ * (progressStampKey), each when that could be told.
+ */
+type TakenVersion = ProgressVersion & { work?: string; stamps?: string };
 const QUOTA_RETRY_MS = 5 * 60_000;
 const RETRY_MS = 60_000;
 const MAX_RETRY_MS = 30 * 60_000;
@@ -83,13 +88,20 @@ export interface ProgressTransport {
   write(id: string, record: ProgressRecord, base: ProgressVersion | null): Promise<ProgressRecord>;
 }
 
-/** Tracks local edits even while signed out. Journals remain bound to their original account. */
+/** Saves this browser's drafts in the journal of the account they belong to: a new version of each that changed. */
+function captureLocal(storage: Storage, writer: string, now = Date.now()) {
+  const owner = storage.getItem(PROGRESS_OWNER_KEY) ?? '';
+  const journal = readProgressJournal(storage, owner);
+  const local = readLocalProgress(storage);
+  storage.setItem(PROGRESS_JOURNAL_KEY + owner, JSON.stringify(captureProgress(journal, local, writer, now)));
+}
+
+/**
+ * Tracks local edits even while signed out. Journals remain bound to their original account.
+ * `writer` is this browser's name, the one PROGRESS_WRITER_KEY holds.
+ */
 export function trackLocalProgress(storage: Storage, writer: string) {
-  const capture = (initial = false) => {
-    const owner = storage.getItem(PROGRESS_OWNER_KEY) ?? '';
-    const journal = readProgressJournal(storage, owner);
-    storage.setItem(PROGRESS_JOURNAL_KEY + owner, JSON.stringify(captureProgress(journal, readLocalProgress(storage), writer, initial ? 0 : Date.now())));
-  };
+  const capture = (initial = false) => captureLocal(storage, writer, initial ? 0 : Date.now());
   const changed = () => { try { capture(); } catch { /* The app's storage warning owns local failures. */ } };
   const otherTab = (event: StorageEvent) => {
     if (event.url !== REMOTE_PROGRESS_URL && ['shaneweb:practice-session', 'shaneweb:quiz-progress'].includes(event.key ?? '')) changed();
@@ -113,9 +125,6 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
   let retryAfter = 0;
   let writeFailures = 0;
   let networkFailure = false;
-  const conflicts = new Map<string, ProgressRecord>();
-  /** The version this browser had taken of each record in conflict when it was shown (see dropSettled). */
-  const shownOn = new Map<string, ProgressVersion | undefined>();
   const acknowledged = new Map<string, ProgressRecord>();
   /**
    * What the server refused for good of each record (see refusedForGood): a newer version goes
@@ -139,13 +148,16 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
       return Object.fromEntries(Object.entries(saved).flatMap(([id, value]) => {
         if (!value || typeof value !== 'object') return [];
         const item = value as Partial<TakenVersion>;
-        // Saved by a tab of an older release, a version has no work: it asks, as before.
-        const work = typeof item.work === 'string' && item.work.length > 0 && item.work.length <= 16 ? { work: item.work } : {};
+        // Saved by a tab of an older release, a version has no change stamps (adopt() counts it as
+        // taken without any), or no work either (adopt() merges against it).
+        const key = (text: unknown): text is string => typeof text === 'string' && text.length > 0 && text.length <= 16;
+        const work = key(item.work) ? { work: item.work } : {};
+        const stamps = key(item.stamps) ? { stamps: item.stamps } : {};
         return Number.isSafeInteger(item.updatedAt) && (item.updatedAt ?? -1) >= 0 &&
           typeof item.writer === 'string' && item.writer.length > 0 && item.writer.length <= 80
-          ? [[id, { updatedAt: item.updatedAt!, writer: item.writer, ...work }]] : [];
+          ? [[id, { updatedAt: item.updatedAt!, writer: item.writer, ...work, ...stamps }]] : [];
       }));
-    } catch { return {}; /* A missing baseline is handled conservatively as a conflict. */ }
+    } catch { return {}; /* With no baseline, a different cloud copy is merged with this one. */ }
   }
   const quotaError = (cause?: unknown) => firestoreErrorCode(cause) === 'resource-exhausted';
   // A deployment without the server's key: no connection or 立即同步 can help.
@@ -166,13 +178,25 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
   };
   const ownsStorage = () => active && storage.getItem(PROGRESS_OWNER_KEY) === uid;
   const persist = (journal: ReturnType<typeof readProgressJournal>) => storage.setItem(PROGRESS_JOURNAL_KEY + uid, JSON.stringify(journal));
+  /**
+   * Makes sure the journal holds this browser's drafts as they are, before anything goes up or is
+   * taken; throws when it cannot. A journal behind them is captured again first, as
+   * trackLocalProgress does: a tab of an older release rewrites it with what its own parser keeps
+   * of them (a daily set without its change stamps), and a capture that failed, as when storage
+   * was full, may work now.
+   */
   function assertJournalCurrent() {
-    const owner = storage.getItem(PROGRESS_OWNER_KEY) ?? '';
-    const journal = readProgressJournal(storage, owner);
-    const local = readLocalProgress(storage);
-    for (const id of new Set([...Object.keys(journal), ...Object.keys(local)])) {
-      if (journal[id]?.payload !== (local[id] ?? null)) throw new Error('Local progress journal could not be saved');
-    }
+    const behind = () => {
+      const journal = readProgressJournal(storage, storage.getItem(PROGRESS_OWNER_KEY) ?? '');
+      const local = readLocalProgress(storage);
+      return [...new Set([...Object.keys(journal), ...Object.keys(local)])].some(id => journal[id]?.payload !== (local[id] ?? null));
+    };
+    if (!behind()) return;
+    const writer = storage.getItem(PROGRESS_WRITER_KEY);
+    try {
+      if (writer) captureLocal(storage, writer);
+    } catch { /* Still behind: thrown below. */ }
+    if (behind()) throw new Error('Local progress journal could not be saved');
   }
 
   // Guest work may join the first account. Another account's work never does.
@@ -181,7 +205,16 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
   if (owner !== uid) {
     const previous = readProgressJournal(storage, owner);
     let next = readProgressJournal(storage, uid);
-    if (!owner) next = { ...previous, ...next };
+    // Only drafts holding work join (progressHoldsWork): a set with an answer, selection or
+    // strike-out, a paper with one in an entry 交卷 did not empty. Not what the guest cleared (a
+    // set finished or abandoned, a paper handed in): none of the guest's drafts ever reached this
+    // account's cloud, so such a clear is of none of the account's, and merged with the account's
+    // copy it would only clear that, there and on its other devices. Nor a set only drawn, which
+    // counts as worked on when drawn, and so could put away a set the account worked on before.
+    if (!owner) {
+      const joining = Object.entries(previous).filter(([id, record]) => progressHoldsWork(id, record.payload));
+      next = { ...Object.fromEntries(joining), ...next };
+    }
     const keys = [PROGRESS_JOURNAL_KEY + uid, 'shaneweb:practice-session', 'shaneweb:quiz-progress', PROGRESS_OWNER_KEY];
     const original = keys.map(key => [key, storage.getItem(key)] as const);
     const events: StorageEvent[] = [];
@@ -202,53 +235,50 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
     events.forEach(event => window.dispatchEvent(event));
   }
 
+  /**
+   * Puts `record` in place of this browser's copy of a record: applied to the draft, saved as its
+   * version, and only then announced (React listeners must not echo it back up). If saving the
+   * version fails, as when storage is full, the draft goes back as it was and nothing is
+   * announced or taken: the next try decides again from the same two copies.
+   */
+  function replaceLocal(journal: ReturnType<typeof readProgressJournal>, id: string, record: ProgressRecord) {
+    const event = applyProgressRecord(storage, id, record, false);
+    try {
+      persist({ ...journal, [id]: record });
+    } catch (cause) {
+      try {
+        if (event.key && event.newValue !== event.oldValue) {
+          if (event.oldValue === null) storage.removeItem(event.key);
+          else storage.setItem(event.key, event.oldValue);
+        }
+      } catch { /* The draft stays as applied; the next capture saves it as this browser's. */ }
+      throw cause;
+    }
+    window.dispatchEvent(event);
+  }
+  /**
+   * Keeps `remote` as the version of a record this browser took or had accepted (TakenVersion):
+   * its next edits are built on it.
+   */
   function remember(id: string, remote: ProgressRecord) {
     const work = progressWorkKey(id, remote.payload);
+    const stamps = progressStampKey(id, remote.payload);
     // Into what is stored: what other tabs took of other records stays.
-    storage.setItem(baselineKey, JSON.stringify({ ...readBaseline(), [id]: { updatedAt: remote.updatedAt, writer: remote.writer, ...(work && { work }) } }));
+    storage.setItem(baselineKey, JSON.stringify({ ...readBaseline(), [id]: {
+      updatedAt: remote.updatedAt, writer: remote.writer, ...(work && { work }), ...(stamps && { stamps }),
+    } }));
     acknowledged.set(id, remote);
   }
-  function showConflict() {
-    const journal = readProgressJournal(storage, uid);
-    // One side may be a cleared draft (finished, abandoned, or a daily set redone): not two sides with progress.
-    const listed = [...conflicts].map(([id, remote]): ProgressConflict => {
-      const cleared = journal[id]?.payload === null ? 'local' : remote.payload === null ? 'remote' : undefined;
-      return { id, localUpdatedAt: journal[id]?.updatedAt ?? 0, remoteUpdatedAt: remote.updatedAt, ...(cleared && { cleared }) };
-    });
-    report({ status: 'conflict', error: listed.some(conflict => conflict.cleared)
-      ? '本機與雲端的進度不同，請選擇要保留哪一份。' : '本機與雲端都有不同進度，請選擇要保留哪一份。', conflicts: listed });
-  }
   /**
-   * Drops each conflict another tab settled since this one showed it: a choice there, or a
-   * version it took, moved the version this browser builds the record on, and the journal may
-   * now hold the cloud's copy. A choice here would act on that copy. True when it dropped any.
-   */
-  function dropSettled() {
-    const baseline = readBaseline();
-    let dropped = false;
-    for (const id of [...conflicts.keys()]) {
-      const was = shownOn.get(id);
-      const now = baseline[id];
-      if (was && now ? compareProgress(was, now) !== 0 : was !== now) {
-        conflicts.delete(id);
-        dropped = true;
-      }
-    }
-    return dropped;
-  }
-  /** What is left once a conflict ended outside a flush: flush() says it, unless an upload waits to retry. */
-  function reportLeft() {
-    if (conflicts.size) showConflict();
-    else if (Date.now() < retryAfter) report({ status: 'pending', error: '' });
-    else void flush();
-  }
-  /**
-   * Takes the server's copy of a record; true when that ends a conflict or what the server refused
-   * of it, or leaves this device's copy to go up again. A copy older than the version this browser
-   * took is late, not news: a read begun before another tab took the newer one, or a write's
-   * answer that comes in after another tab or a read took it. `sent`: the version a write was
-   * built on, undefined for a read. Older than a version that did not move while the write was
-   * out, the answer is what the server holds (as after a restore), and it counts.
+   * Takes the server's copy of a record, or merges it with this device's, never asking which to
+   * keep; true when that leaves this device's copy or the merge to go up, built on the cloud's,
+   * or ends what the server refused of it. A copy older than the version this browser took is
+   * late, not news: a read begun before another tab took the newer one, or a write's answer that
+   * comes in after another tab or a read took it. `sent`: the version a write was built on,
+   * undefined for a read. Older than a version that did not move while the write was out, the
+   * answer is what the server holds (as after a restore), and it counts. A clear is a copy like
+   * any other, the draft it cleared (mergeProgress): no note of what this browser took or sent
+   * weighs it.
    */
   function adopt(id: string, remote: ProgressRecord, sent?: ProgressVersion | null) {
     if (!ownsStorage()) return false;
@@ -259,43 +289,63 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
     const sameVersion = (record: ProgressRecord) => base && record.updatedAt === base.updatedAt && record.writer === base.writer;
     // Both copies moved on from the version this browser took, each its own way.
     const apart = Boolean(local && local.writer !== remote.writer && local.payload !== remote.payload && !sameVersion(local) && !sameVersion(remote));
-    // Seconds on a question, the question open, a visit: what a page records by itself is no work.
-    // Unknown work (a version saved by an older tab, a copy that cannot be read) counts as work.
-    const [localWork, remoteWork] = apart ? [progressWorkKey(id, local!.payload), progressWorkKey(id, remote.payload)] : [];
-    const worked = (work?: string) => base?.work === undefined || work !== base.work;
-    // Nor is work the cloud's copy holds as well, as when that copy was built on this device's
-    // upload whose answer was lost: only what a page recorded by itself tells the two apart.
-    const localWorked = apart && worked(localWork) && (localWork === undefined || localWork !== remoteWork);
-    if (localWorked && worked(remoteWork)) {
-      conflicts.set(id, remote);
-      shownOn.set(id, base);
-      showConflict();
-      return false;
+    // Seconds on a question, the question open, a visit: what a page records by itself is no work,
+    // and moves no change stamp. A device whose copy still holds the work and the stamps of the
+    // version it took did nothing else since (left open, or a paper only opened): it takes the
+    // cloud's copy whole below, so the old answers it holds never come back over a newer copy.
+    // A version saved by a tab of the release before, which kept no stamps beside it, counts as
+    // one taken without any. No draft (null) is never untouched: it holds no stamps to
+    // tell. A clear moves the stamps of every question it empties, so a cleared copy counts only
+    // as the clear it is. Otherwise the two copies are merged, each question keeping its later
+    // change (mergeProgress): so too when only the stamps moved, as when an answer was changed and
+    // changed back, which is then the later change; and when the work cannot be told (a version
+    // saved without it by an older release, or no version taken).
+    const untouched = (copy: ProgressRecord) => copy.payload !== null && base?.work !== undefined &&
+      progressWorkKey(id, copy.payload) === base.work &&
+      progressStampKey(id, copy.payload) === (base.stamps ?? unstampedProgressKey(id));
+    if (apart && !untouched(local!)) {
+      const merged = mergeProgress(id, local!, remote);
+      // A copy with the work and the change stamps of the merge: at most what a page recorded by
+      // itself tells the two apart.
+      const holdsMerge = (payload: string | null) => progressWorkKey(id, payload) === progressWorkKey(id, merged) &&
+        progressStampKey(id, payload) === progressStampKey(id, merged);
+      // All of the merge in the cloud's copy, as when that copy was built on this device's upload
+      // whose answer was lost: it replaces this one below, and what this page recorded by itself
+      // gives way.
+      if (!holdsMerge(remote.payload)) {
+        const updatedAt = Math.max(Date.now(), remote.updatedAt + 1, local!.updatedAt + 1);
+        if (holdsMerge(local!.payload)) {
+          // All of it in this copy: it goes up again, built on the cloud's and newer than it, and
+          // what the cloud's page recorded by itself gives way. No draft (null, as a clear by a
+          // release that kept none leaves) stays dated as near its clearing as that allows: a merge
+          // weighs it by that time, and what the other device did after the clear stays in its
+          // merge, however late this one went up.
+          // Saved first: if storage is full, nothing is acknowledged, and the next try decides again.
+          const resent = local!.payload === null ? Math.max(remote.updatedAt, local!.updatedAt) + 1 : updatedAt;
+          persist({ ...journal, [id]: { ...local!, updatedAt: resent } });
+        } else {
+          // Each holds work the other lacks, or a later change of the same work (an answer
+          // changed and changed back): the merge is this browser's new version, applied and saved
+          // as a cloud copy is (below), to go up built on the cloud's. Its later stamps go with it,
+          // so an older change that a third copy holds does not come back over it.
+          replaceLocal(journal, id, { version: 1, payload: merged, updatedAt, writer: local!.writer });
+        }
+        remember(id, remote);
+        // The cloud holds another device's write of it: what the server refused of it no longer
+        // stands, and this browser's version goes up.
+        refused.delete(id);
+        return true;
+      }
     }
-    // Settled since, as when another tab chose: the card shows the conflict until a report.
-    const ended = conflicts.delete(id);
-    if (localWorked) {
-      // Only this device worked since: its copy goes up again, built on the cloud's and newer than
-      // it. The cloud's copy only adds what its page recorded by itself, which gives way unasked.
-      // Saved first: if storage is full, nothing is acknowledged, and the next try decides again.
-      persist({ ...journal, [id]: { ...local!, updatedAt: Math.max(Date.now(), remote.updatedAt + 1, local!.updatedAt + 1) } });
-      remember(id, remote);
-      return true;
-    }
-    // Only the cloud's copy holds work since, neither does, or both the same: it replaces this one,
-    // newer or not, without asking; this one only adds what its page recorded by itself.
+    // The cloud's copy holds all of the merge, or this device did no work since: it replaces this
+    // one, newer or not, without asking; this one only adds what its page recorded by itself.
     const replaces = apart || !local || compareProgress(remote, local) > 0;
-    if (replaces) {
-      // Do not acknowledge an unapplied draft if storage is full. Publish only once both
-      // the draft and its version are saved; React listeners must not echo remote writes.
-      const event = applyProgressRecord(storage, id, remote, false);
-      persist({ ...journal, [id]: remote });
-      window.dispatchEvent(event);
-    }
+    // If storage is full, replaceLocal throws before this browser counts the copy as taken.
+    if (replaces) replaceLocal(journal, id, remote);
     remember(id, remote);
     // The server holds this device's copy or a newer one (another device or tab sent it): what
     // was refused of it no longer stands.
-    return ((replaces || compareProgress(remote, local!) >= 0) && refused.delete(id)) || ended;
+    return (replaces || compareProgress(remote, local!) >= 0) && refused.delete(id);
   }
 
   async function flush() {
@@ -304,15 +354,13 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
     running = true;
     try {
       assertJournalCurrent();
-      const pending = Object.entries(readProgressJournal(storage, uid)).filter(([id, record]) =>
-        !conflicts.has(id) && waiting(id, record));
+      const pending = Object.entries(readProgressJournal(storage, uid)).filter(([id, record]) => waiting(id, record));
       if (pending.length) report({ status: 'syncing', error: '' });
       for (const [id] of pending) {
         if (!ownsStorage()) return;
-        // A read while this flush waited may have shown it in conflict: the choice comes first.
-        if (conflicts.has(id)) continue;
-        // Read again with its base: a choice made while this flush waited, in this tab or another,
-        // replaced both, and the copy it set aside must not go up as if built on the cloud's.
+        // Read again with its base: a read, or another tab, may have taken the cloud's copy or
+        // merged it in while this flush waited, and the copy that replaced must not go up as if
+        // built on the cloud's.
         const record = readProgressJournal(storage, uid)[id];
         if (!record || !waiting(id, record)) continue;
         if (record.payload && new TextEncoder().encode(record.payload).length > MAX_PROGRESS_BYTES) throw new Error('Progress too large');
@@ -331,15 +379,15 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
           continue;
         }
         refused.delete(id);
-        // Kept for work the cloud's copy lacks: it goes up again at once, on the cloud's copy.
+        // The server kept another copy: this one again, or the merge of the two, goes up at once,
+        // built on it.
         if (adopt(id, accepted, sent)) again = true;
       }
       if (ownsStorage()) {
         failed = false;
         writeFailures = 0;
         retryAfter = 0;
-        if (conflicts.size) showConflict();
-        else if (Object.entries(readProgressJournal(storage, uid)).some(([id, record]) => waiting(id, record))) schedule();
+        if (Object.entries(readProgressJournal(storage, uid)).some(([id, record]) => waiting(id, record))) schedule();
         else if (refused.size) report({ status: 'error', error: REFUSED_MESSAGE });
         else report({ status: 'synced', error: '' });
       }
@@ -381,13 +429,11 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
   }
   function schedule() {
     if (!ownsStorage()) return;
-    // A choice in another tab changes the journal too: its storage event comes here.
-    const settled = dropSettled();
-    if (conflicts.size) showConflict();
-    else if (settled || Date.now() >= retryAfter) report({ status: 'pending', error: '' });
+    if (Date.now() >= retryAfter) report({ status: 'pending', error: '' });
     if (!timeout) later(Math.max(uploadInterval(), retryAfter - Date.now()));
   }
   const changed = () => schedule();
+  // Another tab's edits, and the copies it takes or merges, change the journal too.
   const storageChanged = (event: StorageEvent) => {
     if (event.key === PROGRESS_JOURNAL_KEY + uid) schedule();
   };
@@ -405,59 +451,22 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
   const online = () => { if (networkFailure) retryNow(); };
   const hidden = () => { if (document.visibilityState === 'hidden') flushNow(); };
   const retryOnFocus = () => { if (failed) flushNow(); };
-  const resolve = (event: Event) => {
-    const { id, choice } = (event as CustomEvent<{ id: string; choice: 'local' | 'remote' }>).detail ?? {};
-    if (!ownsStorage()) return;
-    try {
-      // Settled in another tab before its storage event came here: the card shows what is left.
-      dropSettled();
-      const remote = conflicts.get(id);
-      if (!remote) { reportLeft(); return; }
-      const journal = readProgressJournal(storage, uid);
-      const local = journal[id];
-      if (!local || (choice !== 'local' && choice !== 'remote')) return;
-      if (choice === 'remote') {
-        // Applied and saved before it counts as taken: if storage is full, the conflict stays to
-        // choose again, and this device's copy does not go up as if built on the cloud's.
-        const changedEvent = applyProgressRecord(storage, id, remote, false);
-        persist({ ...journal, [id]: remote });
-        window.dispatchEvent(changedEvent);
-        remember(id, remote);
-      } else {
-        // Saved first, as in adopt(): if storage is full, the conflict stays to choose again.
-        persist({ ...journal, [id]: { ...local, updatedAt: Math.max(Date.now(), remote.updatedAt + 1, local.updatedAt + 1) } });
-        remember(id, remote);
-      }
-      // Either way the cloud took a write of it: what was refused of it no longer stands, and
-      // 保留本機進度 sends this device's copy again.
-      refused.delete(id);
-      conflicts.delete(id);
-      if (conflicts.size) showConflict();
-      else if (choice === 'local') { report({ status: 'pending', error: '' }); flushNow(); }
-      else void flush();
-    } catch (cause) { error(cause); }
-  };
   report({ status: 'syncing', error: '' });
   const unsubscribe = transport.listen((records) => {
     if (!ownsStorage()) return;
     try {
       assertJournalCurrent();
-      let dropped = false;
-      let ended = false;
+      let send = false;
       for (const [id, value] of Object.entries(records)) {
         const record = parseProgressRecord(id, value);
         if (!record) throw new Error('Invalid progress');
-        const shown = conflicts.has(id);
-        if (adopt(id, record)) dropped = true;
-        if (shown && !conflicts.has(id)) ended = true;
+        if (adopt(id, record)) send = true;
       }
-      // Only after the whole read: a record further on may be in conflict. A refusal or conflict
-      // it ended still shows on the card until a flush reports what is left, which it does not
-      // while an upload waits to retry: then this read says what is left of the conflicts.
-      if (!ready || dropped) {
+      // Only after the whole read: the flush sends each record as the read left it, and says
+      // what is left, a refusal the read ended included.
+      if (!ready || send) {
         ready = true;
-        if (ended && Date.now() < retryAfter) reportLeft();
-        else void flush();
+        void flush();
       }
     } catch (cause) { error(cause); }
   }, error);
@@ -468,7 +477,6 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
   document.addEventListener('visibilitychange', hidden);
   window.addEventListener(PROGRESS_SYNC_NOW_EVENT, syncNow);
   window.addEventListener('online', online);
-  window.addEventListener(PROGRESS_RESOLVE_EVENT, resolve);
   return () => {
     active = false;
     clearTimeout(timeout);
@@ -480,6 +488,5 @@ export function connectProgressSync(storage: Storage, uid: string, transport: Pr
     document.removeEventListener('visibilitychange', hidden);
     window.removeEventListener(PROGRESS_SYNC_NOW_EVENT, syncNow);
     window.removeEventListener('online', online);
-    window.removeEventListener(PROGRESS_RESOLVE_EVENT, resolve);
   };
 }

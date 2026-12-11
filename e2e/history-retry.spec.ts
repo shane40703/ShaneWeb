@@ -76,10 +76,21 @@ for (const paper of [
         drafts: JSON.parse(localStorage.getItem('shaneweb:quiz-progress')!).scopes,
         daily: JSON.parse(localStorage.getItem('shaneweb:practice-session')!),
       }));
-      expect(Object.keys(stored.drafts[scope])).toEqual([firstId]);
-      expect(stored.drafts[scope][firstId].selected).toBeUndefined();
-      expect(stored.drafts[scope][firstId].eliminatedOptions).toBeUndefined();
-      expect(stored.drafts[scope][firstId].startedAt).not.toBe(startedAt);
+      const draft: Record<string, { selected?: number; eliminatedOptions?: number[]; startedAt: string; workAt?: number }> =
+        stored.drafts[scope];
+      if (hasDraft) {
+        // Clearing the old answers is one change: every question of the paper, stamped once, so
+        // another device's older answers stay cleared too.
+        expect(Object.keys(draft).sort()).toEqual(choiceQuestions.map(question => question.id).sort());
+        expect([...new Set(Object.values(draft).map(entry => entry.workAt))]).toEqual([expect.any(Number)]);
+      } else {
+        expect(Object.keys(draft)).toEqual([firstId]);
+      }
+      for (const entry of Object.values(draft)) {
+        expect(entry.selected).toBeUndefined();
+        expect(entry.eliminatedOptions).toBeUndefined();
+        expect(entry.startedAt).not.toBe(startedAt);
+      }
       expect(stored.drafts['paper:construction:113']).toEqual(otherDraft);
       expect(stored.state.attempts).toEqual([attempt]);
       expect(stored.daily).toEqual(dailySession);

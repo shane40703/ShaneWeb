@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { ToastProvider } from '@/components/ui/ui';
+import { applyProgressRecord, PROGRESS_JOURNAL_KEY } from '@/lib/progress-sync';
 import {
   QUIZ_PROGRESS_STORAGE_KEY,
   parseStoredQuizProgress,
@@ -8,7 +9,12 @@ import {
   type QuizProgressByQuestion,
 } from './mock-exam-progress';
 import type { Question, QuizAttempt, SubjectId } from '@/lib/types';
-import { mockExamScope, type MockExamPaper } from './mock-exam';
+import {
+  handInMockExamDraft,
+  hasMockExamDraft,
+  mockExamScope,
+  type MockExamPaper,
+} from './mock-exam';
 import { MockExamPage } from './mock-exam-page';
 import styles from './practice-page.module.css';
 
@@ -197,6 +203,9 @@ function seedDraft(
   writeQuizProgress(mockExamScope(subject, year), progress);
 }
 
+/** The questions of the 法規 114 paper the tests use. */
+const paperIds = ['law-114-01', 'law-114-02', 'law-114-03', 'law-114-04', 'law-114-05'];
+
 function answered(selected: number, elapsedSeconds = 10) {
   return { selected, elapsedSeconds, startedAt: '2026-10-20T00:00:00.000Z' };
 }
@@ -315,7 +324,61 @@ describe('MockExamPage setup', () => {
     expect(storedDraft()['law-114-01']?.elapsedSeconds).toBe(0);
   });
 
-  it('restarts a paper only after confirming, from a fresh draft', async () => {
+  it('starts a paper handed in on another device just after its 交卷, whatever the clocks say', async () => {
+    // This browser took the 交卷 of a device whose clock runs ten minutes ahead, made by a
+    // release that kept no handed-in draft: the sync journal holds none (null) since then.
+    const clearedAt = Date.now() + 10 * 60_000;
+    window.localStorage.setItem(
+      PROGRESS_JOURNAL_KEY,
+      JSON.stringify({
+        'paper-law-114': { version: 1, payload: null, updatedAt: clearedAt, writer: 'phone' },
+      }),
+    );
+    renderAt('/practice/mock-exam?subject=law&year=114');
+
+    const setup = await screen.findByRole('region', { name: '歷屆試題模擬考設定' });
+    fireEvent.click(within(setup).getByRole('button', { name: '開始作答' }));
+    await flush();
+
+    expect(router.snapshot.asPath).toBe('/practice/mock-exam?subject=law&year=114&q=1');
+    // Every question cleared just after the 交卷: an answer made before it, in a copy that
+    // never got there, does not come back, and one made after it on that device stays.
+    const started = storedDraft();
+    expect(Object.keys(started).sort()).toEqual(
+      ['law-114-01', 'law-114-02', 'law-114-03', 'law-114-04', 'law-114-05'],
+    );
+    for (const entry of Object.values(started)) {
+      expect(entry).toMatchObject({ elapsedSeconds: 0, workAt: clearedAt + 1 });
+      expect(entry?.selected).toBeUndefined();
+    }
+  });
+
+  it('starts a paper handed in on another device just after the 交卷 its marked entries tell', async () => {
+    // The 交卷 of a device whose clock runs ten minutes ahead, as this browser took it: the
+    // paper's draft, every question emptied and marked handed in.
+    const handedInAt = Date.now() + 10 * 60_000;
+    seedDraft(handInMockExamDraft({ 'law-114-01': answered(0) }, paperIds, handedInAt));
+    renderAt('/practice/mock-exam?subject=law&year=114');
+
+    const setup = await screen.findByRole('region', { name: '歷屆試題模擬考設定' });
+    expect(within(setup).queryByRole('button', { name: /繼續作答/ })).not.toBeInTheDocument();
+    fireEvent.click(within(setup).getByRole('button', { name: '開始作答' }));
+    await flush();
+
+    expect(router.snapshot.asPath).toBe('/practice/mock-exam?subject=law&year=114&q=1');
+    // Every question just after the 交卷, no longer marked: an answer made before it, in a
+    // copy that never got there, does not come back, and one made after it there stays.
+    const started = storedDraft();
+    expect(Object.keys(started).sort()).toEqual(paperIds);
+    for (const entry of Object.values(started)) {
+      expect(entry).toMatchObject({ elapsedSeconds: 0, workAt: handedInAt + 1 });
+      expect(entry?.handedIn).toBeUndefined();
+      expect(entry?.selected).toBeUndefined();
+    }
+    expect(await screen.findByText('114 年第 1 題題幹')).toBeInTheDocument();
+  });
+
+  it('restarts a paper only after confirming, clearing every question as one change', async () => {
     seedDraft({ 'law-114-01': answered(0), 'law-114-02': answered(1) });
     const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false);
     renderAt('/practice/mock-exam?subject=law&year=114');
@@ -328,8 +391,19 @@ describe('MockExamPage setup', () => {
     fireEvent.click(screen.getByRole('button', { name: /重新開始/ }));
     await flush();
     expect(router.snapshot.asPath).toBe('/practice/mock-exam?subject=law&year=114&q=1');
-    expect(Object.keys(storedDraft())).toEqual(['law-114-01']);
-    expect(storedDraft()['law-114-01']?.selected).toBeUndefined();
+    // Every question of the paper, stamped once, so another device's older answers stay cleared.
+    const restarted = storedDraft();
+    expect(Object.keys(restarted).sort()).toEqual(
+      ['law-114-01', 'law-114-02', 'law-114-03', 'law-114-04', 'law-114-05'],
+    );
+    const stamp = restarted['law-114-01']?.workAt;
+    expect(stamp).toEqual(expect.any(Number));
+    for (const entry of Object.values(restarted)) {
+      expect(entry).toMatchObject({ elapsedSeconds: 0, workAt: stamp });
+      expect(entry?.selected).toBeUndefined();
+      expect(entry?.eliminatedOptions).toBeUndefined();
+    }
+    expect(screen.getByRole('link', { name: '前往第 2 題（未作答）' })).toBeInTheDocument();
   });
 });
 
@@ -810,6 +884,43 @@ describe('MockExamPage answering', () => {
     expect(router.snapshot.asPath).toBe('/practice/mock-exam?subject=law&year=114');
     expect(screen.getByRole('button', { name: '開始作答' })).toBeInTheDocument();
   });
+
+  it('follows another device: a paper handed in there closes here, and its question links lead to the setup', async () => {
+    seedDraft({ 'law-114-01': answered(0) });
+    renderAt('/practice/mock-exam?subject=law&year=114&q=1');
+    expect(await screen.findByText('114 年第 1 題題幹')).toBeInTheDocument();
+
+    // The sync takes that device's 交卷: the paper's draft, emptied and marked handed in.
+    const handedIn = handInMockExamDraft(storedDraft(), paperIds);
+    await act(async () => {
+      applyProgressRecord(window.localStorage, 'paper-law-114', {
+        version: 1,
+        payload: JSON.stringify(handedIn),
+        updatedAt: Date.now(),
+        writer: 'phone',
+      });
+    });
+    await flush();
+
+    expect(router.snapshot.asPath).toBe('/practice/mock-exam?subject=law&year=114');
+    expect(screen.getByRole('button', { name: '開始作答' })).toBeInTheDocument();
+    // Nothing opened a question of it again, nor counted time on it.
+    expect(storedDraft()).toEqual(handedIn);
+    expect(hasMockExamDraft(storedDraft())).toBe(false);
+
+    // A question address of the paper handed in lands on its setup, as one without a draft.
+    cleanup();
+    router.replace.mockClear();
+    renderAt('/practice/mock-exam?subject=law&year=114&q=3');
+    await flush();
+    expect(router.replace).toHaveBeenCalledWith(
+      '/practice/mock-exam?subject=law&year=114',
+      undefined,
+      { shallow: true, scroll: false },
+    );
+    expect(await screen.findByRole('button', { name: '開始作答' })).toBeInTheDocument();
+    expect(storedDraft()).toEqual(handedIn);
+  });
 });
 
 describe('MockExamPage usage statistics', () => {
@@ -1069,7 +1180,16 @@ describe('MockExamPage submitting', () => {
       'law-114-04': false,
       'law-114-05': true,
     });
-    expect(storedDraft()).toEqual({});
+    // The draft stays, every question emptied and marked handed in as one change, so the 交卷
+    // goes up as a change of each: another device's answers from before it do not come back.
+    const handedIn = storedDraft();
+    expect(Object.keys(handedIn).sort()).toEqual(paperIds);
+    const stamp = handedIn['law-114-01']?.workAt;
+    expect(stamp).toEqual(expect.any(Number));
+    for (const entry of Object.values(handedIn)) {
+      expect(entry).toEqual({ elapsedSeconds: 0, startedAt: '', workAt: stamp, handedIn: true });
+    }
+    expect(hasMockExamDraft(handedIn)).toBe(false);
     expect(router.snapshot.asPath).toBe(
       `/practice/mock-exam?subject=law&year=114&result=${encodeURIComponent(attempt.id)}`,
     );

@@ -15,6 +15,16 @@ export interface QuizQuestionProgress {
   updatedAt?: string;
   /** Last time this question was opened; used when resuming on another device. */
   visitedAt?: number;
+  /**
+   * When the answer or strike-outs last changed, as a change stamp (see nextChangeStamp): a
+   * merge of two devices' copies keeps the later change. Time and visits never set it.
+   */
+  workAt?: number;
+  /**
+   * Set by 交卷 on each entry it empties, every question of the paper, all stamped as one change
+   * (see handInMockExamDraft): the entry counts as none, of an attempt handed in.
+   */
+  handedIn?: true;
 }
 
 export type QuizProgressByQuestion = Partial<Record<QuestionId, QuizQuestionProgress>>;
@@ -36,18 +46,28 @@ export type QuizProgressAction =
       startedAt: string;
     };
 
+/** Whether 交卷 emptied this entry (handedIn): it then counts as none. */
+export function isHandedIn(entry: QuizQuestionProgress | undefined) {
+  return entry?.handedIn === true;
+}
+
 export function quizProgressReducer(
   state: QuizProgressByQuestion,
   action: QuizProgressAction,
 ): QuizProgressByQuestion {
-  const current = state[action.questionId] ?? {
+  const held = state[action.questionId];
+  // An entry 交卷 emptied counts as none: the question opens afresh, and keeps the stamp of the
+  // 交卷, which its next change follows.
+  const open = held && !isHandedIn(held) ? held : undefined;
+  const current: QuizQuestionProgress = open ?? {
     elapsedSeconds: 0,
     startedAt: action.startedAt,
+    ...(held?.workAt !== undefined ? { workAt: held.workAt } : {}),
   };
 
   switch (action.type) {
     case 'visit-question':
-      return state[action.questionId]
+      return open
         ? state
         : { ...state, [action.questionId]: current };
     case 'select-answer': {

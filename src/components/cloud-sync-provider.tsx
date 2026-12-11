@@ -62,8 +62,8 @@ import type { QuizAttempt, SyncedNote } from '@/lib/types';
 import type { AppAction } from '@/state/app-reducer';
 import { useAppState } from '@/state/app-state';
 import { ProgressSyncBridge } from './progress-sync-bridge';
-import type { ProgressConflict, ProgressSyncState } from '@/lib/progress-sync-client';
-import { PROGRESS_RESOLVE_EVENT, PROGRESS_SYNC_NOW_EVENT } from '@/lib/progress-events';
+import type { ProgressSyncState } from '@/lib/progress-sync-client';
+import { PROGRESS_SYNC_NOW_EVENT } from '@/lib/progress-events';
 
 // The server applies 難題標記 changes the same way, in its transaction.
 export { applyDifficultChanges, parseCloudDifficultSettings } from '@/lib/difficult-marks';
@@ -83,9 +83,7 @@ interface CloudSyncContextValue {
   error: string;
   /** With status 'paused': when the day's cloud budget comes back (epoch ms), if known. */
   pausedUntil: number | null;
-  progressConflicts: ProgressConflict[];
   syncProgressNow: () => void;
-  resolveProgressConflict: (id: string, choice: 'local' | 'remote') => void;
   signIn: () => Promise<void>;
   signOut: () => Promise<void>;
 }
@@ -1536,7 +1534,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
     await signOut(firebase.auth);
   }, []);
 
-  const progressFailed = progressSync.status === 'error' || progressSync.status === 'conflict';
+  const progressFailed = progressSync.status === 'error';
   const progressPaused = progressSync.status === 'paused';
   const ownPausedUntil = latest(paused.reads, paused.writes);
   const showPause = Boolean(user) && !progressFailed && (ownPausedUntil !== null || progressPaused);
@@ -1552,9 +1550,7 @@ export function CloudSyncProvider({ children }: { children: ReactNode }) {
         error: user && progressFailed ? progressSync.error : error,
         // The later of the two: syncing as a whole resumes only once both have.
         pausedUntil: showPause ? latest(ownPausedUntil, progressPaused ? progressSync.pausedUntil ?? null : null) : null,
-        progressConflicts: user ? progressSync.conflicts ?? [] : [],
         syncProgressNow: () => window.dispatchEvent(new Event(PROGRESS_SYNC_NOW_EVENT)),
-        resolveProgressConflict: (id, choice) => window.dispatchEvent(new CustomEvent(PROGRESS_RESOLVE_EVENT, { detail: { id, choice } })),
         signIn: handleSignIn,
         signOut: handleSignOut,
       }}

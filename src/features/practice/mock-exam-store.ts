@@ -4,6 +4,7 @@ import {
   QUIZ_PROGRESS_STORAGE_KEY,
   type QuizProgressByQuestion,
 } from './mock-exam-progress';
+import { readOwnProgress } from '@/lib/progress-sync';
 import {
   readStoredValue,
   writeStoredValue,
@@ -44,6 +45,17 @@ export function readMockExamDrafts(): string | null {
 
 export function readMockExamDraft(scope: string): QuizProgressByQuestion {
   return parseStoredQuizProgress(readMockExamDrafts())[scope] ?? {};
+}
+
+/**
+ * When a release that kept no handed-in draft cleared this paper's by 交卷, here or on another
+ * device whose copy this browser took: the version of that copy, which holds no draft, in this
+ * browser's sync journal. Undefined while the journal holds a draft of the paper, or nothing of
+ * it. A 交卷 now leaves its draft, emptied and marked, which tells when (mockExamHandedInAt).
+ */
+export function readMockExamClearedAt(scope: string): number | undefined {
+  const own = readOwnProgress(scope.replaceAll(':', '-'));
+  return own?.payload === null ? own.updatedAt : undefined;
 }
 
 /** Replaces one paper's draft; an empty one removes it. */

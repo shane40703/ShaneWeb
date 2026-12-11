@@ -618,7 +618,7 @@ describe('未完成作答進度 (progress-sync-api.ts → /sync/progress)', () =
       body: { id: 'paper-law-114', record: desk, base: older },
     });
     expect((await stored(path))?.data).toEqual(phone);
-    // Built on the phone's (保留本機進度 sends this): the server takes it.
+    // Built on the phone's (a re-sent or merged copy goes up this way): the server takes it.
     await expect(
       writeCloudProgress(account.uid, 'paper-law-114', desk, {
         base: { updatedAt: 2_000, writer: 'phone-0002' },

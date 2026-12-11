@@ -476,7 +476,7 @@ test('progress: an upload built on a version the server no longer holds keeps th
     'nothing written, nothing marked',
   );
 
-  // Built on the phone's version (保留本機進度 sends this): the newer one goes in.
+  // Built on the phone's version (a re-sent or merged copy goes up this way): the newer one goes in.
   sent = await send({
     record: record({ updatedAt: 9_000 }),
     base: { updatedAt: 2_000, writer: 'phone' },

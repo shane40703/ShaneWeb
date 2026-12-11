@@ -9,11 +9,18 @@ import {
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastProvider } from '@/components/ui/ui';
+import { PROGRESS_JOURNAL_KEY } from '@/lib/progress-sync';
 import type { Question, SubjectId } from '@/lib/types';
-import { PRACTICE_SESSION_STORAGE_KEY, type PracticeSession } from './practice-session';
+import {
+  isClearedPracticeSet,
+  PRACTICE_SESSION_STORAGE_KEY,
+  redoPracticeSet,
+  resetPracticeAnswers,
+  type PracticeSession,
+} from './practice-session';
 import { DEFAULT_DRAW_HISTORY_KEY } from './default-practice-draw';
 import { PracticePage } from './practice-page';
-import { keepPracticeResult } from './practice-result-memory';
+import { keepPracticeResult, keepReopenedPracticeSet } from './practice-result-memory';
 import styles from './practice-page.module.css';
 
 type RouteInput = string | { pathname: string; query?: Record<string, string | number> };
@@ -208,6 +215,7 @@ beforeEach(() => {
   window.localStorage.clear();
   window.sessionStorage.clear();
   keepPracticeResult(null);
+  keepReopenedPracticeSet(null);
   // The page the user came from: Back past the set should land here.
   window.history.pushState({ outside: true }, '', '/elsewhere');
   router.left = false;
@@ -250,6 +258,7 @@ function renderAt(url = '/practice/quiz') {
 /** A full reload: the same entry under a new key, and the app's memory starts empty. */
 function reload() {
   keepPracticeResult(null);
+  keepReopenedPracticeSet(null);
   router.reload();
 }
 
@@ -485,6 +494,19 @@ describe('PracticePage setup', () => {
     await screen.findByRole('region', { name: '題目與選項' });
     expect(stored()!.questionIds).toHaveLength(12);
     expect(new Set(stored()!.questionIds).size).toBe(12);
+  });
+
+  it('stamps a new set after the finish this browser took, whatever the clocks say', async () => {
+    // Finished, by a release that kept no finished set, on a device whose clock runs ten minutes
+    // ahead.
+    const clearedAt = Date.now() + 10 * 60_000;
+    window.localStorage.setItem(PROGRESS_JOURNAL_KEY, JSON.stringify({
+      practice: { version: 1, payload: null, updatedAt: clearedAt, writer: 'phone' },
+    }));
+    renderAt();
+    await startOnline();
+    await screen.findByRole('region', { name: '題目與選項' });
+    expect(stored()!.startAt).toBe(clearedAt + 1);
   });
 
   it('starts from the daily defaults and keeps everything but the subject in the advanced options', async () => {
@@ -1235,7 +1257,12 @@ describe('PracticePage answering', () => {
     confirm.mockReturnValue(true);
     fireEvent.click(screen.getByRole('button', { name: /重新選科／設定/ }));
     await screen.findByRole('region', { name: '每日抽題練習設定' });
-    expect(stored()).toBeNull();
+    // Kept cleared, not removed, so the clear goes up like any change; the setup offers no way
+    // back into it.
+    const abandoned = stored()!;
+    expect(abandoned).toMatchObject({ id: 'seeded', answers: {}, drafts: {}, elapsedSeconds: {}, currentIndex: 0 });
+    expect(isClearedPracticeSet(abandoned)).toBe(true);
+    expect(screen.queryByRole('button', { name: '繼續未完成練習' })).not.toBeInTheDocument();
     await waitFor(() => expect(router.snapshot.asPath).toBe('/practice/quiz'));
   });
 });
@@ -1315,6 +1342,41 @@ describe('PracticePage history', () => {
     expect(window.location.pathname).toBe('/elsewhere');
   });
 
+  it.each([
+    [
+      '放棄',
+      () => fireEvent.click(screen.getByRole('button', { name: /重新選科／設定/ })),
+    ],
+    [
+      '完成練習 then 重新選科／抽題',
+      async () => {
+        await finishPractice();
+        await screen.findByText(/% 正確率$/);
+        fireEvent.click(screen.getByRole('button', { name: /重新選科／抽題/ }));
+      },
+    ],
+  ])('keeps Forward on the setup after %s, through a reload too, as when the set was gone', async (_, leave) => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await startFiveQuestions();
+    chooseOption('選項 A');
+    await skipTo(2);
+    await skipTo(3);
+    await leave();
+    await screen.findByRole('region', { name: '每日抽題練習設定' });
+    await settleHistory();
+    // Kept cleared, and its entries still ahead in this tab's history.
+    expect(isClearedPracticeSet(stored()!)).toBe(true);
+    cleanup();
+    reload();
+    renderPage();
+    await screen.findByRole('region', { name: '每日抽題練習設定' });
+    await traverse(1);
+    await settleHistory();
+    expect(screen.queryByRole('region', { name: '題目與選項' })).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: '每日抽題練習設定' })).toBeInTheDocument();
+    expect(router.snapshot.asPath).toBe('/practice/quiz');
+  });
+
   it("never rereads a gone set's question entry as a question of the current set", async () => {
     await startFiveQuestions();
     await skipTo(2);
@@ -1336,6 +1398,162 @@ describe('PracticePage history', () => {
     expect(screen.getByLabelText('第 1 題，共 5 題')).toBeInTheDocument();
     await traverse(-1);
     expect(window.location.pathname).toBe('/elsewhere');
+  });
+
+  /** Finishes a set with an entry for each question, then reloads at the result's address. */
+  async function reloadFinishedAtResult() {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await startFiveQuestions();
+    await skipTo(2);
+    await skipTo(3);
+    await skipTo(4);
+    await finishPractice();
+    await screen.findByText(/% 正確率$/);
+    expect(router.snapshot.query).toEqual({ view: 'result' });
+    cleanup();
+    reload();
+    renderPage();
+    // The blank set from its first question, though it is kept cleared.
+    await screen.findByLabelText('第 1 題，共 5 題');
+    expect(router.snapshot.query).toEqual({ q: '1' });
+    expect(isClearedPracticeSet(stored()!)).toBe(true);
+  }
+
+  async function expectSetupAfter(deltas: number[]) {
+    for (const delta of deltas) {
+      await traverse(delta);
+      await settleHistory();
+      expect(screen.queryByRole('region', { name: '題目與選項' })).not.toBeInTheDocument();
+      expect(screen.getByRole('region', { name: '每日抽題練習設定' })).toBeInTheDocument();
+      expect(router.snapshot.asPath).toBe('/practice/quiz');
+    }
+  }
+
+  it('goes Back through the blank set after a reload of its result, its earlier entries too', async () => {
+    await reloadFinishedAtResult();
+    for (const number of [5, 4, 3, 2, 1]) {
+      await traverse(-1);
+      await screen.findByLabelText(`第 ${number} 題，共 5 題`);
+      expect(router.snapshot.query).toEqual({ q: String(number) });
+      expect(screen.getByRole('button', { name: '確認答案' })).toBeDisabled();
+    }
+    await traverse(-1);
+    expect(window.location.pathname).toBe('/elsewhere');
+  });
+
+  it('keeps the entries added after a reload of the result in the set, for Back and Forward', async () => {
+    await reloadFinishedAtResult();
+    await skipTo(2);
+    await traverse(-1);
+    await screen.findByLabelText('第 1 題，共 5 題');
+    expect(router.snapshot.query).toEqual({ q: '1' });
+    await traverse(1);
+    await screen.findByLabelText('第 2 題，共 5 題');
+    expect(router.snapshot.query).toEqual({ q: '2' });
+  });
+
+  it('keeps the set a reload of its result showed through a trip to the hub, as its result would be', async () => {
+    await reloadFinishedAtResult();
+    await skipTo(2);
+    // Off to the hub and Back: the page mounts anew on the same entry, the app's memory kept.
+    cleanup();
+    renderPage();
+    await screen.findByLabelText('第 2 題，共 5 題');
+    await traverse(-1);
+    await screen.findByLabelText('第 1 題，共 5 題');
+    expect(router.snapshot.query).toEqual({ q: '1' });
+  });
+
+  it.each([
+    [
+      '放棄',
+      () => fireEvent.click(screen.getByRole('button', { name: /重新選科／設定/ })),
+    ],
+    [
+      '完成練習 then 重新選科／抽題',
+      async () => {
+        await finishPractice();
+        await screen.findByText(/% 正確率$/);
+        fireEvent.click(screen.getByRole('button', { name: /重新選科／抽題/ }));
+      },
+    ],
+  ])('leaves the set a reload of its result showed after %s, for Back and Forward too', async (_, leave) => {
+    await reloadFinishedAtResult();
+    await skipTo(2);
+    await leave();
+    await screen.findByRole('region', { name: '每日抽題練習設定' });
+    await settleHistory();
+    // Into its entries from before the reload, the reload's own, and back.
+    await expectSetupAfter([1, 4, -1]);
+  });
+
+  it('leaves the set a reload of its result showed once another device finishes it, for Back and Forward too', async () => {
+    await reloadFinishedAtResult();
+    await skipTo(2);
+    const reopened = stored()!;
+    writeFromOtherTab(resetPracticeAnswers(reopened, reopened.resetAt! + 60_000));
+    await screen.findByRole('region', { name: '每日抽題練習設定' });
+    await settleHistory();
+    await expectSetupAfter([1, 4, -1]);
+  });
+
+  it('forgets the set a reload of its result showed once another set takes its place', async () => {
+    await reloadFinishedAtResult();
+    await skipTo(2);
+    const reopened = stored()!;
+    writeFromOtherTab({
+      ...makeSession({ id: 'other-set', startAt: reopened.resetAt! + 1 }),
+      questionIds: lawQuestions.slice(20, 25).map((question) => question.id),
+    });
+    await settleHistory();
+    await screen.findByLabelText('第 1 題，共 5 題');
+    expect(stored()!.id).toBe('other-set');
+    // The set comes back as it was, from a device that kept it while the other set lost its work
+    // (only one set is kept): gone all the same, as a set finished elsewhere.
+    writeFromOtherTab(reopened);
+    await screen.findByRole('region', { name: '每日抽題練習設定' });
+    await settleHistory();
+    await expectSetupAfter([1, 4, -1]);
+  });
+
+  it.each([
+    [
+      'an option is selected and cleared again',
+      () => {
+        chooseOption('選項 A');
+        chooseOption('選項 A');
+      },
+    ],
+    [
+      'an option is struck out and restored',
+      () => {
+        fireEvent.click(screen.getByRole('button', { name: '刪去選項 B' }));
+        fireEvent.click(screen.getByRole('button', { name: '恢復選項 B' }));
+      },
+    ],
+  ])('keeps the set after Back from its result when %s, for Back, Forward and links', async (_, undo) => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await startFiveQuestions();
+    await skipTo(2);
+    await skipTo(3);
+    await skipTo(4);
+    await finishPractice();
+    await screen.findByText(/% 正確率$/);
+    await traverse(-1);
+    await screen.findByLabelText('第 5 題，共 5 題');
+    undo();
+    // The change dropped the result, and the set holds no work again, as when it was finished.
+    expect(screen.getByRole('button', { name: '確認答案' })).toBeDisabled();
+    expect(isClearedPracticeSet(stored()!)).toBe(true);
+    await traverse(-1);
+    await screen.findByLabelText('第 4 題，共 5 題');
+    expect(router.snapshot.query).toEqual({ q: '4' });
+    await traverse(1);
+    await screen.findByLabelText('第 5 題，共 5 題');
+    expect(router.snapshot.query).toEqual({ q: '5' });
+    act(() => router.link('/practice/quiz?q=2'));
+    await screen.findByLabelText('第 2 題，共 5 題');
+    expect(router.snapshot.query).toEqual({ q: '2' });
   });
 });
 
@@ -1453,6 +1671,30 @@ describe('PracticePage with another tab', () => {
     expect(stored()!.answers).toEqual({ 'law-114-01': { selected: 1, correct: false } });
   });
 
+  it('keeps the set it finished once another tab answers it again and undoes that, as with its result', async () => {
+    seed({ answers: allCorrect, currentIndex: 4 });
+    renderAt('/practice/quiz?q=5');
+    await screen.findByLabelText('第 5 題，共 5 題');
+    submitFromFooter();
+    await screen.findByText('100% 正確率');
+    const finished = stored()!;
+    const id = lawQuestions[0].id;
+    // A tab reopened by a reload of the result's address selects an option, which drops the
+    // result here, then clears it again.
+    writeFromOtherTab({
+      ...finished,
+      drafts: { [id]: 1 },
+      changedAt: { [id]: finished.resetAt! + 1 },
+    });
+    await waitFor(() => expect(router.snapshot.query).toEqual({ q: '1' }));
+    expect(screen.queryByText('100% 正確率')).not.toBeInTheDocument();
+    writeFromOtherTab({ ...finished, changedAt: { [id]: finished.resetAt! + 2 } });
+    expect(isClearedPracticeSet(stored()!)).toBe(true);
+    await traverse(-1);
+    await screen.findByLabelText('第 5 題，共 5 題');
+    expect(router.snapshot.query).toEqual({ q: '5' });
+  });
+
   it("switches to another tab's new set and its subject, and to the setup when that tab clears it", async () => {
     seed({});
     renderAt('/practice/quiz?q=3');
@@ -1472,6 +1714,123 @@ describe('PracticePage with another tab', () => {
     await screen.findByRole('region', { name: '每日抽題練習設定' });
     expect(screen.getByRole('radio', { name: /建築環境控制/ })).not.toBeChecked();
     await waitFor(() => expect(router.snapshot.asPath).toBe('/practice/quiz'));
+  });
+});
+
+// The sync puts another device's copy in storage and announces it as another tab's write.
+describe('PracticePage with another device', () => {
+  const answered = {
+    answers: { 'law-114-01': { selected: 0, correct: true } },
+    changedAt: { 'law-114-01': 1_000 },
+    startAt: 500,
+    currentIndex: 2,
+  };
+
+  it('leaves the set for the setup when another device finished or gave it up, and offers no way back into it', async () => {
+    const session = seed(answered);
+    renderAt('/practice/quiz?q=3');
+    await screen.findByLabelText('第 3 題，共 5 題');
+    // As 完成練習 or 放棄 there keeps it: cleared, after anything this page held of it.
+    writeFromOtherTab(resetPracticeAnswers(session, 2_000));
+    await screen.findByRole('region', { name: '每日抽題練習設定' });
+    await waitFor(() => expect(router.snapshot.asPath).toBe('/practice/quiz'));
+    expect(screen.queryByRole('button', { name: '繼續未完成練習' })).not.toBeInTheDocument();
+    expect(stored()).toMatchObject({ id: 'seeded', answers: {}, resetAt: 2_000 });
+    // Its question addresses lead to the setup too, and so they do when the page opens anew.
+    act(() => router.link('/practice/quiz?q=2'));
+    await waitFor(() => expect(router.snapshot.asPath).toBe('/practice/quiz'));
+    expect(screen.getByRole('region', { name: '每日抽題練習設定' })).toBeInTheDocument();
+    cleanup();
+    renderAt('/practice/quiz?q=2');
+    await screen.findByRole('region', { name: '每日抽題練習設定' });
+    await waitFor(() => expect(router.snapshot.asPath).toBe('/practice/quiz'));
+    expect(screen.queryByRole('region', { name: '題目與選項' })).not.toBeInTheDocument();
+  });
+
+  it('shows the set another device drew in place of this one, from its first question', async () => {
+    seed(answered);
+    renderAt('/practice/quiz?q=3');
+    await screen.findByLabelText('第 3 題，共 5 題');
+    // Just drawn there: no work yet, only its start.
+    writeFromOtherTab(
+      makeSession({
+        id: 'drawn-there',
+        subject: 'env',
+        questionIds: envQuestions.slice(0, 4).map((question) => question.id),
+        startAt: 3_000,
+      }),
+    );
+    await screen.findByLabelText('第 1 題，共 4 題');
+    await waitFor(() => expect(router.snapshot.query).toEqual({ q: '1' }));
+  });
+
+  it('shows the set another device redid from its first question, but keeps its own question over answers made here after', async () => {
+    const session = seed(answered);
+    renderAt('/practice/quiz?q=3');
+    await screen.findByLabelText('第 3 題，共 5 題');
+    // Redone there before this page's answer: the sync keeps that answer, and this page stays.
+    const merged = { ...session, startAt: 900, resetAt: 900, currentIndex: 0 };
+    writeFromOtherTab(merged);
+    await settleHistory();
+    expect(screen.getByLabelText('第 3 題，共 5 題')).toBeInTheDocument();
+    expect(router.snapshot.query).toEqual({ q: '3' });
+    // 完成練習 then 重做 there after it, in one upload: the set started again, with no work yet.
+    writeFromOtherTab({ ...redoPracticeSet(merged, 2_000), currentIndex: 0 });
+    await screen.findByLabelText('第 1 題，共 5 題');
+    await waitFor(() => expect(router.snapshot.query).toEqual({ q: '1' }));
+    expect(stored()).toMatchObject({ answers: {}, startAt: 2_000, resetAt: 2_000 });
+  });
+
+  it('keeps its question and its history when a tab of the previous release dropped the times the cloud brings back', async () => {
+    seed(answered);
+    renderAt('/practice/quiz?q=1');
+    await screen.findByLabelText('第 1 題，共 5 題');
+    fireEvent.click(screen.getByRole('button', { name: /下一題/ }));
+    await screen.findByLabelText('第 2 題，共 5 題');
+    fireEvent.click(screen.getByRole('button', { name: '跳過' }));
+    await screen.findByLabelText('第 3 題，共 5 題');
+    // A tab of the previous release in this browser writes the set: it keeps no times.
+    const { startAt, changedAt, ...old } = stored()!;
+    writeFromOtherTab(old);
+    // The cloud's copy, merged with that one, brings the start back: no redo there.
+    writeFromOtherTab({ ...old, startAt, changedAt });
+    await settleHistory();
+    expect(screen.getByLabelText('第 3 題，共 5 題')).toBeInTheDocument();
+    expect(router.snapshot.query).toEqual({ q: '3' });
+    await traverse(-1);
+    await screen.findByLabelText('第 2 題，共 5 題');
+    await traverse(-1);
+    await screen.findByLabelText('第 1 題，共 5 題');
+  });
+
+  it('keeps showing the result of the set it finished when another device gives that set up, finishes or redoes it after', async () => {
+    const session = seed({ answers: allCorrect, currentIndex: 4, startAt: 500 });
+    renderAt('/practice/quiz?q=5');
+    await screen.findByLabelText('第 5 題，共 5 題');
+    submitFromFooter();
+    await screen.findByText('100% 正確率');
+    const finishedAt = stored()!.resetAt!;
+    writeFromOtherTab(resetPracticeAnswers(session, finishedAt + 60_000));
+    await settleHistory();
+    expect(screen.getByText('100% 正確率')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /重做這組題目/ })).toBeInTheDocument();
+    writeFromOtherTab(redoPracticeSet(session, finishedAt + 120_000));
+    await settleHistory();
+    expect(screen.getByText('100% 正確率')).toBeInTheDocument();
+    expect(router.snapshot.query).toEqual({ view: 'result' });
+  });
+
+  it('offers no way back into a set kept cleared, though another device kept time on another of its questions after', async () => {
+    seed({ elapsedSeconds: { 'law-114-03': 40 }, currentIndex: 2, startAt: 500, resetAt: 1_000 });
+    renderAt('/practice/quiz');
+    await chooseDefaultSubject();
+    expect(screen.queryByRole('button', { name: '繼續未完成練習' })).not.toBeInTheDocument();
+    // A set with work, or redone (started again as it was cleared), still offers it.
+    cleanup();
+    seed({ elapsedSeconds: { 'law-114-03': 40 }, currentIndex: 2, startAt: 1_000, resetAt: 1_000 });
+    renderAt('/practice/quiz');
+    await chooseDefaultSubject();
+    expect(screen.getByRole('button', { name: '繼續未完成練習' })).toBeInTheDocument();
   });
 });
 

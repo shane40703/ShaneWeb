@@ -5,6 +5,7 @@ import { IconListCheck } from '@tabler/icons-react';
 import { Button, useToast } from '@/components/ui/ui';
 import uiStyles from '@/components/ui/ui.module.css';
 import { quizPracticeMode, trackPractice } from '@/lib/analytics';
+import { stampNewPracticeSet } from '@/lib/progress-sync';
 import { readStoredValue, writeStoredValue } from '@/lib/storage';
 import { pickRandomItems } from '@/lib/study';
 import type { Question, SubjectId } from '@/lib/types';
@@ -58,7 +59,7 @@ export function SubjectPracticeButton({
       : source === 'wrong' ? wrongDraws.choose(subject, candidates, wrongCounts, count)
       : pickRandomItems(candidates, count);
     const session = {
-      ...createPracticeSessionFromQuestions(selected, subject, shuffleOptions),
+      ...stampNewPracticeSet(createPracticeSessionFromQuestions(selected, subject, shuffleOptions)),
       reviewSource: source,
     };
     const saved = writeStoredValue(PRACTICE_SESSION_STORAGE_KEY, JSON.stringify(session));

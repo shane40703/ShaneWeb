@@ -2,7 +2,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Timestamp } from 'firebase-admin/firestore';
 import { DEFAULT_THEME_PALETTES } from '@/lib/theme';
-import { MAX_PROGRESS_BYTES, normalizeProgress } from '@/lib/progress-sync';
+import {
+  MAX_PROGRESS_BYTES,
+  normalizeProgress,
+  readLocalProgress,
+} from '@/lib/progress-sync';
+import { handInMockExamDraft } from '@/features/practice/mock-exam';
+import { QUIZ_PROGRESS_STORAGE_KEY } from '@/features/practice/mock-exam-progress';
+import {
+  PRACTICE_SESSION_STORAGE_KEY,
+  redoPracticeSet,
+  resetPracticeAnswers,
+  type PracticeSession,
+} from '@/features/practice/practice-session';
 import { fakeRequest, fakeResponse, type FakeRequestInit } from '@/test/cloud-route';
 import { CloudError } from './errors.server';
 import { createCloudRouter } from './router.server';
@@ -327,6 +339,76 @@ describe('progress uploads', () => {
       expect(stored).toBe(canonical);
     }
     expect(canonical.length).toBeLessThan(1_000);
+  });
+
+  it('stores a cleared set or paper as the browser sends it, byte for byte, with one stamp per meaning', () => {
+    /** What the browser sends of what its pages saved (readLocalProgress). */
+    const sent = (key: string, value: unknown) =>
+      readLocalProgress({
+        getItem: (name: string) => (name === key ? JSON.stringify(value) : null),
+      } as Storage);
+    const set: PracticeSession = {
+      version: 1,
+      id: 'daily-1',
+      subject: 'law',
+      rangeStart: 113,
+      rangeEnd: 114,
+      category: 'all',
+      questionIds: ['law-114-01', 'law-114-02'],
+      optionOrders: {},
+      drafts: { 'law-114-02': 3 },
+      answers: { 'law-114-01': { selected: 1, correct: false } },
+      eliminated: {},
+      elapsedSeconds: { 'law-114-01': 30 },
+      currentIndex: 1,
+      startAt: 1_000,
+      changedAt: { 'law-114-01': 2_000, 'law-114-02': 2_500 },
+    };
+    const uploads = [
+      [
+        'practice',
+        sent(PRACTICE_SESSION_STORAGE_KEY, resetPracticeAnswers(set, 3_000)).practice,
+      ],
+      [
+        'practice',
+        sent(PRACTICE_SESSION_STORAGE_KEY, redoPracticeSet(set, 3_000)).practice,
+      ],
+      [
+        'paper-law-114',
+        sent(QUIZ_PROGRESS_STORAGE_KEY, {
+          version: 2,
+          scopes: {
+            'paper:law:114': handInMockExamDraft(
+              JSON.parse(draft),
+              ['law-114-01', 'law-114-02'],
+              4_000,
+            ),
+          },
+        })['paper-law-114'],
+      ],
+    ] as const;
+    for (const [id, payload] of uploads) {
+      expect(readProgressUpload({ id, record: record({ payload }) }).record.payload).toBe(
+        payload,
+      );
+    }
+    // The clear and the start, each once: no question's stamp at or before the clear.
+    const [[, finished], [, redone]] = uploads;
+    expect(JSON.parse(finished)).toMatchObject({ startAt: 1_000, resetAt: 3_000 });
+    expect(JSON.parse(redone)).toMatchObject({ startAt: 3_000, resetAt: 3_000 });
+    for (const payload of [finished, redone]) {
+      expect(JSON.parse(payload)).not.toHaveProperty('changedAt');
+    }
+    // Stamps that tell nothing more, as from an older release, are not kept.
+    const stale = JSON.stringify({
+      ...JSON.parse(finished),
+      workAt: 3_000,
+      changedAt: { 'law-114-01': 2_000, 'law-114-02': 3_000 },
+    });
+    expect(
+      readProgressUpload({ id: 'practice', record: record({ payload: stale }) }).record
+        .payload,
+    ).toBe(finished);
   });
 
   it('refuses ids and record shapes the rules refused', () => {

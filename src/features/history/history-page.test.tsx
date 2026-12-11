@@ -16,6 +16,7 @@ import {
 } from '@/lib/study';
 import { loadAllQuestions } from '@/server/question-bank.server';
 import { AppStateProvider } from '@/state/app-state';
+import { PROGRESS_JOURNAL_KEY } from '@/lib/progress-sync';
 import {
   PRACTICE_SESSION_STORAGE_KEY,
   type PracticeSession,
@@ -29,6 +30,7 @@ import {
   readMockExamDraft,
   subscribeToMockExamDrafts,
 } from '@/features/practice/mock-exam-store';
+import { handInMockExamDraft } from '@/features/practice/mock-exam';
 
 const router = vi.hoisted(() => ({ push: vi.fn() }));
 vi.mock('next/router', () => ({ useRouter: () => router }));
@@ -299,6 +301,71 @@ describe('HistoryPage', () => {
     render(<ToastProvider><AppStateProvider><HistoryPage questions={paperQuestions} /></AppStateProvider></ToastProvider>);
     fireEvent.click(await screen.findByRole('button', { name: /繼續作答 115 年/ }));
     expect(readMockExamDraft('paper:law:115')).toHaveProperty('law-115-01');
+  });
+
+  it('creates the next paper draft just after the 交卷 of it this browser took, over every question of the paper, whatever the clocks say', async () => {
+    const attempt = createAttempt({ mode: 'paper', source: paperQuestions, answers: {},
+      startedAt: '2026-10-24T00:00:00.000Z', elapsedSeconds: 60 });
+    const state = createDefaultState();
+    state.attempts = [attempt];
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    // Handed in on a device whose clock runs ten minutes ahead.
+    const clearedAt = Date.now() + 10 * 60_000;
+    localStorage.setItem(PROGRESS_JOURNAL_KEY, JSON.stringify({
+      'paper-law-115': { version: 1, payload: null, updatedAt: clearedAt, writer: 'phone' },
+    }));
+    // The page has the paper's questions, as it loads those of the subject.
+    const nextPaper = questions.filter((question) =>
+      question.subject === 'law' && question.year === 115 && question.format !== 'written');
+    expect(nextPaper.length).toBeGreaterThan(1);
+    render(<ToastProvider><AppStateProvider><HistoryPage questions={[...paperQuestions, ...nextPaper]} /></AppStateProvider></ToastProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: /繼續作答 115 年/ }));
+    // Every question cleared just after the 交卷, not the first alone: another device's answers
+    // from before it stay cleared on each.
+    const cleared = { elapsedSeconds: 0, startedAt: expect.any(String), workAt: clearedAt + 1 };
+    expect(readMockExamDraft('paper:law:115')).toEqual(
+      Object.fromEntries(nextPaper.map((question) => [question.id, cleared])));
+  });
+
+  it('leaves a 交卷 to carry to the paper’s own setup while the page has none of its questions', async () => {
+    const attempt = createAttempt({ mode: 'paper', source: paperQuestions, answers: {},
+      startedAt: '2026-10-24T00:00:00.000Z', elapsedSeconds: 60 });
+    const state = createDefaultState();
+    state.attempts = [attempt];
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(PROGRESS_JOURNAL_KEY, JSON.stringify({
+      'paper-law-115': { version: 1, payload: null, updatedAt: Date.now() - 60_000, writer: 'phone' },
+    }));
+    analytics.trackPractice.mockClear();
+    // Only the 114 paper's questions are here: those of 115 are still loading.
+    render(<ToastProvider><AppStateProvider><HistoryPage questions={paperQuestions} /></AppStateProvider></ToastProvider>);
+    const link = await screen.findByRole('button', { name: /繼續作答 115 年/ });
+    expect(link).toHaveAttribute('href', '/practice/mock-exam?subject=law&year=115&q=1');
+    fireEvent.click(link);
+    // No draft: the paper's page opens on its setup, whose 開始作答 knows every question.
+    expect(readMockExamDraft('paper:law:115')).toEqual({});
+    expect(analytics.trackPractice).not.toHaveBeenCalled();
+  });
+
+  it('creates the next paper draft just after the 交卷 its marked entries tell, with none of its questions loaded', async () => {
+    const attempt = createAttempt({ mode: 'paper', source: paperQuestions, answers: {},
+      startedAt: '2026-10-24T00:00:00.000Z', elapsedSeconds: 60 });
+    const state = createDefaultState();
+    state.attempts = [attempt];
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    // Handed in on a device whose clock runs ten minutes ahead: the paper's draft, every question
+    // emptied and marked, as this browser took it.
+    const handedInAt = Date.now() + 10 * 60_000;
+    const nextIds = ['law-115-01', 'law-115-02', 'law-115-03'];
+    writeQuizProgress('paper:law:115', handInMockExamDraft({}, nextIds, handedInAt));
+    // Only the 114 paper's questions are here: those of 115 are still loading.
+    render(<ToastProvider><AppStateProvider><HistoryPage questions={paperQuestions} /></AppStateProvider></ToastProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: /繼續作答 115 年/ }));
+    // A draft handed in is none to go on with: every question it marked is cleared just after
+    // the 交卷, unmarked, so another device's answers from before it stay cleared on each.
+    const cleared = { elapsedSeconds: 0, startedAt: expect.any(String), workAt: handedInAt + 1 };
+    expect(readMockExamDraft('paper:law:115')).toEqual(
+      Object.fromEntries(nextIds.map((id) => [id, cleared])));
   });
 
   it('keeps local history usable when one subject bank fails to load', async () => {
@@ -686,6 +753,23 @@ describe('HistoryPage', () => {
       confirm.mockRestore();
     });
 
+    it('starts the 每日抽題練習 set again after the finish this browser took, whatever the clocks say', async () => {
+      // Finished, by a release that kept no finished set, on a device whose clock runs ten
+      // minutes ahead.
+      const clearedAt = Date.now() + 10 * 60_000;
+      localStorage.setItem(PROGRESS_JOURNAL_KEY, JSON.stringify({
+        practice: { version: 1, payload: null, updatedAt: clearedAt, writer: 'phone' },
+      }));
+      renderHistory([practiceAttempt], questions, true);
+      const group = await screen.findByLabelText('每日抽題練習作答紀錄');
+      fireEvent.click(within(group).getByRole('button', { name: '再做一次' }));
+
+      expect(router.push).toHaveBeenCalledWith('/practice/quiz?q=1');
+      expect(
+        JSON.parse(window.localStorage.getItem(PRACTICE_SESSION_STORAGE_KEY)!),
+      ).toMatchObject({ questionIds: practiceAttempt.questionIds, answers: {}, startAt: clearedAt + 1 });
+    });
+
     it('stays put and says why when the browser cannot save the new set', async () => {
       const setItem = Storage.prototype.setItem;
       const spy = vi
@@ -782,11 +866,63 @@ describe('HistoryPage', () => {
       fireEvent.click(retry);
       expect(router.push).toHaveBeenCalledWith('/practice/mock-exam?subject=law&year=114&q=1');
       const drafts = parseStoredQuizProgress(localStorage.getItem(QUIZ_PROGRESS_STORAGE_KEY));
-      expect(drafts['paper:law:114']).toEqual({
-        'law-114-01': { elapsedSeconds: 0, startedAt: expect.any(String) },
-      });
+      // Every question cleared as one change, stamped once, so another device's older answers
+      // stay cleared too.
+      const stamp = drafts['paper:law:114']?.['law-114-01']?.workAt;
+      expect(stamp).toEqual(expect.any(Number));
+      const cleared = { elapsedSeconds: 0, startedAt: expect.any(String), workAt: stamp };
+      expect(drafts['paper:law:114']).toEqual({ 'law-114-01': cleared, 'law-114-02': cleared });
       expect(drafts['paper:env:113']).toEqual(otherDraft);
       expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).attempts).toEqual([paperAttempt]);
+      confirm.mockRestore();
+    });
+
+    it('starts a paper again just after the 交卷 this browser took, whatever the clocks say', async () => {
+      const paperAttempt = createAttempt({
+        mode: 'paper', source: paperQuestions, answers: {},
+        startedAt: '2026-07-25T00:00:00.000Z', elapsedSeconds: 60,
+      });
+      // Handed in on a device whose clock runs ten minutes ahead: no draft is left to replace.
+      const clearedAt = Date.now() + 10 * 60_000;
+      localStorage.setItem(PROGRESS_JOURNAL_KEY, JSON.stringify({
+        'paper-law-114': { version: 1, payload: null, updatedAt: clearedAt, writer: 'phone' },
+      }));
+      const confirm = vi.spyOn(window, 'confirm');
+      renderHistory([paperAttempt]);
+      const group = await screen.findByLabelText('114 年作答紀錄');
+      fireEvent.click(group.querySelector('summary')!);
+      fireEvent.click(within(group).getByRole('button', { name: '再做一次' }));
+
+      expect(confirm).not.toHaveBeenCalled();
+      expect(router.push).toHaveBeenCalledWith('/practice/mock-exam?subject=law&year=114&q=1');
+      // Every question cleared just after the 交卷: an answer made before it, in a copy that
+      // never got there, does not come back.
+      const cleared = { elapsedSeconds: 0, startedAt: expect.any(String), workAt: clearedAt + 1 };
+      expect(readMockExamDraft('paper:law:114')).toEqual({ 'law-114-01': cleared, 'law-114-02': cleared });
+      confirm.mockRestore();
+    });
+
+    it('starts a paper again just after the 交卷 its marked entries tell, with nothing to confirm', async () => {
+      const paperAttempt = createAttempt({
+        mode: 'paper', source: paperQuestions, answers: {},
+        startedAt: '2026-07-25T00:00:00.000Z', elapsedSeconds: 60,
+      });
+      // Handed in on a device whose clock runs ten minutes ahead, as this browser took it.
+      const handedInAt = Date.now() + 10 * 60_000;
+      writeQuizProgress('paper:law:114', handInMockExamDraft({
+        'law-114-02': { selected: 1, elapsedSeconds: 20, startedAt: '2026-10-24T00:00:00.000Z' },
+      }, ['law-114-01', 'law-114-02'], handedInAt));
+      const confirm = vi.spyOn(window, 'confirm');
+      renderHistory([paperAttempt]);
+      const group = await screen.findByLabelText('114 年作答紀錄');
+      fireEvent.click(group.querySelector('summary')!);
+      fireEvent.click(within(group).getByRole('button', { name: '再做一次' }));
+
+      // A paper handed in holds nothing to lose.
+      expect(confirm).not.toHaveBeenCalled();
+      expect(router.push).toHaveBeenCalledWith('/practice/mock-exam?subject=law&year=114&q=1');
+      const cleared = { elapsedSeconds: 0, startedAt: expect.any(String), workAt: handedInAt + 1 };
+      expect(readMockExamDraft('paper:law:114')).toEqual({ 'law-114-01': cleared, 'law-114-02': cleared });
       confirm.mockRestore();
     });
 
