@@ -9,6 +9,8 @@ import {
 import { CloudError } from './errors.server';
 import { AccountMeter } from './limits.server';
 import {
+  ALL_FINISHED_GRACE_MS,
+  allFinished,
   countReads,
   documentBytes,
   MAX_DOCUMENT_BYTES,
@@ -756,6 +758,77 @@ describe('operations by count, for the request log', () => {
     await fs.set(fakeRef('a/1') as never, { n: 1 });
     await fs.getDoc(fakeRef('a/1') as never);
     expect(fs.leases()).toEqual(['new', 'renewal']);
+  });
+
+  it('answers operations run side by side once all have finished, then with the first failure', async () => {
+    const slow = Promise.withResolvers<string>();
+    const later = Promise.withResolvers<void>();
+    let answered = false;
+    const run = allFinished([
+      slow.promise,
+      Promise.reject(new Error('first')),
+      later.promise.then(() => {
+        throw new Error('second');
+      }),
+    ]).finally(() => {
+      answered = true;
+    });
+    run.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // A failure is in, but the others are still reading.
+    expect(answered).toBe(false);
+    later.resolve();
+    slow.resolve('read');
+    await expect(run).rejects.toThrow('first');
+    await expect(allFinished([Promise.resolve(1), 'two'])).resolves.toEqual([1, 'two']);
+  });
+
+  it('answers with the failure that came first, as Promise.all does, wherever it is in the list', async () => {
+    const listedFirst = Promise.withResolvers<never>();
+    const failedFirst = Promise.withResolvers<never>();
+    const run = allFinished([listedFirst.promise, failedFirst.promise]);
+    run.catch(() => undefined);
+    // The count of likes fails at once with unavailable, the replies a moment later otherwise.
+    failedFirst.reject(new CloudError('unavailable', 'Firestore is unavailable'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    listedFirst.reject(new CloudError('failed-precondition', 'Needs an index'));
+    await expect(run).rejects.toMatchObject({ code: 'unavailable' });
+  });
+
+  it('waits for the others at most its grace after a failure, so a stalled read cannot hold the answer', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const graceMs of [undefined, 300]) {
+        const wait = graceMs ?? ALL_FINISHED_GRACE_MS;
+        let answered = false;
+        const run = allFinished(
+          [new Promise<never>(() => {}), Promise.reject(new Error('refused'))],
+          graceMs,
+        ).finally(() => {
+          answered = true;
+        });
+        run.catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(wait - 1);
+        expect(answered).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(answered).toBe(true);
+        await expect(run).rejects.toThrow('refused');
+      }
+      // Nothing failed: a slow read is waited for, however long it takes.
+      const slow = Promise.withResolvers<string>();
+      let answered = false;
+      const run = allFinished([slow.promise, Promise.resolve(1)]).finally(() => {
+        answered = true;
+      });
+      await vi.advanceTimersByTimeAsync(10 * ALL_FINISHED_GRACE_MS);
+      expect(answered).toBe(false);
+      slow.resolve('read');
+      await expect(run).resolves.toEqual(['read', 1]);
+      // No timer is left behind once it answered.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

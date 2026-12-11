@@ -724,6 +724,57 @@ export class Metered {
   }
 }
 
+/** How long the other operations run side by side still have to finish once one has failed. */
+export const ALL_FINISHED_GRACE_MS = 5_000;
+
+/**
+ * Promise.all for operations run side by side, but answering only once every one has finished,
+ * then with the failure that came first, as Promise.all does. Promise.all answers at the first
+ * failure while the others still read and charge the ledger: the request's log line and
+ * X-Cloud-Cost would then leave out what they read. Not past `graceMs` after that failure,
+ * though: a read stalled inside Firestore would hold the answer until the function's time runs
+ * out, which leaves no log line at all. What such a read costs is then left out of it.
+ */
+export async function allFinished<T extends readonly unknown[] | []>(
+  operations: T,
+  graceMs = ALL_FINISHED_GRACE_MS,
+): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  let failure: { reason: unknown } | undefined;
+  let failed!: () => void;
+  const firstFailure = new Promise<void>((resolve) => {
+    failed = resolve;
+  });
+  // Unknowns here; the answer takes the operations' own types again below.
+  const settled = Promise.allSettled(
+    (operations as readonly unknown[]).map((operation) =>
+      Promise.resolve(operation).catch((reason: unknown) => {
+        if (!failure) {
+          failure = { reason };
+          failed();
+        }
+        throw reason;
+      }),
+    ),
+  );
+  let answered = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const results = await Promise.race([
+    settled,
+    firstFailure.then(
+      () =>
+        new Promise<undefined>((resolve) => {
+          if (!answered) timer = setTimeout(resolve, graceMs, undefined);
+        }),
+    ),
+  ]);
+  answered = true;
+  clearTimeout(timer);
+  if (failure) throw failure.reason;
+  return results!.map((result) => (result as PromiseFulfilledResult<unknown>).value) as {
+    -readonly [K in keyof T]: Awaited<T[K]>;
+  };
+}
+
 interface MillisLike {
   toMillis(): number;
 }

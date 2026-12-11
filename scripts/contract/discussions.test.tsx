@@ -261,6 +261,7 @@ describe('討論區 (shared-discussions.ts → /discussions/*)', () => {
       authorId: author.uid,
       authorName: '匿名使用者',
       likedByCurrentUser: false,
+      likePending: false,
       ownedByCurrentUser: false,
       hasOlderReplies: false,
       likesLimited: false,

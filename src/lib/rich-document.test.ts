@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   RICH_DOCUMENT_PREFIX, cleanRichDocument, mergeRichTextValues, parseRichDocument,
-  richDocumentText, safeRichColor, serializeRichDocument, toRichDocument,
+  richDocumentText, safeRichColor, sameRichText, serializeRichDocument, toRichDocument,
 } from './rich-document';
 import { stripTextFormatting } from './text-formatting';
 
@@ -56,5 +56,21 @@ describe('stored rich documents', () => {
     expect(stripTextFormatting(merged)).toBe('舊筆記\n\n新筆記');
     expect(parseRichDocument(merged)?.content?.[2].content?.[0].marks).toEqual([{ type: 'bold' }]);
     expect(mergeRichTextValues('舊', '新')).toBe('舊\n\n新');
+  });
+
+  it('tells the same note however it was stored: from before rich text, marks in any order, text in pieces', () => {
+    const stored = (content: unknown[]) => RICH_DOCUMENT_PREFIX + JSON.stringify({ type: 'doc', content: [{ type: 'paragraph', content }] });
+    expect(sameRichText('舊的筆記', serializeRichDocument(toRichDocument('舊的筆記')))).toBe(true);
+    expect(sameRichText('舊的\n筆記', serializeRichDocument(toRichDocument('舊的\n筆記')))).toBe(true);
+    // The editor keeps marks in an order of its own, and joins text with the same marks.
+    expect(sameRichText('_**重點**_', stored([{ type: 'text', text: '重點', marks: [{ type: 'bold' }, { type: 'italic' }] }]))).toBe(true);
+    expect(sameRichText(stored([{ type: 'text', text: '舊的' }, { type: 'text', text: '筆記' }]), '舊的筆記')).toBe(true);
+    expect(sameRichText('', serializeRichDocument({ type: 'doc', content: [{ type: 'paragraph' }] }))).toBe(true);
+    // Different text, marks, colours or lines are different notes.
+    expect(sameRichText('舊的筆記', '新的筆記')).toBe(false);
+    expect(sameRichText('**舊的筆記**', '舊的筆記')).toBe(false);
+    expect(sameRichText('!!舊的筆記!!', '**舊的筆記**')).toBe(false);
+    expect(sameRichText('舊的\n筆記', '舊的筆記')).toBe(false);
+    expect(sameRichText('舊的筆記', '')).toBe(false);
   });
 });

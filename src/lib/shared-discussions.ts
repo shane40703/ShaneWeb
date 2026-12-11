@@ -983,6 +983,8 @@ function reactionsOf(
         : Math.max(Number(liked), likes + Number(liked) - Number(likedByMe)),
     likesLimited: fetched?.likesLimited ?? false,
     likedByCurrentUser: liked,
+    // This account's like or unlike the server has not answered yet (see toggleLike).
+    likePending: like?.pending === true,
     hasOlderReplies: Boolean(fetched?.nextCursor),
     reactionsReady: Boolean(fetched),
   };
@@ -1534,7 +1536,12 @@ export function useSharedDiscussions(
       }
       const activeUser = requireUser();
       if (!getFirebaseServices()) return;
-      const previous = overlay.likes[`${postId}/${activeUser.uid}`];
+      // One like or unlike of a post per account at a time: until the server answers, another
+      // press does nothing (the post says likePending, and its button is busy). So what a
+      // failure puts back is always what the server last answered, never a press still on its
+      // way, and the requests reach the server in the order they were pressed.
+      const previous = overlaySnapshot().likes[`${postId}/${activeUser.uid}`];
+      if (previous?.pending) return;
       // The count as shown, give or take this like: the page reads no count again, and the one
       // it read is from before the like. A heart showing an older state (changed on another
       // device since the page loaded) counts the same way, since that read is older still.
@@ -1560,12 +1567,11 @@ export function useSharedDiscussions(
           activeUser.uid,
           previous ? previous.liked : null,
           previous?.likes,
-          previous?.pending === true,
         );
         throw error;
       }
     },
-    [dispatch, enabled, goneFrom, overlay, posts, requireUser],
+    [dispatch, enabled, goneFrom, posts, requireUser],
   );
 
   const reportPost = useCallback(

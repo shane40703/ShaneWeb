@@ -37,6 +37,7 @@ import { nextUsageReset, usageDay } from './day.server';
 import { CloudError } from './errors.server';
 import type { CloudContext } from './handler.server';
 import {
+  allFinished,
   MAX_DOCUMENT_BYTES,
   millisOf,
   sizeUnits,
@@ -665,7 +666,8 @@ async function readPostReactions(ctx: CloudContext) {
     throw notFound();
   }
   if (anchor) return replyPage(ctx, postId, scope, anchor);
-  const [page, count] = await Promise.all([
+  // Both finish before a failure answers, so the request's log counts what each read.
+  const [page, count] = await allFinished([
     replyPage(ctx, postId, scope),
     ctx.fs.count(ref.collection('likes'), { upTo: LIKE_COUNT_LIMIT }),
   ]);
@@ -689,7 +691,7 @@ async function legacyReactions(ctx: CloudContext) {
     Object.create(null);
   for (const doc of docs) {
     if (!parseCloudDiscussionPost(doc.id, doc.data(), doc.createTime)) continue;
-    const [page, likes] = await Promise.all([
+    const [page, likes] = await allFinished([
       // Three reply previews share the response. A quarter remains for post IDs and old liker IDs.
       replyPage(
         ctx,

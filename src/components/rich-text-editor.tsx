@@ -1,15 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react';
-import { Extension, isNodeEmpty, type JSONContent } from '@tiptap/core';
+import { Extension, isNodeEmpty, type Editor, type JSONContent } from '@tiptap/core';
 import { Plugin } from '@tiptap/pm/state';
 import { Fragment, Slice } from '@tiptap/pm/model';
+import { history } from '@tiptap/pm/history';
 import StarterKit from '@tiptap/starter-kit';
 import { Color, FontSize, TextStyleKit } from '@tiptap/extension-text-style';
 import Superscript from '@tiptap/extension-superscript';
 import Subscript from '@tiptap/extension-subscript';
 import {
   RICH_COLORS, RICH_FONT_SIZES, safeRichColor, safeRichFontSize, safeRichLink,
-  serializeRichDocument, toRichDocument,
+  sameRichText, serializeRichDocument, toRichDocument,
 } from '@/lib/rich-document';
 import styles from './rich-text-editor.module.css';
 
@@ -55,6 +56,27 @@ function plainTextFromHtml(html: string) {
   return Array.from(document.body.childNodes, text).join('').replace(/\n$/, '');
 }
 
+/** The undo history's plugin key: prosemirror-history gives every instance the same one. */
+const HISTORY_KEY = history().spec.key;
+
+/**
+ * Puts `content` in the editor as a value from outside (a note synced from another device, a
+ * draft dropped, a form reset), with nothing left to undo: not the load, and not the edits
+ * before it either. 復原 would otherwise bring back text it replaced, for 儲存筆記 to save over
+ * it: an edit of the whole document (全選 and typing or pasting) still applies over the loaded
+ * one. prosemirror-history empties only when its plugin starts again; every other plugin keeps
+ * its state.
+ */
+function loadFromOutside(editor: Editor, content: JSONContent) {
+  const { state } = editor;
+  const others = state.plugins.filter(plugin => plugin.spec.key !== HISTORY_KEY);
+  if (others.length < state.plugins.length) {
+    editor.view.updateState(state.reconfigure({ plugins: others }).reconfigure({ plugins: state.plugins }));
+  }
+  // The load itself is no step to undo either, and the toolbar hears of it as of any change.
+  editor.chain().setMeta('addToHistory', false).setContent(content, { emitUpdate: false }).run();
+}
+
 /** One editor for notes and shared explanations: IME, history and selection belong to ProseMirror. */
 export function RichTextEditor({
   value, onChange, ariaLabel, ariaContext = '', placeholder = '輸入筆記…',
@@ -78,6 +100,9 @@ export function RichTextEditor({
   const callbacks = useRef({ onChange, onPasteImages });
   useEffect(() => { callbacks.current = { onChange, onPasteImages }; }, [onChange, onPasteImages]);
   const [atLimit, setAtLimit] = useState(false);
+  // What the textbox's ARIA attributes say. The editor reads its attributes at each of its own
+  // updates, not at each render: the effect below keeps this current and redraws them.
+  const aria = useRef({ disabled, atLimit });
   const extensions = useMemo(() => [
     StarterKit.configure({
       heading: false, code: false, codeBlock: false, horizontalRule: false,
@@ -110,8 +135,8 @@ export function RichTextEditor({
       // Resolve emptiness from the actual document, including the first mount and
       // silent external resets, before React's editor-state subscription catches up.
       attributes: state => ({
-        role: 'textbox', 'aria-multiline': 'true', 'aria-label': ariaLabel, 'aria-disabled': String(disabled),
-        'aria-invalid': String(atLimit), ...(atLimit ? { 'aria-describedby': warningId } : {}),
+        role: 'textbox', 'aria-multiline': 'true', 'aria-label': ariaLabel, 'aria-disabled': String(aria.current.disabled),
+        'aria-invalid': String(aria.current.atLimit), ...(aria.current.atLimit ? { 'aria-describedby': warningId } : {}),
         'data-placeholder': placeholder, 'data-empty': String(isNodeEmpty(state.doc)), ...(id ? { id } : {}),
       }),
       handlePaste: (view, event) => {
@@ -155,10 +180,16 @@ export function RichTextEditor({
 
   useEffect(() => {
     if (!editor || value === lastValue.current) return;
-    editor.commands.setContent(toRichDocument(value) as JSONContent, { emitUpdate: false });
+    // The same text spelled another way (a note saved before rich text, which an edit changed
+    // back to): the editor holds it already, and loading it again would move the cursor and
+    // leave none of the edits before it to undo.
+    if (!sameRichText(value, lastValue.current)) loadFromOutside(editor, toRichDocument(value) as JSONContent);
     lastValue.current = value;
   }, [editor, value]);
-  useEffect(() => { editor?.setEditable(!disabled, false); }, [disabled, editor]);
+  useEffect(() => {
+    aria.current = { disabled, atLimit };
+    editor?.setEditable(!disabled, false);
+  }, [atLimit, disabled, editor]);
 
   const chain = () => editor?.chain().focus(undefined, { scrollIntoView: false });
   const actions = [

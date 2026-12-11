@@ -194,7 +194,15 @@ export function ExamsPage({
   const [noteDrafts, setNoteDrafts] = useState<Record<string, QuestionNoteDraft>>({});
   const [postType, setPostType] = useState<DiscussionPostType>('explanation');
   const [postContent, setPostContent] = useState('');
+  // While a post is being sent its box takes no typing: it empties once the post is in, and
+  // text typed meanwhile would go with it, past 復原.
+  const [posting, setPosting] = useState(false);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  // So too a reply's box while its reply is being sent (it empties once the reply is in), and an
+  // edited post's box while the edit is being saved (it closes once saved; until then 取消, and 編輯
+  // on every post, wait, so a save that fails leaves the edit open).
+  const [replying, setReplying] = useState<Record<string, boolean>>({});
+  const [savingEdit, setSavingEdit] = useState(false);
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [editingContent, setEditingContent] = useState('');
   const index = useMemo(() => buildPaperIndex(questions), [questions]);
@@ -528,7 +536,8 @@ export function ExamsPage({
   async function addPost(event: FormEvent) {
     event.preventDefault();
     const content = postContent;
-    if (!content.trim()) return;
+    if (posting || !content.trim()) return;
+    setPosting(true);
     try {
       await shared.addPost(postType, content);
       setPostContent('');
@@ -542,6 +551,8 @@ export function ExamsPage({
         reason instanceof Error ? reason.message : '請稍後再試。',
         'error',
       );
+    } finally {
+      setPosting(false);
     }
   }
 
@@ -576,7 +587,8 @@ export function ExamsPage({
   async function addReply(postId: string, event: FormEvent) {
     event.preventDefault();
     const content = replyDrafts[postId] ?? '';
-    if (!content.trim()) return;
+    if (replying[postId] || !content.trim()) return;
+    setReplying((current) => ({ ...current, [postId]: true }));
     try {
       await shared.addReply(postId, content);
       setReplyDrafts((current) => ({ ...current, [postId]: '' }));
@@ -586,6 +598,8 @@ export function ExamsPage({
         reason instanceof Error ? reason.message : '請稍後再試。',
         'error',
       );
+    } finally {
+      setReplying((current) => ({ ...current, [postId]: false }));
     }
   }
 
@@ -612,6 +626,8 @@ export function ExamsPage({
   }
 
   async function saveEditedPost(postId: string) {
+    if (savingEdit) return;
+    setSavingEdit(true);
     try {
       await shared.editPost(postId, editingContent);
       setEditingPostId(null);
@@ -623,6 +639,8 @@ export function ExamsPage({
         reason instanceof Error ? reason.message : '請稍後再試。',
         'error',
       );
+    } finally {
+      setSavingEdit(false);
     }
   }
 
@@ -892,13 +910,15 @@ export function ExamsPage({
                               ariaContext="編輯投稿"
                               ariaLabel="編輯投稿內容"
                               maxLength={5000}
+                              disabled={savingEdit}
                             />
                             <div className={styles.editActions}>
-                              <Button onClick={() => void saveEditedPost(post.id)}>
+                              <Button disabled={savingEdit} onClick={() => void saveEditedPost(post.id)}>
                                 儲存修改
                               </Button>
                               <Button
                                 variant="ghost"
+                                disabled={savingEdit}
                                 onClick={() => setEditingPostId(null)}
                               >
                                 取消
@@ -963,10 +983,16 @@ export function ExamsPage({
                           <Button
                             variant="ghost"
                             aria-pressed={isLiked(post)}
+                            // One like or unlike at a time: busy until the server answers.
+                            aria-busy={post.likePending || undefined}
+                            // Disabled by aria-disabled, so keyboard focus stays on it: a natively
+                            // disabled button would drop focus to the page at every press.
+                            focusableWhenDisabled
                             disabled={
                               shared.paused ||
                               post.reactionsReady === false ||
-                              post.viewerReady === false
+                              post.viewerReady === false ||
+                              post.likePending === true
                             }
                             onClick={() =>
                               void runPostAction(
@@ -1010,7 +1036,12 @@ export function ExamsPage({
                             <>
                               <Button
                                 variant="ghost"
+                                // Not while an edit is being saved: the edit box would move here.
+                                disabled={savingEdit}
                                 onClick={() => {
+                                  // Pressed again on the post being edited: the edit, and its
+                                  // undo, stay as they are.
+                                  if (editingPostId === post.id) return;
                                   setEditingPostId(post.id);
                                   setEditingContent(post.content);
                                 }}
@@ -1059,10 +1090,11 @@ export function ExamsPage({
                                   : '輸入匿名回覆'
                               }
                               disabled={shared.enabled && !shared.user}
+                              readOnly={replying[post.id]}
                             />
                             <Button
                               type="submit"
-                              disabled={(shared.enabled && !shared.user) || shared.paused}
+                              disabled={(shared.enabled && !shared.user) || shared.paused || replying[post.id]}
                             >
                               回覆
                             </Button>
@@ -1109,13 +1141,13 @@ export function ExamsPage({
                   minHeight={240}
                   maxLength={5000}
                   placeholder="請清楚描述你的詳解、補充、提問或勘誤…"
-                  disabled={shared.enabled && !shared.user}
+                  disabled={(shared.enabled && !shared.user) || posting}
                 />
                 <Button
                   type="submit"
                   variant="primary"
                   fullWidth
-                  disabled={(shared.enabled && !shared.user) || shared.paused}
+                  disabled={(shared.enabled && !shared.user) || shared.paused || posting}
                 >
                   送出共享投稿
                 </Button>

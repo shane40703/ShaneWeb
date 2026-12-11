@@ -87,9 +87,14 @@ describe('RichTextEditor', () => {
     fillRichEditor(editor, 'x'.repeat(300));
     expect(editor).toHaveTextContent('保留原文');
     expect(screen.getByRole('alert')).toHaveTextContent('已達儲存長度上限');
+    // The textbox itself says so to screen readers, and points at the warning.
+    expect(editor).toHaveAttribute('aria-invalid', 'true');
+    expect(editor).toHaveAttribute('aria-describedby', screen.getByRole('alert').id);
     fillRichEditor(editor, '短文');
     expect(editor).toHaveTextContent('短文');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(editor).toHaveAttribute('aria-invalid', 'false');
+    expect(editor).not.toHaveAttribute('aria-describedby');
     fillRichEditor(editor, '');
     expect(screen.getByLabelText('存檔值')).toHaveTextContent('');
   });
@@ -181,8 +186,18 @@ describe('RichTextEditor', () => {
     const view = render(<RichTextEditor value="舊內容" onChange={change} ariaLabel="即時筆記" />);
     view.rerender(<RichTextEditor value="**新內容**" onChange={change} ariaLabel="即時筆記" disabled />);
     expect(screen.getByRole('textbox', { name: '即時筆記' })).toHaveAttribute('contenteditable', 'false');
+    // Screen readers hear it too, whether the box was editable at first or not.
+    expect(screen.getByRole('textbox', { name: '即時筆記' })).toHaveAttribute('aria-disabled', 'true');
     expect(screen.getByRole('textbox', { name: '即時筆記' }).querySelector('strong')).toHaveTextContent('新內容');
     expect(screen.getByRole('button', { name: '切換選取文字的粗體格式' })).toBeDisabled();
+    view.rerender(<RichTextEditor value="**新內容**" onChange={change} ariaLabel="即時筆記" />);
+    expect(screen.getByRole('textbox', { name: '即時筆記' })).toHaveAttribute('contenteditable', 'true');
+    expect(screen.getByRole('textbox', { name: '即時筆記' })).toHaveAttribute('aria-disabled', 'false');
+    // A box that starts disabled, as when signed out, and is enabled after (signing in).
+    const later = render(<RichTextEditor value="" onChange={change} ariaLabel="投稿內容" disabled />);
+    later.rerender(<RichTextEditor value="" onChange={change} ariaLabel="投稿內容" />);
+    expect(screen.getByRole('textbox', { name: '投稿內容' })).toHaveAttribute('contenteditable', 'true');
+    expect(screen.getByRole('textbox', { name: '投稿內容' })).toHaveAttribute('aria-disabled', 'false');
     expect(change).not.toHaveBeenCalled();
   });
 });

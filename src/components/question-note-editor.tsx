@@ -18,6 +18,7 @@ import { RichTextEditor } from '@/components/rich-text-editor-lazy';
 import { Button, ConfirmDialog, useToast } from '@/components/ui/ui';
 import { getSubject } from '@/question-bank/catalog';
 import { discussionPausedMessage } from '@/lib/discussion-posts';
+import { noteTextDraft } from '@/lib/note-drafts';
 import { useDiscussionPublisher } from '@/lib/shared-discussions';
 import { formatQuestionNumberLabel, getQuestionDisplayCategories } from '@/lib/study';
 import { stripTextFormatting } from '@/lib/text-formatting';
@@ -27,10 +28,14 @@ import styles from './question-note-editor.module.css';
 
 /**
  * Only what the user changed and has not saved. A part left unset shows the saved note, so a
- * newer one from another device shows too, and saving it untouched makes no new version.
+ * newer one from another device shows too, and saving it untouched makes no new version. Text
+ * changed back to the saved note is no change either, and leaves `content` unset again (see
+ * noteTextDraft).
  */
 export interface QuestionNoteDraft {
   content?: string;
+  /** The saved text when `content` was first changed. */
+  contentBase?: string;
   images?: ImageAttachment[];
 }
 
@@ -61,12 +66,29 @@ export function QuestionNoteEditor({
   const { notify } = useToast();
   const discussion = useDiscussionPublisher(question.id);
   const [sharing, setSharing] = useState(false);
-  const content = draft?.content ?? state.notes[question.id] ?? '';
+  const savedContent = state.notes[question.id] ?? '';
+  const content = draft?.content ?? savedContent;
   const images = draft?.images ?? state.noteImages[question.id] ?? [];
   const hasSavedNote = Boolean(
     state.notes[question.id]?.trim() || state.noteImages[question.id]?.length,
   );
   const [editing, setEditing] = useState(!hasSavedNote);
+
+  function changeContent(next: string) {
+    const text = noteTextDraft(
+      draft?.content === undefined
+        ? undefined
+        : { content: draft.content, base: draft.contentBase ?? savedContent },
+      next,
+      savedContent,
+    );
+    const rest = { ...draft };
+    delete rest.content;
+    delete rest.contentBase;
+    onDraftChange(
+      text ? { ...rest, content: text.content, contentBase: text.base } : rest,
+    );
+  }
 
   function saveNote() {
     dispatch({ type: 'save-note', questionId: question.id, content, images });
@@ -155,7 +177,7 @@ export function QuestionNoteEditor({
             id="question-note"
             ariaLabel="我的筆記"
             value={content}
-            onChange={(nextContent) => onDraftChange({ ...draft, content: nextContent })}
+            onChange={changeContent}
             minHeight={240}
             onPasteImages={(files) => {
               void appendImageFiles(images, files).then((result) => {

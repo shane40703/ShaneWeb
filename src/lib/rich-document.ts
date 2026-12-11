@@ -152,6 +152,40 @@ export function serializeRichDocument(value: unknown): string {
   return richDocumentText(doc).trim() ? RICH_DOCUMENT_PREFIX + JSON.stringify(doc) : '';
 }
 
+/**
+ * A node as compared, in the form the editor holds it: each text's marks in one order, and
+ * neighbouring texts with the same marks joined.
+ */
+interface ComparedNode {
+  type: string;
+  text?: string;
+  marks?: string;
+  attrs?: RichNode['attrs'];
+  content?: ComparedNode[];
+}
+function comparedNode(node: RichNode): ComparedNode {
+  if (node.type === 'text') {
+    return { type: 'text', text: node.text ?? '', marks: JSON.stringify((node.marks ?? []).map(mark => JSON.stringify(mark)).sort()) };
+  }
+  const content: ComparedNode[] = [];
+  for (const child of (node.content ?? []).map(comparedNode)) {
+    const last = content.at(-1);
+    if (last?.type === 'text' && child.type === 'text' && last.marks === child.marks) last.text = (last.text ?? '') + (child.text ?? '');
+    else content.push(child);
+  }
+  return { type: node.type, ...(node.attrs ? { attrs: node.attrs } : {}), content };
+}
+
+/**
+ * Whether two stored values hold the same note however each was written: a note from before
+ * rich text and the editor's form of it, or the same marks in another order.
+ */
+export function sameRichText(left: string, right: string) {
+  if (left === right) return true;
+  const compared = (value: string) => JSON.stringify(comparedNode(cleanRichDocument(toRichDocument(value))));
+  return compared(left) === compared(right);
+}
+
 export function mergeRichTextValues(left: string, right: string): string {
   if (!left) return right;
   if (!right) return left;

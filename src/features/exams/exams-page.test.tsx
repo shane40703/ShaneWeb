@@ -538,6 +538,23 @@ describe('ExamsPage question loading', () => {
     expect(screen.getByLabelText('編輯投稿內容')).toHaveTextContent('修改後的本機投稿');
   });
 
+  it('keeps an edit under way, and its undo, when 編輯 is pressed again on that post', async () => {
+    renderPage();
+    openTab(/討論區/);
+    fillRichEditor(screen.getByLabelText('內容'), '本機備援投稿');
+    fireEvent.click(screen.getByRole('button', { name: '送出共享投稿' }));
+    await screen.findByText('本機備援投稿');
+    fireEvent.click(screen.getByRole('button', { name: '編輯' }));
+    const box = screen.getByLabelText('編輯投稿內容');
+    fillRichEditor(box, '改到一半的投稿');
+    expect(screen.getByRole('button', { name: '編輯投稿復原' })).toBeEnabled();
+    // 編輯 stays beside the post while it is being edited.
+    fireEvent.click(screen.getByRole('button', { name: '編輯' }));
+    expect(screen.getByLabelText('編輯投稿內容')).toBe(box);
+    expect(box).toHaveTextContent('改到一半的投稿');
+    expect(screen.getByRole('button', { name: '編輯投稿復原' })).toBeEnabled();
+  });
+
   it('shows the question number and supports bold formatting in the composer', () => {
     renderPage();
 

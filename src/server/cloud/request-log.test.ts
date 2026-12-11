@@ -1,8 +1,10 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Firestore } from 'firebase-admin/firestore';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { fakeRequest, fakeResponse, type FakeRequestInit } from '@/test/cloud-route';
 import { PublicAnswerCache } from './cdn.server';
+import { discussionRoutes } from './discussions.server';
 import { CloudError } from './errors.server';
 import { runCloudRoute, type AnyCloudRoute, type CloudDeps } from './handler.server';
 import { createCloudRouter } from './router.server';
@@ -285,5 +287,105 @@ describe("the request log of this instance's copies", () => {
       [404, 'handler', { reads: 1, writes: 0 }],
       [404, 'joined', { reads: 0, writes: 0 }],
     ]);
+  });
+});
+
+describe('the request log of a request whose reads run side by side', () => {
+  /**
+   * Firestore for the reactions of post p1: the post answers at once, its likes fail at once,
+   * as an unavailable Firestore does, and its replies (none) answer only once `replies` is
+   * resolved.
+   */
+  function failingLikes() {
+    const replies = Promise.withResolvers<void>();
+    const likesFailed = Promise.withResolvers<void>();
+    const chain = (answer: () => Promise<unknown>) => {
+      const query: Record<string, unknown> = {
+        get: answer,
+        count: () => ({ get: answer }),
+      };
+      for (const step of ['where', 'select', 'orderBy', 'startAfter', 'limit'])
+        query[step] = () => query;
+      return query;
+    };
+    const post = (id: string) => ({
+      id,
+      path: `discussionPosts/${id}`,
+      collection: (name: string) =>
+        chain(
+          name === 'likes'
+            ? async () => {
+                likesFailed.resolve();
+                throw Object.assign(new Error('Firestore is unavailable'), { code: 14 });
+              }
+            : async () => {
+                await replies.promise;
+                return { docs: [], size: 0 };
+              },
+        ),
+    });
+    const data = {
+      questionId: 'law-114-01',
+      type: 'question',
+      content: '請問這題',
+      authorId: 'u1',
+      deleted: false,
+    };
+    const posts = {
+      ...chain(async () => ({
+        docs: [{ id: 'p1', ref: post('p1'), exists: true, data: () => data }],
+        size: 1,
+      })),
+      doc: post,
+    };
+    return {
+      db: { collection: () => posts } as unknown as Firestore,
+      replies,
+      likesFailed,
+    };
+  }
+
+  /** The answer, the lines logged and the read units the ledger charged, once all is done. */
+  async function read(path: string) {
+    const { db, replies, likesFailed } = failingLikes();
+    const { deps, ledger } = fakeCloudDeps({ db });
+    const router = createCloudRouter([discussionRoutes], { deps: () => deps });
+    const { res, sent } = fakeResponse();
+    const { lines } = await logsOf(async () => {
+      const answered = router(fakeRequest({ path }), res);
+      await likesFailed.promise;
+      // Time for an answer that would not wait for the replies to go out.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      replies.resolve();
+      await answered;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const { granted, pool } = ledger.ledgerSnapshot();
+    return { lines, sent, charged: granted.reads - pool.reads };
+  }
+
+  it('logs a failed read once every read it started has finished, with all their units', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const [path, units] of [
+      // The post (1 unit), the replies (1, and 1 for their index entries), and the count of
+      // likes that failed, which keeps the 11 it reserved.
+      ['/discussions/question/law-114-01/posts/p1/reactions', 14],
+      // The posts (1), the replies (2), and the likes that failed, which keep their 10.
+      ['/discussions/question/law-114-01/reactions', 13],
+    ] as const) {
+      const { lines, sent, charged } = await read(path);
+      expect(sent.statusCode, path).toBe(503);
+      expect(charged, path).toBe(units);
+      expect(lines, path).toEqual([
+        expect.objectContaining({
+          status: 503,
+          units: { reads: units, writes: 0 },
+          // The post and the replies; the failed likes are in the units only.
+          ops: { ...NO_OPS, reads: 2 },
+        }),
+      ]);
+      expect(sent.headers['x-cloud-cost'], path).toBe(`reads=${units};writes=0`);
+    }
+    expect(warn).toHaveBeenCalledTimes(2);
   });
 });

@@ -999,6 +999,87 @@ describe('discussion writes', () => {
     expect(result.current.question.posts).toEqual([]);
   });
 
+  it('takes one like or unlike of a post at a time, so failed ones show the answered state', async () => {
+    signIn();
+    const { result } = renderPage();
+    await answerPaper([post('post-1')]);
+    await answerReactions({ 'post-1': {} });
+    await act(() =>
+      api.answer('POST', '/discussions/my-reports', { reportedPostIds: [], likedPostIds: [] }),
+    );
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 0,
+      likedByCurrentUser: false,
+      likePending: false,
+    });
+    const like = '/discussions/posts/post-1/like';
+    const presses: Array<Promise<void>> = [];
+    const press = (liked: boolean) =>
+      act(() => {
+        const pressed = result.current.question.toggleLike('post-1', liked);
+        pressed.catch(() => undefined);
+        presses.push(pressed);
+      });
+
+    // 按讚, then 取消 before the server answered.
+    press(false);
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 1,
+      likedByCurrentUser: true,
+      likePending: true,
+    });
+    press(true);
+    await act(() => settleCloud());
+    // Every request sent fails, the first one first.
+    for (const method of ['PUT', 'DELETE']) {
+      if (api.waiting().includes(`${method} ${like}`)) {
+        await act(() => api.fail(method, like, 503, { code: 'unavailable' }));
+      }
+    }
+    await act(() => Promise.allSettled(presses));
+    // No like went through: none shows.
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 0,
+      likedByCurrentUser: false,
+      likePending: false,
+    });
+    // The 取消 pressed while the like was on its way did nothing: one request went out.
+    expect(api.callsTo('PUT', like)).toHaveLength(1);
+    expect(api.callsTo('DELETE', like)).toHaveLength(0);
+    await expect(presses[0]).rejects.toThrow('無法連線到伺服器，請檢查網路連線後再試。');
+    await expect(presses[1]).resolves.toBeUndefined();
+
+    // Answered, the post takes presses again: a like the server takes, then an unlike it
+    // refuses, which puts back that like.
+    press(false);
+    await act(() => settleCloud());
+    await act(() => api.answer('PUT', like, { liked: true }));
+    await act(() => presses[2]);
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 1,
+      likedByCurrentUser: true,
+      likePending: false,
+    });
+    press(true);
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 0,
+      likedByCurrentUser: false,
+      likePending: true,
+    });
+    press(false);
+    await act(() => settleCloud());
+    expect(api.waiting()).toEqual([`DELETE ${like}`]);
+    await act(() => api.fail('DELETE', like, 503, { code: 'unavailable' }));
+    await act(() => Promise.allSettled(presses));
+    expect(result.current.question.posts[0]).toMatchObject({
+      likes: 1,
+      likedByCurrentUser: true,
+      likePending: false,
+    });
+    expect(api.callsTo('PUT', like)).toHaveLength(2);
+    expect(api.callsTo('DELETE', like)).toHaveLength(1);
+  });
+
   it("reads the posts, each post's replies and likes, and the reader's own, once per page load", async () => {
     vi.useFakeTimers({ now: new Date('2026-11-28T12:00:00Z') });
     signIn();

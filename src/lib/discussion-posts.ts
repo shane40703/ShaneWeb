@@ -31,6 +31,8 @@ export interface SharedDiscussionPost extends DiscussionPost {
   authorId?: string;
   authorName?: string;
   likedByCurrentUser?: boolean;
+  /** This account's like or unlike is on its way: its button waits for the answer. */
+  likePending?: boolean;
   hasOlderReplies?: boolean;
   reactionsReady?: boolean;
   viewerReady?: boolean;

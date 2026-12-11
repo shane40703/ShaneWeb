@@ -4,11 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReviewNoteEditor } from '@/components/attempt-review';
 import { ToastProvider } from '@/components/ui/ui';
 import { NotesPage } from '@/features/notes/notes-page';
+import { serializeRichDocument, toRichDocument } from '@/lib/rich-document';
 import { createDefaultState, STORAGE_KEY } from '@/lib/study';
 import type { AppState, ImageAttachment, Question } from '@/lib/types';
 import type { AppAction } from '@/state/app-reducer';
 import { AppStateProvider, useAppState } from '@/state/app-state';
-import { fillRichEditor } from '@/test/rich-editor';
+import { editorOf, fillRichEditor } from '@/test/rich-editor';
 
 const router = vi.hoisted(() => ({
   isReady: true,
@@ -210,5 +211,198 @@ describe('note editors after another device saved a newer note', () => {
     await act(async () => {});
     expect(savedText()).toContain('新的想法');
     expect(savedVersion()).not.toBe(SAVED_AT);
+  });
+});
+
+describe('note editors whose text is changed back to the saved note', () => {
+  beforeEach(() => {
+    vi.stubEnv('NEXT_PUBLIC_FIREBASE_API_KEY', '');
+    vi.stubEnv('NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN', '');
+    vi.stubEnv('NEXT_PUBLIC_FIREBASE_PROJECT_ID', '');
+    vi.stubEnv('NEXT_PUBLIC_FIREBASE_APP_ID', '');
+    window.localStorage.clear();
+    app.state = null;
+    app.dispatch = null;
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllEnvs();
+    window.localStorage.clear();
+  });
+
+  // As the editor stores a note, and as notes from before the rich-text editor are stored.
+  const savedForms = [
+    ['saved by the editor', serializeRichDocument(toRichDocument('舊的筆記'))],
+    ['saved before rich text', '舊的筆記'],
+    ['saved before rich text, in red', '!!舊的筆記!!'],
+    ['saved before rich text, italic around bold', '_**舊的筆記**_'],
+  ] as const;
+
+  it.each(savedForms)(
+    'shows the phone’s newer note in a review note undone back to the note %s, and saves it unchanged',
+    async (_form, saved) => {
+      savedNote(saved);
+      await renderWith(<ReviewNote />);
+      const editor = await screen.findByLabelText('第 1 題筆記內容');
+      fillRichEditor(editor, '改到一半');
+      fireEvent.click(screen.getByRole('button', { name: '第 1 題復原' }));
+      expect(editor).toHaveTextContent('舊的筆記');
+      // The editor already holds the saved note: loading it again would add a step to undo.
+      expect(screen.getByRole('button', { name: '第 1 題復原' })).toBeDisabled();
+      await phoneSaves();
+      expect(editor).toHaveTextContent(PHONE_NOTE);
+
+      fireEvent.click(screen.getByRole('button', { name: '儲存筆記' }));
+      await act(async () => {});
+      expect(savedText()).toBe(PHONE_NOTE);
+      expect(savedVersion()).toBe(PHONE_AT);
+    },
+  );
+
+  it.each(savedForms)(
+    'shows the phone’s newer note on 我的筆記 undone back to the note %s, and saves it unchanged',
+    async (_form, saved) => {
+      savedNote(saved);
+      await renderWith(<NotesPage questions={[question]} />);
+      fireEvent.click(await screen.findByRole('button', { name: '編輯筆記' }));
+      const editor = screen.getByLabelText('我的筆記');
+      fillRichEditor(editor, '改到一半');
+      fireEvent.click(screen.getByRole('button', { name: '復原' }));
+      expect(editor).toHaveTextContent('舊的筆記');
+      expect(screen.getByRole('button', { name: '復原' })).toBeDisabled();
+      await phoneSaves();
+      expect(editor).toHaveTextContent(PHONE_NOTE);
+
+      fireEvent.click(screen.getByRole('button', { name: '儲存筆記' }));
+      await act(async () => {});
+      expect(savedText()).toBe(PHONE_NOTE);
+      expect(savedVersion()).toBe(PHONE_AT);
+    },
+  );
+
+  it('keeps an edit shown while the phone saves, and shows the phone’s note once undone', async () => {
+    savedNote('舊的筆記');
+    await renderWith(<ReviewNote />);
+    const editor = await screen.findByLabelText('第 1 題筆記內容');
+    fillRichEditor(editor, '改到一半');
+    await phoneSaves();
+    expect(editor).toHaveTextContent('改到一半');
+
+    // Back at the text the edit began from: nothing of this device's is left to keep.
+    fireEvent.click(screen.getByRole('button', { name: '第 1 題復原' }));
+    expect(editor).toHaveTextContent(PHONE_NOTE);
+    fireEvent.click(screen.getByRole('button', { name: '儲存筆記' }));
+    await act(async () => {});
+    expect(savedText()).toBe(PHONE_NOTE);
+    expect(savedVersion()).toBe(PHONE_AT);
+  });
+
+  it('keeps a 我的筆記 edit shown while the phone saves, and shows the phone’s note once typed back', async () => {
+    savedNote('舊的筆記');
+    await renderWith(<NotesPage questions={[question]} />);
+    fireEvent.click(await screen.findByRole('button', { name: '編輯筆記' }));
+    const editor = screen.getByLabelText('我的筆記');
+    fillRichEditor(editor, '改到一半');
+    await phoneSaves();
+    expect(editor).toHaveTextContent('改到一半');
+
+    fillRichEditor(editor, '舊的筆記');
+    expect(editor).toHaveTextContent(PHONE_NOTE);
+    fireEvent.click(screen.getByRole('button', { name: '儲存筆記' }));
+    await act(async () => {});
+    expect(savedText()).toBe(PHONE_NOTE);
+    expect(savedVersion()).toBe(PHONE_AT);
+  });
+});
+
+describe('note editors once the phone’s note has loaded in', () => {
+  beforeEach(() => {
+    vi.stubEnv('NEXT_PUBLIC_FIREBASE_API_KEY', '');
+    vi.stubEnv('NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN', '');
+    vi.stubEnv('NEXT_PUBLIC_FIREBASE_PROJECT_ID', '');
+    vi.stubEnv('NEXT_PUBLIC_FIREBASE_APP_ID', '');
+    window.localStorage.clear();
+    app.state = null;
+    app.dispatch = null;
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllEnvs();
+    window.localStorage.clear();
+  });
+
+  /** Nothing older to undo: 復原 is off, and undoing anyway leaves the phone's note. */
+  function nothingToUndo(editor: HTMLElement, undo: HTMLElement) {
+    expect(undo).toBeDisabled();
+    act(() => {
+      expect(editorOf(editor).commands.undo()).toBe(false);
+    });
+    expect(editor).toHaveTextContent(PHONE_NOTE);
+  }
+  async function savesThePhonesNote(version: string) {
+    fireEvent.click(screen.getByRole('button', { name: '儲存筆記' }));
+    await act(async () => {});
+    expect(savedText()).toBe(PHONE_NOTE);
+    expect(savedVersion()).toBe(version);
+  }
+  const orders = [['after the phone saved'], ['before the phone saved']] as const;
+
+  it.each(orders)(
+    'leaves a review note nothing to undo once the phone’s note loads, with an edit undone %s',
+    async (order) => {
+      savedNote('舊的筆記');
+      await renderWith(<ReviewNote />);
+      const editor = await screen.findByLabelText('第 1 題筆記內容');
+      const undo = screen.getByRole('button', { name: '第 1 題復原' });
+      fillRichEditor(editor, '改到一半');
+      if (order === 'after the phone saved') await phoneSaves();
+      fireEvent.click(undo);
+      if (order === 'before the phone saved') await phoneSaves();
+      expect(editor).toHaveTextContent(PHONE_NOTE);
+      nothingToUndo(editor, undo);
+      await savesThePhonesNote(PHONE_AT);
+    },
+  );
+
+  it.each(orders)(
+    'leaves 我的筆記 nothing to undo once the phone’s note loads, with an edit undone %s',
+    async (order) => {
+      savedNote('舊的筆記');
+      await renderWith(<NotesPage questions={[question]} />);
+      fireEvent.click(await screen.findByRole('button', { name: '編輯筆記' }));
+      const editor = screen.getByLabelText('我的筆記');
+      const undo = screen.getByRole('button', { name: '復原' });
+      fillRichEditor(editor, '改到一半');
+      if (order === 'after the phone saved') await phoneSaves();
+      fireEvent.click(undo);
+      if (order === 'before the phone saved') await phoneSaves();
+      expect(editor).toHaveTextContent(PHONE_NOTE);
+      nothingToUndo(editor, undo);
+      await savesThePhonesNote(PHONE_AT);
+    },
+  );
+
+  it('leaves a review note nothing to undo once a newer note loads after a save, though the edit saved replaced the whole note', async () => {
+    savedNote('舊的筆記');
+    await renderWith(<ReviewNote />);
+    const editor = await screen.findByLabelText('第 1 題筆記內容');
+    const undo = screen.getByRole('button', { name: '第 1 題復原' });
+    // The whole note replaced at once, as selecting all of it and typing or pasting does.
+    fillRichEditor(editor, '電腦上改寫的筆記');
+    fireEvent.click(screen.getByRole('button', { name: '儲存筆記' }));
+    await act(async () => {});
+    expect(savedText()).toContain('電腦上改寫的筆記');
+    const later = aMinuteAfter(savedVersion()!);
+    await phoneSaves(later);
+    expect(editor).toHaveTextContent(PHONE_NOTE);
+    nothingToUndo(editor, undo);
+
+    // What is typed after it still undoes, back to the phone's note and no further.
+    fillRichEditor(editor, '手機上改過的筆記，再補一句');
+    expect(undo).toBeEnabled();
+    fireEvent.click(undo);
+    expect(editor).toHaveTextContent(PHONE_NOTE);
+    nothingToUndo(editor, undo);
+    await savesThePhonesNote(later);
   });
 });

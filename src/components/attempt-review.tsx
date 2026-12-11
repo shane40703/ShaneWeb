@@ -25,6 +25,7 @@ import {
   isQuestionCorrect,
 } from '@/lib/study';
 import { discussionPausedMessage } from '@/lib/discussion-posts';
+import { noteTextDraft, type NoteTextDraft } from '@/lib/note-drafts';
 import {
   useDiscussionPublisher,
   useSharedDiscussions,
@@ -267,14 +268,16 @@ export function ReviewNoteEditor({ question }: { question: ReviewQuestion }) {
   const discussion = useDiscussionPublisher(question.id);
   const [sharing, setSharing] = useState(false);
   // Only what the user changed: the rest shows the saved note, so a newer one from another
-  // device shows too, and saving it untouched makes no new version.
-  const [draftContent, setDraftContent] = useState<string>();
+  // device shows too, and saving it untouched makes no new version. Text changed back to the
+  // saved note is no change either (see noteTextDraft).
+  const [draftText, setDraftText] = useState<NoteTextDraft>();
   const [draftImages, setDraftImages] = useState<ImageAttachment[]>();
-  const content = draftContent ?? state.notes[question.id] ?? '';
+  const savedContent = state.notes[question.id] ?? '';
+  const content = draftText?.content ?? savedContent;
   const images = draftImages ?? state.noteImages[question.id] ?? [];
 
   function dropDraft() {
-    setDraftContent(undefined);
+    setDraftText(undefined);
     setDraftImages(undefined);
   }
 
@@ -337,7 +340,9 @@ export function ReviewNoteEditor({ question }: { question: ReviewQuestion }) {
       </header>
       <RichTextEditor
         value={content}
-        onChange={setDraftContent}
+        onChange={(next) =>
+          setDraftText((current) => noteTextDraft(current, next, savedContent))
+        }
         ariaContext={`第 ${question.questionNumber} 題`}
         ariaLabel={`第 ${question.questionNumber} 題筆記內容`}
         onPasteImages={(files) => {
